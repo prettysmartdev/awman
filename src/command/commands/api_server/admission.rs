@@ -1339,8 +1339,9 @@ impl IdempotentRun {
     /// replayable.
     pub fn finish(self, result: IdempotentResult<'_>) {
         match result {
-            // The owner of a lease can put that right and send the same again.
-            IdempotentResult::Final { body, .. } if refused_by_lease(body) => {
+            // That passes, or the owner of a lease can put it right, and then
+            // the same request has to work.
+            IdempotentResult::Final { body, .. } if refused_for_now(body) => {
                 self.finish(IdempotentResult::ServerError)
             }
             IdempotentResult::ServerError => {
@@ -1361,10 +1362,13 @@ impl IdempotentRun {
     }
 }
 
-fn refused_by_lease(body: &str) -> bool {
+fn refused_for_now(body: &str) -> bool {
     let body: Option<serde_json::Value> = serde_json::from_str(body).ok();
     let code = body.as_ref().and_then(|body| body.get("code")?.as_str());
-    matches!(code, Some("lease_required" | "lease_lost"))
+    matches!(
+        code,
+        Some("lease_required" | "lease_lost" | "session_cleanup_pending")
+    )
 }
 
 fn admission_body(

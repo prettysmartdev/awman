@@ -236,7 +236,6 @@ impl ApiDispatchFrontend {
         self.interaction.is_some_and(|d| !d.is_headless())
     }
 
-    /// Mirror workflow snapshots into the command directory for API polling.
     /// The answer for a worktree that is already there. A command that a
     /// restart re-queued resumes the worktree its own interrupted attempt
     /// made; any other worktree gets the API's fail-closed default.
@@ -254,6 +253,7 @@ impl ApiDispatchFrontend {
         }
     }
 
+    /// Mirror workflow snapshots into the command directory for API polling.
     pub fn with_state_writer(mut self, writer: CommandStateWriter) -> Self {
         self.state_writer = Some(writer);
         self
@@ -2038,6 +2038,13 @@ impl ExecWorkflowCommandFrontend for ApiDispatchFrontend {
             .as_ref()
             .and_then(|writer| writer.earlier_attempt())
             .is_some_and(|earlier| earlier.workflow_progress)
+    }
+
+    fn continues_own_worktree(&self) -> bool {
+        self.state_writer
+            .as_ref()
+            .and_then(|writer| writer.earlier_attempt())
+            .is_some_and(|earlier| earlier.worktree.is_some())
     }
 
     fn notify_dynamic_workflow_resume_unavailable(

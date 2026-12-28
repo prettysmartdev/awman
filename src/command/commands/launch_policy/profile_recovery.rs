@@ -57,13 +57,21 @@ const AWAITING_SECRETS: &str = "awaiting_secrets";
 const AWAITING_CREDENTIALS: &str = "awaiting_credentials";
 const SEND_SECRETS: &str = "its command was sent with secrets that only the caller has; \
 send the same secrets with this command";
+const UNREADABLE: &str = "the agent's login cannot be read now; \
+make it readable and try again";
 const CHANGED: &str = "a credential that it used changed or is missing";
 
 /// Where the secret values of a run can be found again.
 pub trait RunCredentials: Send + Sync {
     /// Values that this host resolves by itself: the environment that `env()`
-    /// overlays read, the agent's own credential and the fixed Git identity.
+    /// overlays read, the agent's own credential and the configured fixed Git
+    /// identity.
     fn host(&self, session: &Session, agent: &AgentName) -> RedactionSet;
+    /// The agent's login exists and cannot be read now, for example because a
+    /// keychain is locked. That says nothing about whether it changed.
+    fn login_unreadable(&self, _: &AgentName) -> bool {
+        false
+    }
     /// Values that a caller sent with the command that runs now, or with its
     /// session.
     fn caller(&self, session: &Session) -> RedactionSet;
@@ -122,6 +130,12 @@ impl RunCredentials for EngineCredentials {
             }
         }
         set
+    }
+    fn login_unreadable(&self, agent: &AgentName) -> bool {
+        use crate::engine::auth::credential::CredentialReadError as Unread;
+        let status = self.0.auth_engine.list_agent_credentials(agent);
+        let error = status.ok().and_then(|status| status.read_error);
+        matches!(error, Some(Unread::Malformed | Unread::Unavailable(_)))
     }
     fn caller(&self, session: &Session) -> RedactionSet {
         caller_values(&self.0, session)
@@ -189,7 +203,12 @@ impl LostHistory {
         &self,
         lease: &ProfileLease,
         execution: &ExecutionId,
+        git_identity: &[String],
     ) -> Result<RedactionProof, CommandError> {
+        if !lease.run_dir(execution).exists() {
+            // Its removal was interrupted: nothing is left to publish.
+            return Ok(RedactionProof::Changed);
+        }
         let unreadable = |error| {
             tracing::warn!(%execution, %error, "a lost run's redaction record proves nothing");
             None
@@ -205,6 +224,10 @@ impl LostHistory {
             return Ok(RedactionProof::Changed);
         };
         let lost = self.clone();
+        let identity = RedactionSet::new();
+        for value in git_identity {
+            identity.add(crate::data::secret::SecretString::new(value.clone()));
+        }
         tokio::task::spawn_blocking(move || {
             if record.values.is_empty() {
                 return RedactionProof::check(Some(&digest), Some(&record), &[]);
@@ -215,10 +238,22 @@ impl LostHistory {
                     lost.credentials.caller(&lost.session),
                 )
             });
-            RedactionProof::check(Some(&digest), Some(&record), &[host, caller])
+            RedactionProof::check(Some(&digest), Some(&record), &[host, caller, &identity])
         })
         .await
         .map_err(|e| CommandError::Other(format!("credential comparison worker failed: {e}")))
+    }
+}
+
+impl LostHistory {
+    /// Whether a proof that failed may still succeed: a login that cannot be
+    /// read now has not changed.
+    async fn undecided(&self, lease: &ProfileLease, execution: &ExecutionId) -> bool {
+        let lost = self.clone();
+        lease.run_dir(execution).exists()
+            && tokio::task::spawn_blocking(move || lost.credentials.login_unreadable(&lost.agent))
+                .await
+                .unwrap_or(false)
     }
 }
 
@@ -234,7 +269,10 @@ pub(super) async fn settle(
 ) -> Result<Option<RedactionSet>, CommandError> {
     let proof = if owner.redaction_required {
         match lost {
-            Some(lost) => lost.check(lease, &owner.execution_id).await?,
+            Some(lost) => {
+                lost.check(lease, &owner.execution_id, &owner.git_identity)
+                    .await?
+            }
             None => RedactionProof::Changed,
         }
     } else if owner.launch_attempted {
@@ -243,13 +281,25 @@ pub(super) async fn settle(
         // No container was built, so nothing was given to an agent.
         RedactionProof::Proven(RedactionSet::new())
     };
+    // Without hashes nobody can ever prove it: a run of an older awman, or one
+    // whose record could not be written. Its private copy does not wait.
+    let recorded = matches!(
+        lease.read_redaction_record(&owner.execution_id),
+        Ok(Some(_))
+    );
     let wait = match (&proof, unproven) {
         (RedactionProof::AwaitingCaller, Unproven::Keep) => Some(AWAITING_SECRETS),
         // A conversation that nobody can name is never resumed.
         (RedactionProof::AwaitingCaller, Unproven::AskCaller) => {
             (!owner.observed_native_sessions.is_empty()).then_some(AWAITING_SECRETS)
         }
-        (RedactionProof::Changed, Unproven::Keep) => Some(AWAITING_CREDENTIALS),
+        (RedactionProof::Changed, Unproven::Keep) if recorded => Some(AWAITING_CREDENTIALS),
+        (RedactionProof::Changed, Unproven::AskCaller) => match lost {
+            Some(lost) if lost.undecided(lease, &owner.execution_id).await => {
+                Some(AWAITING_CREDENTIALS)
+            }
+            _ => None,
+        },
         _ => None,
     };
     match (proof, wait) {
@@ -265,6 +315,7 @@ pub(super) async fn settle(
                 base_generation: owner.base_generation,
                 since: now(),
                 worker: owner.worker,
+                git_identity: owner.git_identity.clone(),
                 published: false,
             });
             retained(m, reason);
@@ -287,6 +338,22 @@ pub(super) async fn settle(
         }
     }
     Ok(None)
+}
+
+/// Lock a profile to recover its lost run. Another recovery or a settling
+/// history only holds the lock for a moment, so that is waited out; a run
+/// that goes on holds it for longer.
+async fn lock_soon(layout: &ProfileLayout) -> Result<Option<ProfileLease>, CommandError> {
+    let until = tokio::time::Instant::now() + settings_profile::LOCK_WAIT;
+    loop {
+        if let Some(lease) = layout.try_lock(Duration::ZERO)? {
+            return Ok(Some(lease));
+        }
+        if tokio::time::Instant::now() >= until {
+            return Ok(None);
+        }
+        tokio::time::sleep(settings_profile::LOCK_POLL).await;
+    }
 }
 
 /// Keep the hashes of `set` for `execution`. A run whose set cannot be
@@ -737,7 +804,7 @@ impl ProfileRecovery {
         daemon: bool,
     ) -> Result<ProfileRecoveryOutcome, CommandError> {
         let (agent, layout) = layout_of(session, row)?;
-        let Some(lease) = layout.try_lock(Duration::ZERO)? else {
+        let Some(lease) = lock_soon(&layout).await? else {
             return Ok(held("another awman process uses the profile"));
         };
         let Some(m) = lease.read_manifest()? else {
@@ -766,7 +833,7 @@ impl ProfileRecovery {
         layout: &ProfileLayout,
         spec: ProfileStateSpec,
     ) -> Result<ProfileRecoveryOutcome, CommandError> {
-        let Some(lease) = layout.try_lock(Duration::ZERO)? else {
+        let Some(lease) = lock_soon(layout).await? else {
             return Ok(held("another awman process uses the profile"));
         };
         let Some(m) = lease.read_manifest()? else {
@@ -894,7 +961,10 @@ impl ProfileRecovery {
         };
         let lost = self.lost(session, &agent)?;
         for run in m.pending.clone() {
-            if let RedactionProof::Proven(set) = lost.check(&lease, &run.execution_id).await? {
+            if let RedactionProof::Proven(set) = lost
+                .check(&lease, &run.execution_id, &run.git_identity)
+                .await?
+            {
                 publish_waiting(&lease, &mut m, run, spec, set).await?;
             }
         }
@@ -937,7 +1007,10 @@ impl ProfileRecovery {
                 reason: CREDENTIALS_CHANGED.into(),
             })
         };
-        match lost.check(&lease, &run.execution_id).await? {
+        match lost
+            .check(&lease, &run.execution_id, &run.git_identity)
+            .await?
+        {
             RedactionProof::Proven(set) => {
                 match publish_waiting(&lease, &mut m, run, spec, set).await {
                     Ok(()) => Ok(ProfileRecoveryOutcome::Published {
@@ -949,6 +1022,7 @@ impl ProfileRecovery {
             }
             RedactionProof::AwaitingCaller if !run.native_sessions.is_empty() => Ok(awaiting(&run)),
             _ if !run.worker => Ok(awaiting(&run)),
+            _ if lost.undecided(&lease, &run.execution_id).await => Ok(awaiting(&run)),
             _ => {
                 discard(&lease, &mut m, &[run])?;
                 discarded()
@@ -986,15 +1060,21 @@ impl ProfileRecovery {
         let Some(run) = waiting.filter(|_| m.state.admits_writer()) else {
             return Ok(());
         };
-        match self
-            .lost(session, agent)?
-            .check(&lease, &run.execution_id)
+        let lost = self.lost(session, agent)?;
+        match lost
+            .check(&lease, &run.execution_id, &run.git_identity)
             .await?
         {
             RedactionProof::Proven(set) => publish_waiting(&lease, &mut m, run, spec, set).await,
             // Nothing was sent, so nothing was wrong: the copy keeps waiting.
             RedactionProof::AwaitingCaller if !self.credentials.command_brought_secrets() => {
                 check_resumable(&m, id)
+            }
+            _ if lost.undecided(&lease, &run.execution_id).await => {
+                Err(CommandError::CredentialsChanged {
+                    id: id.to_string(),
+                    reason: UNREADABLE,
+                })
             }
             _ => {
                 discard(&lease, &mut m, &[run])?;

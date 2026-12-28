@@ -587,6 +587,9 @@ async fn a_session_answers_while_the_runtime_hangs() {
         (code(&w.submit(&id, Some(2)).await) == pending).then_some(())
     })
     .await;
+    let retried = prompt(&id, Some(2));
+    let refused = w.submit_with_key("refused-for-now", &retried).await;
+    assert_eq!(code(&refused), pending);
     assert_eq!(w.host.runs().len(), 1);
     for call in ["stop", "rm", "kill"] {
         docker.on(&[call]);
@@ -595,6 +598,12 @@ async fn a_session_answers_while_the_runtime_hangs() {
     docker.on(&["ps", "-a"]);
     docker.release();
     w.assert_cancelled(&command, "lease_released").await;
+    // The refusal passed, so the same key does not repeat it.
+    wait_for_async("the same request is accepted", PATIENCE, || async {
+        let answer = w.submit_with_key("refused-for-now", &retried).await;
+        (answer.0 == 202).then_some(())
+    })
+    .await;
     w.finish().await;
 }
 

@@ -216,6 +216,22 @@ impl ProfileSession {
         self.caller = caller.clone();
         Ok(())
     }
+    /// Keep the run's fixed Git identity (see [`ProfileOwner::git_identity`]).
+    pub fn bind_git_identity(&mut self, env: &[(String, String)]) -> Result<(), CommandError> {
+        if env.is_empty() {
+            return Ok(());
+        }
+        let mut values: Vec<String> = env.iter().map(|(_, value)| value.clone()).collect();
+        values.sort();
+        values.dedup();
+        self.manifest
+            .owner
+            .as_mut()
+            .expect("active profile owner")
+            .git_identity = values;
+        self.lease.write_manifest(&self.manifest)?;
+        Ok(())
+    }
     /// Record that the runtime is asked for this execution's container now:
     /// from here on one can exist, or still come to exist.
     pub fn launch_attempted(&mut self) -> Result<(), CommandError> {
@@ -401,6 +417,25 @@ fn resume_run(request: &ProfileRequest, run: &AgentRunOptions) -> AgentRunOption
     resume_run
 }
 
+/// How long a launch or a recovery waits for a profile's lock. Another one
+/// that only looks at the profile holds it for a moment.
+pub(super) const LOCK_WAIT: Duration = Duration::from_secs(1);
+pub(super) const LOCK_POLL: Duration = Duration::from_millis(25);
+
+/// Blocks the thread for [`LOCK_WAIT`] at most.
+fn lock_soon(layout: &ProfileLayout) -> Result<Option<ProfileLease>, CommandError> {
+    let until = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        if let Some(lease) = layout.try_lock(Duration::ZERO)? {
+            return Ok(Some(lease));
+        }
+        if std::time::Instant::now() >= until {
+            return Ok(None);
+        }
+        std::thread::sleep(LOCK_POLL);
+    }
+}
+
 pub fn enter_sync(
     session: &Session,
     agent: &AgentName,
@@ -428,7 +463,7 @@ pub fn enter_sync(
     if request.agent_session.is_some() && !layout.exists() {
         return Err(CommandError::NativeSessionNotFound);
     }
-    let lease = layout.try_lock(Duration::ZERO)?.ok_or_else(|| {
+    let lease = lock_soon(&layout)?.ok_or_else(|| {
         CommandError::SettingsProfileBusy("in use by another awman process".into())
     })?;
     let mut manifest = match lease.read_manifest()? {
@@ -532,6 +567,7 @@ pub fn enter_sync(
         redaction_required: false,
         execution_id: id.clone(),
         worker: request.worker,
+        git_identity: vec![],
         session_id: session.id().to_string(),
         command_id: None,
         runtime: runtime.runtime_name().into(),

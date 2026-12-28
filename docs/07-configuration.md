@@ -1422,6 +1422,8 @@ A repository file may only narrow the global list, and an empty list switches th
 
 `runtime.builtin.network.hostPorts` is the older name of this key. It still works, and awman warns when it finds it. If one file sets both, `network.hostPorts` counts and the other is ignored.
 
+**Older versions.** An awman that predates `network` refuses every file that has it. In a repository file that you share, keep the older name until everyone has updated. Before downgrading, unset `network.hostPorts` in each layer that sets it.
+
 ---
 
 ## Reference: all keys

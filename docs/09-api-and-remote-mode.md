@@ -1987,7 +1987,8 @@ again. awman's log names both.
 
 A workflow that is queued again continues in the [worktree](#existing-worktrees)
 it made itself and from its saved steps; steps that had finished are not run a
-second time. A worktree that the command did not make is treated as for any
+second time. That holds whatever `--on-existing-worktree` the command was sent
+with, also for `recreate`. A worktree that the command did not make is treated as for any
 other command: without `--on-existing-worktree resume` the attempt ends with
 `worktree_exists`.
 
@@ -2701,7 +2702,7 @@ The key is 1–255 visible ASCII characters; anything else returns HTTP 400. Key
 | While the original is still being handled | HTTP 409 `idempotency_in_flight` with `Retry-After: 1` (HTTP 422 `idempotency_conflict` if the body also differs) |
 | After the original returned a 5xx | Treated as a new request; nothing was stored |
 
-Responses below 500 are replayed, including 4xx errors. If the daemon restarts before the client received the response, a retry still gets the original `202` when the resource had already been created; otherwise it is processed as new. Use a fresh key for each distinct piece of work.
+Responses below 500 are replayed, including 4xx errors, except `lease_required`, `lease_lost` and `session_cleanup_pending`: those can pass, so the same key may be sent again. If the daemon restarts before the client received the response, a retry still gets the original `202` when the resource had already been created; otherwise it is processed as new. Use a fresh key for each distinct piece of work.
 
 ---
 

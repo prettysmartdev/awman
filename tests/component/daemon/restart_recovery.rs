@@ -1013,8 +1013,20 @@ async fn damaged_records_of_a_command_end_only_that_command() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_workflow_goes_on_after_its_finished_steps() {
-    let mut host =
-        host("daemon::restart_recovery::a_workflow_goes_on_after_its_finished_steps").await;
+    let id = "daemon::restart_recovery::a_workflow_goes_on_after_its_finished_steps";
+    goes_on_after_its_finished_steps(id, "resume").await;
+}
+
+/// `recreate` was about what was there before the command first ran, never
+/// about the command's own work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workflow_sent_with_recreate_keeps_its_own_worktree() {
+    let id = "daemon::restart_recovery::a_workflow_sent_with_recreate_keeps_its_own_worktree";
+    goes_on_after_its_finished_steps(id, "recreate").await;
+}
+
+async fn goes_on_after_its_finished_steps(id: &'static str, on_existing_worktree: &str) {
+    let mut host = host(id).await;
     let steps = "[[steps]]\nname = \"one\"\nprompt = \"first part\"\n\n\
                  [[steps]]\nname = \"two\"\ndepends_on = [\"one\"]\nprompt = \"second part\"\n";
     std::fs::write(host.seed.join("steps.toml"), steps).unwrap();
@@ -1023,7 +1035,7 @@ async fn a_workflow_goes_on_after_its_finished_steps() {
         "--agent",
         "claude",
         "--on-existing-worktree",
-        "resume",
+        on_existing_worktree,
     ];
     let session = session(&host).await;
     // A run leaves its worktree and its state behind. It is changed to what is
@@ -1057,13 +1069,17 @@ async fn a_workflow_goes_on_after_its_finished_steps() {
     let worktrees = host.s.awman_home().join("worktrees");
     let repository = std::fs::read_dir(worktrees).unwrap().next().unwrap();
     let worktree = repository.unwrap().path().join("awman-steps");
-    let states = WorkflowStateStore::at_git_root(worktree);
+    let states = WorkflowStateStore::at_git_root(&worktree);
     let mut saved = states.load_for_key(None, "workflow").unwrap().unwrap();
     saved.set_status("one", StepState::Succeeded);
     saved.set_status("two", StepState::Pending);
     states.save(&saved).unwrap();
     host.docker.on(&["run"]).stdout("done\n");
     let command = interrupted(&host, &session, "exec workflow", &args, None, None);
+    let state = paths(&host).command_workflow_state_path(&session, command.as_str());
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    let marker = state.with_file_name("worktree.path");
+    std::fs::write(marker, worktree.to_str().unwrap()).unwrap();
 
     boot(&mut host).await;
     until(&host, &command, "the command ended", |v| {

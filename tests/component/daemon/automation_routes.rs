@@ -566,6 +566,7 @@ async fn a_start_deletes_the_histories_that_waited_too_long() {
             base_generation: 0,
             since: (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339(),
             worker: true,
+            git_identity: vec![],
             published: false,
         });
         lease.write_manifest(&manifest).unwrap();

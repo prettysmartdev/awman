@@ -26,7 +26,7 @@ use awman::{
         auth::{credential::SecretString, redaction::RedactionSet},
     },
 };
-use awman_test_support::TestSandbox;
+use awman_test_support::{wait_for_async, TestSandbox};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -508,6 +508,34 @@ async fn another_process_never_refuses_a_run_that_it_did_not_own() {
     world.assert_refused().await;
 }
 
+/// awman 0.15 kept no hashes and did not say whose run it was. Nobody can prove
+/// such a run, so its unredacted private copy does not wait for anyone.
+#[tokio::test]
+async fn a_run_that_an_older_awman_lost_is_refused_at_once() {
+    let world = World::new().await;
+    let id = world.lose(world.launch(false).await, &[HOST], &[], true);
+    world.offer(&[HOST], &[]);
+    {
+        let lease = world.lease();
+        std::fs::remove_file(lease.redaction_record_path(&id)).unwrap();
+        let file = lease
+            .run_dir(&id)
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("manifest.json");
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let owner = old["owner"].as_object_mut().unwrap();
+        for added in ["launch_attempted", "runtime_endpoint", "worker"] {
+            owner.remove(added);
+        }
+        std::fs::write(&file, old.to_string()).unwrap();
+    }
+    assert_eq!(world.recover(&id).await, discarded());
+    world.assert_refused().await;
+}
+
 /// A session's Git credential is there for each of its commands, so it does
 /// not count as an attempt to send the secrets.
 #[tokio::test]
@@ -593,6 +621,37 @@ fn held(outcome: Outcome) -> String {
         panic!("the profile must stay held: {outcome:?}");
     };
     reason
+}
+
+/// Something else that looks at a profile holds its lock for a moment.
+#[tokio::test]
+async fn a_profile_locked_for_a_moment_fails_neither_a_launch_nor_a_recovery() {
+    for recovers in [true, false] {
+        let world = World::new().await;
+        let id = world.crash(&[], &[], true).await;
+        if !recovers {
+            world.recover(&id).await;
+        }
+        let lease = layout(&world.session, "review")
+            .try_lock(Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let release = async {
+            let since = std::time::Instant::now();
+            wait_for_async("the lock was held", Duration::from_secs(5), || async {
+                (since.elapsed() > Duration::from_millis(200)).then_some(())
+            })
+            .await;
+            drop(lease);
+        };
+        if recovers {
+            let (outcome, ()) = tokio::join!(world.recover(&id), release);
+            assert!(!matches!(outcome, Outcome::Held { .. }), "{outcome:?}");
+        } else {
+            let (run, ()) = tokio::join!(world.resume(EARLIER), release);
+            assert!(run.is_ok(), "{:?}", run.err());
+        }
+    }
 }
 
 #[tokio::test]
@@ -889,4 +948,100 @@ async fn a_killed_command_is_resumed_by_a_new_one_with_the_same_credentials() {
         }
         no_secrets::assert_absent(&world.s.awman_home(), &[HOST, "sk-ant-crash-key"]);
     }
+}
+
+/// Ended while a waiting copy was removed: the next resume says why it is
+/// refused, and the rest goes too.
+#[tokio::test]
+async fn an_interrupted_end_of_a_wait_is_finished_by_the_next_resume() {
+    let world = World::new().await;
+    let id = world.crash(&[HOST, SENT], &[SENT], true).await;
+    world.offer(&[HOST], &[]);
+    world.recover(&id).await;
+    std::fs::remove_dir_all(world.lease().run_dir(&id)).unwrap();
+    world.offer(&[HOST], &[SENT]);
+    assert_credentials_changed(world.resume(LOST).await);
+    assert!(world.manifest().pending.is_empty());
+    assert!(!world.lease().redaction_record_path(&id).exists());
+    world.resume(EARLIER).await.unwrap();
+}
+
+/// Nothing changed, although not everything can be found where recovery looks
+/// first: the Git identity came with a flag, and the login file is being
+/// written.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_flag_or_an_unreadable_login_is_no_changed_credential() {
+    const TOKEN: &str = "sk-ant-oat01-lost-run-login";
+    let mut world = crate::command::project::journeys::World::new(
+        "command::settings_profiles::recovery::an_identity_flag_or_an_unreadable_login_is_no_changed_credential",
+    );
+    std::fs::write(world.api.join(".awman/Dockerfile.claude"), "FROM scratch\n").unwrap();
+    world.docker.on(&["info"]).stdout("daemon-a\n");
+    world
+        .docker
+        .on(&["inspect"])
+        .stderr("no such object\n")
+        .exit(1);
+    world.s.env_mut().set("CRASH_TOKEN", HOST);
+    let login = world.s.home().join(".claude/.credentials.json");
+    std::fs::create_dir_all(login.parent().unwrap()).unwrap();
+    let written = serde_json::json!({"claudeAiOauth": {
+        "accessToken": TOKEN, "refreshToken": "never-staged", "expiresAt": 4102444800000u64}});
+    std::fs::write(&login, written.to_string()).unwrap();
+    let session = world.default_session(&world.api);
+    let init = serde_json::json!({"type": "system", "subtype": "init", "session_id": LOST});
+    world
+        .docker
+        .on(&["run"])
+        .stdout(&format!("{init}\n"))
+        .hold_after_output();
+    let command = |extra: &[&str]| {
+        crate::support::awman(&world.s)
+            .current_dir(&world.api)
+            .args(["exec", "prompt", "--headless", "--agent", "claude"])
+            .args(["--settings-profile", "review"])
+            .args(["--overlay", "env(CRASH_TOKEN)"])
+            .args(["--prerequisite-identity", "Bot Person <bot@example.com>"])
+            .args(extra)
+    };
+    let mut lost = command(&["first task"]).spawn();
+    world.docker.wait_until_held(Duration::from_secs(60));
+    let file = layout(&session, "review").root().join("manifest.json");
+    let owner = awman_test_support::wait_for(
+        "the conversation in the profile's record",
+        Duration::from_secs(30),
+        || {
+            let manifest: ProfileManifest =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            manifest
+                .owner
+                .filter(|owner| !owner.observed_native_sessions.is_empty())
+        },
+    );
+    let run_dir = file.parent().unwrap().join("runs");
+    let history = run_dir
+        .join(owner.execution_id.as_str())
+        .join(".claude/projects/work");
+    std::fs::create_dir_all(&history).unwrap();
+    let line = serde_json::json!({"sessionId": LOST, "text": [HOST, TOKEN]});
+    std::fs::write(history.join(format!("{LOST}.jsonl")), format!("{line}\n")).unwrap();
+    lost.kill_and_reap();
+    world.docker.release();
+
+    let done = serde_json::json!({"type": "result", "subtype": "success",
+        "result": format!("the login is {TOKEN}")});
+    world
+        .docker
+        .on(&["run"])
+        .stdout(&format!("{init}\n{done}\n"));
+    std::fs::write(&login, r#"{"claudeAiOauth": {"acc"#).unwrap();
+    let refused = command(&["--agent-session", LOST, "go on"]).run();
+    let text = refused.stderr_text();
+    assert!(text.contains("cannot be read now"), "{text}");
+    std::fs::write(&login, written.to_string()).unwrap();
+    let output = command(&["--agent-session", LOST, "go on"]).run();
+    output.assert_success();
+    let text = format!("{}{}", output.stdout_text(), output.stderr_text());
+    assert!(text.contains("the login is ***"), "{text}");
+    no_secrets::assert_absent(&world.s.awman_home(), &[HOST, TOKEN]);
 }

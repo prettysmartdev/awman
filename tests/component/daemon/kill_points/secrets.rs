@@ -11,7 +11,7 @@ const VALUE: &str = "test-secret-kill-points-command-value";
 const LOST: &str = "5f0c4e52-7a51-4b8e-9d3a-0c6c1c6f1b11";
 
 fn data(w: &World) -> PathBuf {
-    w.paths().data_paths().root().to_path_buf()
+    w.s.awman_home()
 }
 
 fn with_secret(session: &str) -> Value {

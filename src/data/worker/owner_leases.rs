@@ -15,7 +15,7 @@ use crate::data::{
     command_status::{cancelled_result_json, CancelReason, CANCELLED_EXIT_CODE},
     error::DataError,
     fs::api_db::SqliteSessionStore,
-    ids::CommandId,
+    ids::{CommandId, LeaseId},
     wire::format_timestamp,
 };
 
@@ -178,9 +178,9 @@ impl LeaseStore {
             }
             tx.execute(
                 "INSERT OR REPLACE INTO worker_leases \
-                 (id, kind, server, server_lease_id, epoch, item_id, state, claimed_at, record, \
-                  owner, ttl_ms, expires_at) \
-                 VALUES (?1, 'owner', '', '', ?2, '', ?3, ?4, '{}', ?5, ?6, ?7)",
+                 (id, kind, server, server_lease_id, epoch, item_id, state, claimed_at, \
+                  owner, ttl_ms, expires_at, record) \
+                 VALUES (?1, 'owner', '', '', ?2, '', ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     lease.session_id,
                     lease.epoch as i64,
@@ -189,6 +189,7 @@ impl LeaseStore {
                     lease.owner,
                     lease.ttl_ms as i64,
                     format_timestamp(lease.expires_at),
+                    record_for_older_awman(lease.expires_at),
                 ],
             )?;
             let ended = end_work(&tx, &lease.session_id, reason)?;
@@ -244,6 +245,25 @@ impl LeaseStore {
             Ok(Some(work))
         })
     }
+}
+
+/// awman 0.15 reads `record` of every row as the lease of a work server, and
+/// its worker does not start if one can't be read. So that going back to it
+/// stays possible, the record of an owner lease is one that was released
+/// long ago. Nothing else reads it.
+fn record_for_older_awman(at: DateTime<Utc>) -> String {
+    serde_json::json!({
+        "id": LeaseId::new(), "server": "", "server_lease_id": "", "epoch": 0,
+        "item_id": "",
+        "item": {
+            "id": "", "title": "", "kind": "prompt", "body": "", "exec": {},
+            "repo": {"url": "", "base_ref": "", "branch": ""},
+        },
+        "job_id": null, "state": "released", "host": {"kind": "daemon"},
+        "claimed_at": at, "expires_at": at, "ended_at": at, "terminal": false,
+        "remote_input": false, "release": null,
+    })
+    .to_string()
 }
 
 /// Cancel what is queued, mark what runs, and hold the session for every
@@ -390,6 +410,22 @@ mod tests {
                 "{lease:?} {epoch:?}"
             );
         }
+    }
+
+    /// Without it, going back to awman 0.15 leaves its worker unable to start.
+    #[test]
+    fn an_older_awman_can_read_the_record_as_a_lease_that_is_over() {
+        let f = Fixture::new();
+        let record: String = f
+            .store
+            .with_conn(|conn| {
+                Ok(conn.query_row("SELECT record FROM worker_leases", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        let read: crate::data::worker::LeaseRecord = serde_json::from_str(&record).unwrap();
+        assert!(!read.state.is_active());
+        assert_eq!(read.job_id, None);
+        assert!(f.rows.list(&Default::default()).unwrap().is_empty());
     }
 
     struct Fixture {

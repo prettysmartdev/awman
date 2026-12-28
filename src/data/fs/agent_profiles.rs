@@ -122,6 +122,11 @@ pub struct ProfileOwner {
     /// later process is known to have its environment.
     #[serde(default)]
     pub worker: bool,
+    /// The fixed Git name and email that the run was given. They are not
+    /// secret, but its output is redacted with them, and a command's own flag
+    /// can have set them: nothing else on this machine knows them then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_identity: Vec<String>,
     pub session_id: String,
     pub command_id: Option<String>,
     pub runtime: String,
@@ -149,6 +154,9 @@ pub struct PendingHistory {
     /// See [`ProfileOwner::worker`].
     #[serde(default)]
     pub worker: bool,
+    /// See [`ProfileOwner::git_identity`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_identity: Vec<String>,
     /// The history is published; only its private copy is left to remove.
     #[serde(default)]
     pub published: bool,

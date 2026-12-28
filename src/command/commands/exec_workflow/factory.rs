@@ -776,6 +776,7 @@ impl CommandLayerFactory {
                 &self.engines,
                 session,
             );
+            profile.bind_git_identity(&self.grant_env)?;
             profile.bind_run_redaction(redaction, &caller)?;
             profile.bind_resource(&instance.handle_preview().name)?;
         }

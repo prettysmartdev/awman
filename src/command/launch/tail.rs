@@ -133,8 +133,10 @@ impl LaunchTail {
         instance: &dyn crate::engine::agent_runtime::AgentInstance,
         engines: &Engines,
         session: &crate::data::session::Session,
+        git_identity: &[(String, String)],
     ) -> Result<(), CommandError> {
         if let Some(profile) = self.profile.as_mut() {
+            profile.bind_git_identity(git_identity)?;
             let caller = profile_recovery::caller_values(engines, session);
             profile.bind_run_redaction(instance.output_redaction(), &caller)?;
             profile.bind_resource(&instance.handle_preview().name)?;
