@@ -130,7 +130,7 @@ reported as passed because it was skipped.
 | `release.yml` | `workflow_dispatch` (`asset`, `version`, `commit`, `key`) | one asset per run on hosted runners: `produce` builds, signs and attests the exact bytes and its native kits (two each for `awman-macos-arm64` and `awman-linux-amd64`); `validate` verifies the attestation, smoke-tests those bytes and writes the build record |
 | `images.yml` | daily schedule (04:41 UTC), `workflow_dispatch` (`mode` is `nightly`, `release` or `rehearse`; `version`, `commit`, `key`) | build, test, push by digest and attest the default agent images; move `nightly` and clean up in nightly mode |
 | `images-check.yml` (generated from `images.yml`) | pull requests that change the templates, the image list, the image code or its workflows | the same plan, build and test jobs, with no write permission and no push |
-| `images-tag.yml` | `workflow_dispatch` (`version`, `commit`, `key`), sent by `make release` | point the `vX.Y.Z` tag of each sealed image at its sealed digest |
+| `images-tag.yml` | `workflow_dispatch` (`version`, `commit`, `key`; `dry_run`, `seal_sha256`, `state_branch`), sent by `make release` | point the `vX.Y.Z` tag of each sealed image at its sealed digest; with `dry_run`, check everything and write nothing |
 | `fixtures.yml` | `workflow_dispatch` | pull the reviewed Alpine digest, derive and attest the architecture-specific (arm64 and amd64) guest fixtures, publish an immutable fixture prerelease that is never marked Latest |
 
 Fixture releases use `fixtures-<source commit>` tags and remain downloadable by
@@ -160,37 +160,57 @@ template has no entry, and when `images-check.yml` differs from `images.yml`.
 | Job of `images.yml` | Does | Writes |
 |---|---|---|
 | plan | validates the inputs and the commit, lists the images | nothing |
-| base, agent | build each image once per platform on a native hosted runner, as an OCI layout archive | nothing |
-| accept | runs `boundary-agent-images` ([testing.md](testing.md#default-agent-images)) on each archive and records the SHA-256 it accepted | nothing |
-| publish | checks that the archives are the accepted bytes, joins both platforms, pushes by digest, attests provenance, one SBOM per platform and the record, then moves the nightly tags | `packages`, `id-token`, `attestations` |
+| base, agent | build each image once per platform on a native hosted runner, test it from the inside, export it as an OCI layout archive and check that from the host | nothing |
+| accept | runs `boundary-agent-images` ([testing.md](testing.md#default-agent-images)) on each archive and reports the SHA-256 of each accepted one as a job output (`accepted_amd64`, `accepted_arm64`), which no other job can overwrite as it could an artifact | nothing |
+| publish | hashes the archives against those outputs, unpacks them itself, checks configuration and layers again without running anything from the image (`xtask/src/images/inspect.rs`), joins both platforms, makes one SBOM per platform with a checksum-pinned `syft`, pushes by digest, attests the image, the SBOMs and the record, then moves the nightly tags | `packages`, `id-token`, `attestations` |
 | cleanup | removes old versions (nightly only) | `packages` |
-| release-tags | compares every published `vX.Y.Z` image tag with its release's seal (nightly only) | nothing |
-| verdict | fails the run and names every image without a record | nothing |
+| release-tags | starts from the published releases and compares each `vX.Y.Z` image tag with the digest that release sealed (nightly only). From the first release with images on, a missing Git tag, state branch, seal or image tag fails, and so does a version tag that no seal names (`xtask/src/images/audit.rs`) | nothing |
+| verdict | fails the run when a job failed or an image has no record, and names both | nothing |
 | report | scheduled runs only: opens one issue for an image that failed two scheduled runs in a row, comments on it, and closes it when the image passes | `issues` |
 
-The one job of `images-tag.yml` has `packages: write`. No other job in the
-repository does. Neither workflow can be started by a pull request, a push or
-another workflow, uses a secret other than the job's `GITHUB_TOKEN`, a local
-action or an environment; the workflow lint rejects each. Images are never
-rebuilt between test and push.
+The one job of `images-tag.yml` has `packages: write` and reads attestations. No
+other job in the repository can write packages, and only the `report` job above
+writes issues for images. For these two workflows the lint
+(`xtask/src/gates/render/workflows/policy.rs`) also:
 
-**Nightly rule.** An image is published when it has no `nightly` yet, when its
+- allows no trigger but `schedule` and `workflow_dispatch`;
+- rejects any use of the `secrets` context (the job's own `github.token` is the
+  only credential) and any environment;
+- rejects an expression inside a script (values are passed through `env`);
+- rejects `uses`, `container` and `services` on a job, and local or container
+  actions in a step;
+- requires `persist-credentials: false` on every checkout.
+
+Images are never rebuilt between test and push. The publishing tool is compiled
+before a job logs in to the registry.
+
+**Nightly rule.** A nightly runs one at a time, and a manual one is refused off the
+default branch. An image is published when it has no `nightly` yet (a read that the
+registry refuses counts as none for this decision only), when its
 agent version, its inputs (base recipe, template, checks) or its Debian digest
 differ from the current nightly, or when that nightly is at least
 `nightly_refresh_days` (7) old. Otherwise nothing is pushed. The fixed tag
 `nightly-YYYYMMDD` is written first and `nightly` moves last, so a failure at any
 earlier step leaves `nightly` on the last good build. A second, different build
-on one UTC day is refused, because the dated tag is fixed. A failed agent image
+on one UTC day is refused, because the dated tag is fixed. `nightly` never moves to
+an image built earlier than the current one, so re-running an old job cannot
+turn it back. A failed agent image
 does not stop the others; a failed base stops all of them. There is no `latest`
 tag, and only `images-tag.yml` writes `v*` tags.
 
 **Clean-up rule.** Kept: every `v*` tag, `nightly`, any tag of unknown form,
 dated nightlies and anything else younger than `nightly_keep_days` (30), and
-every platform manifest and attestation that belongs to something kept. The rest
-is deleted. That includes what superseded, abandoned or unfinished releases pushed by
+every platform manifest and attestation that belongs to something kept. An
+attestation is recognised by its `sha256-…` tag or by the `subject` of its
+manifest. The rest is deleted, an index before the manifests it names and an
+image before its attestations; if one deletion is refused, what that version
+names stays too. That includes what superseded, abandoned or unfinished releases pushed by
 digest; the age limit exceeds the 14 days for which release evidence is valid.
-Nothing is deleted when a listing or manifest cannot be read, is inconsistent or
-exceeds 5000 versions. `cargo xtask images cleanup --dry-run` prints the plan.
+Nothing is deleted when a listing or manifest cannot be read, two full listings
+differ, the registry names a tag that the listing lacks, a kept index names an
+unlisted manifest, or a package has 5000 versions or more. One clean-up runs
+per package at a time. GitHub refuses to delete a public version with more than
+5000 downloads; that is reported and does not fail the run. `cargo xtask images cleanup --dry-run` prints the plan.
 
 ### `ci.yml` job graph
 
@@ -276,8 +296,8 @@ and break a sequence of measured main-gate budget overruns.
   rejects a tag or branch reference. Update a pin by resolving the new tag to its
   commit and editing the manifest or renderer, not the YAML.
 - Default agent images: the Debian base image by digest, Node.js and uv by
-  version and checksum in `templates/Dockerfile.base`, and the BuildKit builder
-  in `images.yml`. Debian packages and the installers of unpinned agents are not
+  version and checksum in `templates/Dockerfile.base`, and in `images.yml` the
+  BuildKit builder by digest and `syft` by version and checksum. Debian packages and the installers of unpinned agents are not
   pinned; the image's labels and SBOM record what was installed.
 - Caches (`actions/cache`) are keyed by the schema, build cell, platform image,
   triple, toolchain, profile, features, packages, nextest pin, manifest version,

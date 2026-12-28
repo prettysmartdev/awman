@@ -335,18 +335,25 @@ jobs:
             echo "arm64=$(jq -r '.platforms["linux/arm64"]' "$record")"
           } >> "$GITHUB_OUTPUT"
       # From the folders that `assemble` unpacked and checked, before the login.
-      - name: SBOM of each platform
+      - name: Pinned SBOM tool
         env:
           # From syft_1.57.2_checksums.txt of that release.
           SYFT_VERSION: "1.57.2"
           SYFT_SHA256: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
-          SYFT_CHECK_FOR_APP_UPDATE: "false"
         run: |
-          mkdir -p "$RUNNER_TEMP/syft" "$RUNNER_TEMP/sbom"
+          mkdir -p "$RUNNER_TEMP/syft"
           curl -fsSL --retry 5 --retry-delay 2 -o "$RUNNER_TEMP/syft.tar.gz" \
             "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
           echo "$SYFT_SHA256  $RUNNER_TEMP/syft.tar.gz" | sha256sum --check --strict -
           tar -xzf "$RUNNER_TEMP/syft.tar.gz" -C "$RUNNER_TEMP/syft" syft
+      - name: SBOM of each platform
+        env:
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+          # Packages and licences, without per-file records: an attested
+          # document has a size limit, and this keeps well below it.
+          SYFT_FILE_METADATA_SELECTION: none
+        run: |
+          mkdir -p "$RUNNER_TEMP/sbom"
           for arch in amd64 arm64; do
             env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
               "$RUNNER_TEMP/syft/syft" scan "oci-dir:$RUNNER_TEMP/pub/$arch" \
@@ -539,7 +546,13 @@ jobs:
         run: |
           status=0
           [ -n "$IMAGES" ] || { echo "FAIL: no plan" | tee -a "$GITHUB_STEP_SUMMARY" >&2; exit 1; }
-          names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].name')
+          # The listing is read up to three times: an API hiccup must not turn a good run red.
+          names=""
+          for attempt in 1 2 3; do
+            if names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].name'); then break; fi
+            [ "$attempt" != 3 ] || { echo "FAIL: could not list this run's artifacts" | tee -a "$GITHUB_STEP_SUMMARY" >&2; exit 1; }
+            sleep 10
+          done
           for image in $(jq -r '.[]' <<<"$IMAGES"); do
             if grep -qx "image-record-$image" <<<"$names"; then
               echo "ok: $image" >> "$GITHUB_STEP_SUMMARY"

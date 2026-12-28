@@ -108,24 +108,36 @@ awman's own state (the data directory and files holding credentials, profiles an
 
 awman publishes [default agent images](11-runtimes.md#default-agent-images) that you can use instead of building your own. An agent image runs next to your code and receives your credentials during a session, so treat its origin like that of any other program you install.
 
-**What they contain.** Debian, common development tools and one agent, installed by the same template that awman uses for a local build. The agent runs as the user `awman`, not as root. There is no `sudo`, `awman` has no password, and the only setuid programs are the ones Debian ships. The image holds no credential, token or key: before it is published, a check looks for them in the image configuration and in the places where a build could leave one, such as home folders and `/tmp`. You sign in to your agent yourself. As with a local build, awman passes credentials in when a session starts and never writes them into the image.
+**What they contain.** Debian, common development tools and one agent, installed by the same template that awman uses for a local build. The agent runs as the user `awman`, not as root. There is no `sudo`, `awman` has no password, and the only setuid programs are the ones Debian ships. The image is published without a credential, token or key: a check searches its configuration and, in every layer, the folders that a build writes to, such as home folders, `/etc`, `/opt`, `/usr/local` and `/tmp`. It does not search Debian's own files, or the text of files over 1 MiB, such as the agent's program. You sign in to your agent yourself. As with a local build, awman passes credentials in when a session starts and never writes them into the image.
 
 **How they are published.** GitHub-hosted runners build the images from awman's repository and test each platform before anything is tagged. Only the jobs that publish, tag and clean up can write to the packages, a pull request can never start those, and no stored registry password exists.
 
 ### Verifying a default image
 
-Each image has a build provenance attestation, signed through GitHub, that names the workflow and the commit it was built from. Verify it with the [GitHub CLI](https://cli.github.com/), signed in to any GitHub account:
+Each image has two kinds of attestation, signed through GitHub:
+
+- **Build provenance** names the workflow and the commit that the image was built from. It belongs to the digest of the image as a whole, the one you pin and the one a tag names.
+- **A software bill of materials (SBOM)** in SPDX format lists the Debian packages and what the agent's installer added. Each platform has its own, attached to the per-platform digest.
+
+Verify them with the [GitHub CLI](https://cli.github.com/), signed in to any GitHub account. For a release image, first look up the commit of the release's Git tag, then require exactly that commit:
 
 ```sh
-gh attestation verify oci://ghcr.io/prettysmartdev/awman-codex:v0.16.0 --repo prettysmartdev/awman --signer-workflow prettysmartdev/awman/.github/workflows/images.yml
+git ls-remote https://github.com/prettysmartdev/awman "refs/tags/v0.16.0^{}"
+gh attestation verify oci://ghcr.io/prettysmartdev/awman-codex:v0.16.0 --repo prettysmartdev/awman --signer-workflow prettysmartdev/awman/.github/workflows/images.yml --source-digest <commit>
+```
+
+For a nightly, require the main branch instead:
+
+```sh
+gh attestation verify oci://ghcr.io/prettysmartdev/awman-codex:nightly --repo prettysmartdev/awman --signer-workflow prettysmartdev/awman/.github/workflows/images.yml --source-ref refs/heads/main
 ```
 
 You can use `@sha256:<digest>` in place of the tag to check exactly what you pinned. If verification fails, don't use the image.
 
-Each platform's image also has a software bill of materials (SBOM) in SPDX format, which lists the Debian packages and what the agent's installer added. It is attached to the per-platform digest, which `docker buildx imagetools inspect <image>` lists under `Manifests`:
+To read the SBOM, use the digest of your platform, which `docker buildx imagetools inspect <image>` lists under `Manifests`. The digest of the whole image has no SBOM. For a release image:
 
 ```sh
-gh attestation verify oci://ghcr.io/prettysmartdev/awman-codex@sha256:<platform digest> --repo prettysmartdev/awman --signer-workflow prettysmartdev/awman/.github/workflows/images.yml --predicate-type https://spdx.dev/Document/v2.3 --format json --jq '.[0].verificationResult.statement.predicate' > sbom.json
+gh attestation verify oci://ghcr.io/prettysmartdev/awman-codex@sha256:<platform digest> --repo prettysmartdev/awman --signer-workflow prettysmartdev/awman/.github/workflows/images.yml --source-digest <commit> --predicate-type https://spdx.dev/Document/v2.3 --format json --jq '.[0].verificationResult.statement.predicate' > sbom.json
 ```
 
 An attestation proves where an image was built and from which source. It does not prove that the software inside has no vulnerabilities, and the agent itself comes from its vendor.

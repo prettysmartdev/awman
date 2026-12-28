@@ -87,6 +87,13 @@ fn absent(stderr: &str) -> bool {
         || s.contains("repository name not known to registry")
 }
 
+/// A read that the registry refused. Only [`current_nightly`]'s caller may
+/// take this for "nothing there yet".
+pub fn refused(error: &str) -> bool {
+    let s = error.to_ascii_lowercase();
+    s.contains("denied") || s.contains("unauthorized")
+}
+
 impl Registry for Skopeo {
     fn manifest(&self, reference: &str) -> Result<Option<Vec<u8>>> {
         let target = format!("docker://{reference}");

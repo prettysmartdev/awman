@@ -165,7 +165,7 @@ Every reference covers `linux/amd64` and `linux/arm64`; the runtime picks the pl
 | `nightly` | yes | The newest nightly build that passed its tests |
 | `nightly-YYYYMMDD` | no | The build of that day, removed after 30 days |
 
-There is no `latest` tag. If nothing changed, an image is published again only once its nightly is 7 days old, so not every day has a dated tag. If an image fails its tests one night, its `nightly` stays on the last good build. The nightly Codex image has the newest Codex version; OpenCode follows the version pinned in awman's templates.
+There is no `latest` tag. If nothing changed, an image is published again only once its nightly is 7 days old, so not every day has a dated tag. If an image fails its tests one night, its `nightly` stays on the last good build. The nightly Codex and Claude Code images have the newest version of their agent; OpenCode follows the version pinned in awman's templates.
 
 Labels say what is inside an image:
 

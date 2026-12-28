@@ -575,7 +575,9 @@ reconciliation, and timing completeness. The fake-SSH tests that execute the
 Linux payload are Linux-only: on macOS and Windows they are absent from the
 suite, not passing. Suite `xtask-pipeline` runs the fault-world scenarios of
 `make release-rehearse` and requires its list to equal the compiled registry;
-they include failed, private, unrecorded and partly tagged agent images.
+they include failed, private, unrecorded and partly tagged agent images. The
+image phases, including the dry run of the tagging job, are covered in
+`unit-xtask`.
 The image build-lease and credential-deduplication races are product contracts in
 `component-core-internals` and `component-data`; the focused release gate does
 not run them. None of this is evidence that a real Apple Containers service,
@@ -624,25 +626,46 @@ timing.
 
 ### Default agent images
 
-`boundary-agent-images` tests the exact image archives that `images.yml` later
-pushes. It is in no gate: `images.yml` and `images-check.yml` name it explicitly
-and grant `agent-images=<dir>`, a directory of OCI layout archives. A missing
-archive is `BLOCKED`, never a pass. For each image it runs `verify.sh` inside a
-container without network and then checks the exported bytes:
+Each image is checked at three points; none starts an agent session or holds a
+credential.
 
-- the agent image runs as `awman` in `/home/awman`, with no `sudo`, no password
-  and only the expected setuid programs;
-- every tool of the base works, the agent prints its version, and the licence
-  notices are present;
-- with network, `npm`, `pip`, `uv` and `rustup` install without root;
-- the labels, platform, layer format and size limit are right, no proxy or CA
-  setting and no credential is in the configuration or layers, and awman's own
-  archive import accepts the image.
+1. **While it is built** (`cargo xtask images build`): `verify.sh` runs inside the
+   image, first without network: user, home and working folder, no `sudo` and no
+   password, only the expected setuid files, every tool of the base, the agent's
+   version and the licence notices. Then, with network, `npm`, `pip`, `uv` and
+   `rustup` install without root.
+2. **From the host, on the exported bytes** (`xtask/src/images/inspect.rs`), since a
+   program in the image could answer `verify.sh` as it likes: user, folder,
+   entrypoint, labels, size, and in every layer unexpected setuid files, file
+   capabilities, `sudo` or `doas`, accounts with uid 0 or a password,
+   credentials, and proxy, mirror or CA settings of the build machine. Files over
+   1 MiB and Debian's own files under `/usr` are not searched for credentials.
+   The build runs this on its export, and the publishing job again on the accepted
+   archives.
+3. **By awman** (`boundary-agent-images`): the exact archives go through awman's own
+   archive import, up to the builtin runtime's import; a second test proves that a
+   changed archive is refused.
 
-These images never run an agent session or hold a credential. The registry side
-(push by digest, tag rules, nightly decision, clean-up plan) is covered with fakes
-in `unit-xtask`, and `boundary-templates` builds the base template. Pulling a
-published image from `ghcr.io` with `awman ready` is not covered by any suite.
+`boundary-agent-images` is in no gate: `images.yml` and `images-check.yml` name it
+explicitly and grant `agent-images=<dir>`, a directory of OCI layout archives. A
+missing archive is `BLOCKED`, never a pass.
+
+`unit-xtask` covers the rest with small synthetic images and a fake registry:
+
+- each finding of the host-side check, and that only an archive with the
+  accepted hash is read, into a new folder;
+- push by digest, fixed and moving tags, the nightly decision, and that `nightly`
+  never moves to an older build;
+- that no release tag is written unless every sealed digest is attested, and that
+  the dry run checks every pushed image and writes nothing;
+- the nightly audit of release tags: moved, missing and unknown tags, missing
+  evidence, and a release that is still being published;
+- the clean-up plan, incomplete listings and refused deletions;
+- the lint rules for the publishing workflows.
+
+`boundary-templates` builds the base template. Real `ghcr.io` behaviour, including
+where it stores attestations, and pulling a published image with `awman ready` are
+not covered by any suite.
 
 ### Broad native diagnostic
 

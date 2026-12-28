@@ -509,7 +509,7 @@ an hour.
 | pin | Pin R, its tree, the release plan bytes, policy digest and Linux destination, then create the remote ownership claim. |
 | push | Push R to `release/vX.Y.Z`, never forced. |
 | dispatch | Start the CI `release` gate (or reuse authenticated passing evidence for exactly R), the four asset builds and one `images.yml` run at R, each with a durable idempotency key. |
-| collect | Verify CI evidence; per asset verify the attested bytes, the build record and the native kit; per image verify the attested record, then read the pushed digest without a login and verify its attestation with the operator's `gh` login. One automatic rerun of a classified infrastructure failure per item: a lost runner, or a failed step that the workflow at R defines as transport (checkout, toolchain setup, artifact upload/download, attestation, and for images the builder setup, the registry login and the push by digest); any other failed step is a product failure. In the image run, a job that needs a failed job is not judged: it fails because of the first one. Native checks start as soon as their inputs verify. |
+| collect | Verify CI evidence; per asset verify the attested bytes, the build record and the native kit; per image verify the attested record, then read the pushed digest without a login and verify its attestation with the operator's `gh` login. One automatic rerun of a classified infrastructure failure per item: a lost runner, or a failed step that the workflow at R defines as transport (checkout, toolchain setup, artifact upload/download, attestation, and for images the builder setup, the download of the SBOM tool, the registry login and the push by digest); any other failed step is a product failure. In the image run, a job that needs a failed job is not judged: it fails because of the first one. Native checks start as soon as their inputs verify. |
 | native | Finish the four native checks and verify their raw results. |
 | seal | Re-authenticate the retained hosted evidence (verified CI record, every `build.json` and asset digest, every image record; missing files are recovered from the pinned run and artifact IDs, never rebuilt), and the native results, then create or adopt the owned draft, upload and reconcile the assets, write the seal. |
 | confirm | Require a passed [dry run](#default-agent-images) of `images-tag.yml` on this seal, then print the summary and ask for `y`. `YES=1` answers it. |
@@ -534,16 +534,19 @@ stops; there is no waiver.
    `release-evidence.json` keeps the records. The 14-day evidence limit applies.
 3. *Dry run* (start of `confirm`): `images-tag.yml` at R with `dry_run` does
    everything except the tagging, on this seal: it reads `seal.json` from the
-   release-state branch, compares its digest with the one the command sends,
-   logs in to the registry, and checks that every pushed digest is served and
-   attested. There is no Git tag yet, so this is the last moment at which a
+   release-state branch the command names (`state_branch`), compares its digest
+   with the one the command sends (`seal_sha256`), logs in to the registry, and
+   checks that every pushed digest is served and attested and that no version tag
+   already names another digest. A tagging run ignores both inputs. There is no Git tag yet, so this is the last moment at which a
    broken tagging job costs nothing. A passed run is kept for that seal. A
    rehearsal runs it at the end of `seal`.
 4. *Tag* (after the annotated Git tag, before the draft becomes public): one
    `images-tag.yml` run, dispatched at the Git tag so that a deleted release
    branch does not matter. It accepts only a dispatch at the release commit, a Git
    tag at that commit and a `seal.json` on the release-state branch whose digest
-   is the one in the tag message, and tags only what that seal lists. A tag that
+   is the one in the tag message, and tags only what that seal lists. Every sealed
+   digest must have a provenance attestation of `images.yml` for R before the
+   first tag is written. A tag that
    already names the sealed digest is a no-op; one that names another digest is
    refused. The command waits up to 30 minutes, then reads every tag back
    without a login.
@@ -1024,8 +1027,9 @@ a release without blocking it:
   trust root: the operator's login already tags and publishes.
 - GitHub's registry cannot make a tag immutable. The workflows refuse to move a
   `vX.Y.Z` image tag, but anyone with write access to a package could. The
-  nightly compares every release tag with its seal and reports a difference; it
-  does not prevent one. Users who pin a digest are unaffected.
+  nightly compares every release tag with its seal and fails on a difference, on
+  missing evidence and on a version tag that no seal names; it detects such a
+  change but does not prevent it. Users who pin a digest are unaffected.
 - Images are tagged just before the release becomes public, so for a short time,
   or longer if publication stops there, version tags exist without a release.
 - The dry run cannot prove everything the tagging job does after the Git tag:
@@ -1034,9 +1038,11 @@ a release without blocking it:
   private, and the workflow at the tag cannot change. A changed package
   permission is repaired and the command repeated; a defect in the workflow
   needs a new version.
-- `images.yml` holds the package write permission, so a commit on a branch that
-  a maintainer dispatches it from could push an untested image. Attestations
-  name the commit and workflow; the release accepts only R's.
+- `images.yml` refuses a nightly off the default branch, but the check is part of
+  the file. Anyone who may push a branch and dispatch workflows can edit it there
+  and push or tag an image. Unedited, a `release` dispatch from a branch pushes an
+  untagged digest only. Attestations name the commit, branch and workflow, and
+  the release accepts only R's.
 - `ghcr.io` and the vendors' installers are required during a release. The agent
   version of an unpinned agent is whatever its installer served that day; the
   seal records it.

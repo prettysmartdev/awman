@@ -212,7 +212,20 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         "nightly-decide" => {
             let record = publish::read_record(&PathBuf::from(need(rest, "--record")?))?;
             let reg = publish::Skopeo;
-            let current = publish::current_nightly(&reg, &record.repository)?;
+            // A package that was never pushed has no `nightly`. What the
+            // registry answers for such a package to a signed-in reader is
+            // not known here (anonymous readers get "denied"), so a refused
+            // read counts as "no nightly yet" for this decision only: the
+            // push that follows needs real access, and every tag write
+            // reads the registry again without this allowance.
+            let current = match publish::current_nightly(&reg, &record.repository) {
+                Ok(current) => current,
+                Err(e) if publish::refused(&format!("{e:#}")) => {
+                    eprintln!("{}: no readable nightly ({e:#})", record.name);
+                    None
+                }
+                Err(e) => return Err(e),
+            };
             let (publish, reason) = publish::nightly_decision(
                 current.as_ref(),
                 &record,

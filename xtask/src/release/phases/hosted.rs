@@ -1401,6 +1401,7 @@ const TRANSPORT_ACTIONS: &[&str] = &[
 /// and do nothing else.
 pub(in crate::release) const IMAGE_TRANSPORT_STEPS: &[&str] = &[
     "Pinned builder",
+    "Pinned SBOM tool",
     "Registry login with this job's token",
     "Push by digest",
 ];
