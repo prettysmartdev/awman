@@ -3,6 +3,9 @@
 #![cfg(unix)]
 use super::lease_exec::{Host, Options, Terminal};
 use super::support::Api;
+use awman::command::commands::api_server::owned_runtime::command_container_prefix;
+use awman::data::command_cleanups::CommandCleanupStore;
+use awman::data::ids::CommandId;
 use awman_test_support::fakes::FakeCli;
 use awman_test_support::wait_for_async;
 use serde_json::{json, Value};
@@ -174,6 +177,62 @@ async fn the_next_start_runs_the_teardown_a_cancel_skipped_beside_a_live_agent()
     assert_eq!(teardowns(&host.docker), 0, "teardown ran beside the agent");
     recover(&host.docker);
     teardown_ran_and_the_session_closed(host, &session_path).await;
+}
+
+/// How often the runtime was asked for the containers of `command`.
+fn listings(docker: &FakeCli, command: &CommandId) -> usize {
+    let filter = format!("name={}", command_container_prefix(command.as_str()));
+    let calls = docker.calls();
+    calls
+        .iter()
+        .filter(|call| call.argv[0] == "ps" && call.argv.contains(&filter))
+        .count()
+}
+
+/// While a command's own code runs, it can launch another container after any
+/// listing. An empty one then ends neither the cleanup nor the wait of the
+/// teardown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cleanup_waits_for_the_commands_own_code_and_not_only_for_its_containers() {
+    let (host, session_path) = cancelled_beside_a_live_agent(
+        "daemon::cancel_cleanup::a_cleanup_waits_for_the_commands_own_code_and_not_only_for_its_containers",
+    )
+    .await;
+    let worker = host.api().api.runtime.worker();
+    let rows = CommandCleanupStore::new(worker.store.clone());
+    let command = rows.list().unwrap().remove(0).command_id;
+    // What the command's thread holds for as long as it runs.
+    let running = worker.command_cancels.enter(command.as_str());
+    // A try that began before this may still be under way: let it end while
+    // the agent is listed.
+    let begun = listings(&host.docker, &command);
+    wait_for_async("later tries", Duration::from_secs(20), || async {
+        (listings(&host.docker, &command) >= begun + 2).then_some(())
+    })
+    .await;
+    recover(&host.docker);
+
+    let before = listings(&host.docker, &command);
+    wait_for_async(
+        "the cleanup is over or was tried again",
+        Duration::from_secs(20),
+        || async {
+            let over = rows.get(&command).unwrap().is_none();
+            (over || listings(&host.docker, &command) >= before + 4).then_some(())
+        },
+    )
+    .await;
+    assert!(
+        rows.get(&command).unwrap().is_some(),
+        "the cleanup ended while the command's code could still launch"
+    );
+    assert_eq!(teardowns(&host.docker), 0, "teardown ran beside the code");
+    let (_, session) = host.api().get(&session_path, Some(&host.key)).await;
+    assert_eq!(session["status"], "closing", "{session}");
+
+    drop(running);
+    teardown_ran_and_the_session_closed(host, &session_path).await;
+    assert!(rows.get(&command).unwrap().is_none());
 }
 
 /// Turn the worker feature off or on in the running daemon.

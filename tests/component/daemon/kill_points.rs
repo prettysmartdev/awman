@@ -9,6 +9,7 @@
 //! held. There the daemon is killed just before them, and the next write is
 //! made with awman's own code; those tests are marked CONSTRUCTED.
 #![cfg(unix)]
+mod logins;
 mod owners;
 mod secrets;
 mod world;

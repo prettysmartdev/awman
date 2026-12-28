@@ -918,8 +918,17 @@ fn host_settings_spec(name: &str) -> super::host_settings::HostSettingsSpec {
             "claude" => &[".claude/.credentials.json"],
             "codex" => &[".codex/auth.json"],
             "opencode" | "opencode-v2" => &[".local/share/opencode/auth.json"],
-            "copilot" => &[".copilot/mcp-oauth-config", ".copilot/mcp-secrets"],
-            "cline" => &[".cline/data/secrets.json"],
+            // `config.json` and `providers.json` are settings that also hold
+            // the login, so their other long strings are hidden with it.
+            "copilot" => &[
+                ".copilot/config.json",
+                ".copilot/mcp-oauth-config",
+                ".copilot/mcp-secrets",
+            ],
+            "cline" => &[
+                ".cline/data/secrets.json",
+                ".cline/data/settings/providers.json",
+            ],
             "antigravity" => &[".gemini/antigravity-cli/antigravity-oauth-token"],
             _ => &[],
         }),
