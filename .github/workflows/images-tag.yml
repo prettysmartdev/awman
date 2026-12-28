@@ -7,8 +7,14 @@
 #   - The digests come from seal.json on the release's state branch, and that
 #     file must hash to the seal digest in the annotated Git tag. No digest
 #     is taken from an input.
+#   - With `dry_run` it writes no tag and needs no Git tag: the command names
+#     the state branch and the seal's digest, and the job checks that seal, the
+#     login, and that each pushed digest is served and attested. The command
+#     runs this before the confirmation. A tagging run ignores both inputs.
 #   - A tag that already names the sealed digest is left alone. A tag that
 #     names another digest is refused: a release tag never moves.
+#   - Before the first tag, every sealed digest must have a build provenance
+#     attestation of images.yml for this very commit.
 #   - Running it again is harmless, so the release command may repeat it. The
 #     command's own anonymous read of each tag is the proof, not this run.
 #
@@ -31,6 +37,18 @@ on:
         description: Idempotency key of the release attempt (set by the command)
         type: string
         required: true
+      dry_run:
+        description: Check everything, write no tag
+        type: boolean
+        default: false
+      seal_sha256:
+        description: Dry run only; the SHA-256 of the seal
+        type: string
+        default: ""
+      state_branch:
+        description: Dry run only; the release-state branch that holds the seal
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -45,6 +63,7 @@ env:
   CARGO_INCREMENTAL: "0"
   RELEASE_VERSION: ${{ inputs.version }}
   COMMIT: ${{ inputs.commit }}
+  DRY_RUN: ${{ inputs.dry_run }}
 
 defaults:
   run:
@@ -58,6 +77,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      attestations: read
     steps:
       - name: The dispatched ref must be the release commit
         run: |
@@ -69,31 +89,48 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)
         with:
           toolchain: "1.94.0"
+      # Compiled before this job has a token in its environment.
+      - name: Build the tool
+        run: |
+          cargo build --locked --quiet -p xtask
+          echo "XTASK=$PWD/target/debug/xtask" >> "$GITHUB_ENV"
       - name: The sealed digests, checked against the Git tag
         env:
           GH_TOKEN: ${{ github.token }}
+          DRY_SEAL_SHA256: ${{ inputs.seal_sha256 }}
+          DRY_STATE_BRANCH: ${{ inputs.state_branch }}
         run: |
           set -euo pipefail
           # The checkout keeps no credentials; fetch the two refs with this job's read token.
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --force origin \
-            "refs/tags/$RELEASE_VERSION:refs/tags/$RELEASE_VERSION" \
-            "refs/heads/awman-release-state/$RELEASE_VERSION:refs/awman/release-state"
-          [ "$(git cat-file -t "refs/tags/$RELEASE_VERSION")" = tag ] || { echo "$RELEASE_VERSION is not an annotated tag" >&2; exit 1; }
-          [ "$(git rev-parse "refs/tags/$RELEASE_VERSION^{commit}")" = "$COMMIT" ] || { echo "the tag does not point at $COMMIT" >&2; exit 1; }
+          fetch() { git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --force origin "$@"; }
           [ "$(git rev-parse HEAD)" = "$COMMIT" ]
-          expected=$(git cat-file tag "refs/tags/$RELEASE_VERSION" | sed -n 's/^awman-release-seal: sha256:\([0-9a-f]\{64\}\)$/\1/p')
-          [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "the tag names no seal" >&2; exit 1; }
+          if [ "$DRY_RUN" = true ]; then
+            [[ "$DRY_STATE_BRANCH" =~ ^awman-release-state/[A-Za-z0-9.-]+$ ]] || { echo "bad state branch" >&2; exit 1; }
+            fetch "refs/heads/$DRY_STATE_BRANCH:refs/awman/release-state"
+            expected="$DRY_SEAL_SHA256"
+          else
+            fetch "refs/tags/$RELEASE_VERSION:refs/tags/$RELEASE_VERSION" \
+              "refs/heads/awman-release-state/$RELEASE_VERSION:refs/awman/release-state"
+            [ "$(git cat-file -t "refs/tags/$RELEASE_VERSION")" = tag ] || { echo "$RELEASE_VERSION is not an annotated tag" >&2; exit 1; }
+            [ "$(git rev-parse "refs/tags/$RELEASE_VERSION^{commit}")" = "$COMMIT" ] || { echo "the tag does not point at $COMMIT" >&2; exit 1; }
+            expected=$(git cat-file tag "refs/tags/$RELEASE_VERSION" | sed -n 's/^awman-release-seal: sha256:\([0-9a-f]\{64\}\)$/\1/p')
+          fi
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "no seal digest to check against" >&2; exit 1; }
           seal="$RUNNER_TEMP/seal.json"
           git cat-file blob refs/awman/release-state:seal.json > "$seal"
           printf '%s  %s\n' "$expected" "$seal" | sha256sum --check --strict -
-          jq -e --arg v "$RELEASE_VERSION" --arg c "$COMMIT" \
-            '.version == $v and .commit == $c and (.images | length > 0) and all(.images[]; .pushed == true)' "$seal" >/dev/null \
+          # Only a rehearsal seals images that were not pushed, and it never tags.
+          jq -e --arg v "$RELEASE_VERSION" --arg c "$COMMIT" --arg dry "$DRY_RUN" \
+            '.version == $v and .commit == $c and (.images | length > 0) and ($dry == "true" or all(.images[]; .pushed == true))' "$seal" >/dev/null \
             || { echo "the seal is not for this release, or lists no pushed images" >&2; exit 1; }
-      - name: Write the release tag on each image, once
+      - name: Write the release tag on each image, once (a dry run only checks)
         env:
           GH_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
         run: |
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
-          cargo run --locked --quiet -p xtask -- images tag-release --version "$RELEASE_VERSION" --seal "$RUNNER_TEMP/seal.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          dry=()
+          [ "$DRY_RUN" != true ] || dry=(--dry-run)
+          "$XTASK" images tag-release --version "$RELEASE_VERSION" --seal "$RUNNER_TEMP/seal.json" \
+            --repo "$GITHUB_REPOSITORY" --commit "$COMMIT" "${dry[@]}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"

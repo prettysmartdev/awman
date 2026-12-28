@@ -79,14 +79,102 @@ fn hosted_matrix(job: &Value) -> bool {
                     .all(|row| row["runner"].as_str().is_some_and(|r| hosted.contains(&r)))
         })
 }
-/// Workflows that may write packages. They must not be startable from a pull
-/// request or by another workflow, must not read secrets and must not run
-/// local actions.
+/// Workflows that may write packages; `publishing_rules` holds for them.
 fn publishes_images(path: &str) -> bool {
     matches!(
         path.rsplit('/').next().unwrap_or(path),
         "images.yml" | "images-tag.yml"
     )
+}
+/// Whether an expression names the `secrets` context in any form:
+/// `secrets.X`, `secrets['X']`, `toJSON(secrets)`. Contexts ignore case.
+fn names_secrets(expression: &str) -> bool {
+    expression
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .any(|word| word.eq_ignore_ascii_case("secrets"))
+}
+/// Every scalar of the document that uses the `secrets` context. `if:` is an
+/// expression also without `${{ }}`.
+fn secret_uses(v: &Value, is_if: bool, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => {
+            let inside = s
+                .split("${{")
+                .skip(1)
+                .any(|part| names_secrets(part.split("}}").next().unwrap_or(part)));
+            if inside || (is_if && names_secrets(s)) {
+                out.push(s.trim().to_string());
+            }
+        }
+        Value::Sequence(items) => items.iter().for_each(|i| secret_uses(i, false, out)),
+        Value::Mapping(map) => {
+            for (k, v) in map {
+                secret_uses(k, false, out);
+                secret_uses(v, k.as_str() == Some("if"), out);
+            }
+        }
+        Value::Tagged(t) => secret_uses(&t.value, is_if, out),
+        _ => {}
+    }
+}
+/// The rules for a workflow with a job that may write packages. Everything
+/// is an allowlist where it can be: what GitHub adds later is refused.
+fn publishing_rules(path: &str, doc: &Value, out: &mut Vec<String>) {
+    let on = &doc["on"];
+    let triggers: Vec<String> = match on.as_mapping() {
+        Some(map) => map
+            .keys()
+            .map(|k| k.as_str().unwrap_or("<invalid>").to_string())
+            .collect(),
+        None => strings(on).into_iter().map(str::to_string).collect(),
+    };
+    if triggers.is_empty() {
+        out.push(format!(
+            "{path}: a publishing workflow must name its triggers"
+        ));
+    }
+    for t in triggers {
+        if !["schedule", "workflow_dispatch"].contains(&t.as_str()) {
+            out.push(format!(
+                "{path}: a workflow that may write packages must not have the {t} trigger"
+            ));
+        }
+    }
+    let mut secrets = Vec::new();
+    secret_uses(doc, false, &mut secrets);
+    for s in secrets {
+        out.push(format!("{path}: must not consume secrets: {s}"));
+    }
+    for (id, job) in doc["jobs"].as_mapping().into_iter().flatten() {
+        let id = id.as_str().unwrap_or("<invalid>");
+        for key in ["uses", "container", "services", "secrets"] {
+            if job.get(key).is_some() {
+                out.push(format!("{path}: job {id} must not have `{key}`"));
+            }
+        }
+        for step in job["steps"].as_sequence().into_iter().flatten() {
+            if step["run"].as_str().is_some_and(|r| r.contains("${{")) {
+                out.push(format!(
+                    "{path}: job {id} puts an expression into a script; pass it through `env`"
+                ));
+            }
+            let uses = step["uses"].as_str().unwrap_or("").to_ascii_lowercase();
+            if uses.starts_with("./") {
+                out.push(format!("{path}: job {id} must not execute local actions"));
+            }
+            if uses.starts_with("docker://") {
+                out.push(format!("{path}: job {id} must not run a container action"));
+            }
+            let keep = &step["with"]["persist-credentials"];
+            if uses.starts_with("actions/checkout@")
+                && !(keep.as_bool() == Some(false) || keep.as_str() == Some("false"))
+            {
+                out.push(format!(
+                    "{path}: job {id} checks out without `persist-credentials: false`"
+                ));
+            }
+        }
+    }
 }
 fn allowed_write(path: &str, job: &str, scope: &str) -> bool {
     matches!(
@@ -97,7 +185,7 @@ fn allowed_write(path: &str, job: &str, scope: &str) -> bool {
             | ("nightly.yml", "flake-hunt", "issues")
             // Default agent images (issue #204). Packages are written with the
             // job's own token, only by these jobs, and neither workflow has a
-            // pull-request or workflow_call trigger (checked in `verify`).
+            // trigger other than a schedule or a dispatch (`publishing_rules`).
             | (
                 "images.yml",
                 "publish",
@@ -154,20 +242,7 @@ pub fn verify(path: &str, input: &str) -> Vec<String> {
         out.push(format!("{path}: pull_request_target is forbidden"));
     }
     if publishes_images(path) {
-        for trigger in [
-            "pull_request",
-            "workflow_call",
-            "push",
-            "merge_group",
-            "workflow_run",
-            "issue_comment",
-        ] {
-            if triggers.get(trigger).is_some() || strings(triggers).contains(&trigger) {
-                out.push(format!(
-                    "{path}: a workflow that may write packages must not have the {trigger} trigger"
-                ));
-            }
-        }
+        publishing_rules(path, &doc, &mut out);
     }
     permissions(path, "<workflow>", &doc["permissions"], &mut out);
     let Some(jobs) = doc["jobs"].as_mapping() else {
@@ -194,7 +269,7 @@ pub fn verify(path: &str, input: &str) -> Vec<String> {
         if job.get("environment").is_some() {
             out.push(format!("{path}: job {id} must not require an environment"));
         }
-        if path.ends_with("release.yml") || publishes_images(path) {
+        if path.ends_with("release.yml") {
             if body.contains("secrets.")
                 || body.contains("secrets[")
                 || job.get("secrets").is_some()
@@ -280,23 +355,118 @@ mod image_workflow_tests {
         );
     }
 
+    /// `BASE` with a dispatch trigger and `tail` added to its one job.
+    fn image_errors(tail: &str) -> String {
+        verify(
+            "images.yml",
+            &format!("on: {{workflow_dispatch: {{}}}}\n{BASE}{tail}"),
+        )
+        .join("\n")
+    }
+
     #[test]
-    fn a_publishing_workflow_cannot_start_from_a_pull_request_or_read_secrets() {
-        for trigger in ["pull_request", "workflow_call", "push"] {
-            let errors =
-                verify("images.yml", &format!("on: {{{trigger}: {{}}}}\n{BASE}")).join("\n");
+    fn a_publishing_workflow_starts_only_from_a_schedule_or_a_dispatch() {
+        for trigger in [
+            "pull_request",
+            "pull_request_review",
+            "pull_request_review_comment",
+            "workflow_call",
+            "workflow_run",
+            "repository_dispatch",
+            "push",
+            "merge_group",
+            "issues",
+            "issue_comment",
+            "discussion_comment",
+            "release",
+            "a_trigger_of_the_future",
+        ] {
+            for on in [
+                format!("on: {{schedule: [], {trigger}: {{}}}}"),
+                format!("on: [workflow_dispatch, {trigger}]"),
+                format!("on: {trigger}"),
+            ] {
+                for path in ["images.yml", "images-tag.yml"] {
+                    let errors = verify(path, &format!("{on}\n{BASE}")).join("\n");
+                    assert!(
+                        errors.contains(&format!("must not have the {trigger} trigger")),
+                        "{on}: {errors}"
+                    );
+                }
+            }
+        }
+        assert!(verify("images.yml", BASE)
+            .join("\n")
+            .contains("must name its triggers"));
+        let both = format!("on: {{schedule: [], workflow_dispatch: {{}}}}\n{BASE}");
+        assert!(verify("images.yml", &both).is_empty());
+    }
+
+    #[test]
+    fn a_publishing_workflow_names_no_secret_in_any_form() {
+        for expression in [
+            "secrets.X",
+            "secrets['X']",
+            "toJSON(secrets)",
+            "SECRETS.X",
+            "github.token || secrets.X",
+        ] {
+            let errors = image_errors(&format!("    env: {{T: \"${{{{ {expression} }}}}\"}}\n"));
             assert!(
-                errors.contains(&format!("must not have the {trigger} trigger")),
-                "{errors}"
+                errors.contains("must not consume secrets"),
+                "{expression}: {errors}"
             );
         }
-        let secret = format!(
-            "on: {{workflow_dispatch: {{}}}}\n{BASE}    env: {{T: \"${{{{ secrets.X }}}}\"}}\n"
+        // Outside the jobs, and in an `if` without braces.
+        let top = format!(
+            "on: {{workflow_dispatch: {{}}}}\nenv: {{T: \"${{{{ secrets.X }}}}\"}}\n{BASE}"
         );
-        assert!(
-            verify("images-tag.yml", &secret.replace("publish:", "tag:"))
-                .join("\n")
-                .contains("must not consume secrets")
+        assert!(verify("images-tag.yml", &top.replace("publish:", "tag:"))
+            .join("\n")
+            .contains("must not consume secrets"));
+        assert!(image_errors("    if: secrets.X != ''\n").contains("must not consume secrets"));
+        // The word in a script or a name, and the job's own token, are fine.
+        let fine = "    steps:\n      - name: no secrets here\n        env: {T: \"${{ github.token }}\"}\n        run: echo secrets\n";
+        assert_eq!(image_errors(fine), "");
+    }
+
+    #[test]
+    fn a_publishing_workflow_has_no_expression_in_a_script() {
+        let errors = image_errors("    steps:\n      - run: echo ${{ inputs.version }}\n");
+        assert!(errors.contains("pass it through `env`"), "{errors}");
+        let through_env =
+            "    steps:\n      - env: {V: \"${{ inputs.version }}\"}\n        run: echo \"$V\"\n";
+        assert_eq!(image_errors(through_env), "");
+    }
+
+    #[test]
+    fn a_publishing_job_runs_no_foreign_workflow_or_container() {
+        for (tail, why) in [
+            ("    uses: o/r/.github/workflows/x.yml@abc\n", "`uses`"),
+            ("    container: x/y\n", "`container`"),
+            ("    services: {db: {image: x}}\n", "`services`"),
+            ("    secrets: inherit\n", "`secrets`"),
+            ("    steps:\n      - uses: ./x\n", "local actions"),
+            ("    steps:\n      - uses: docker://x\n", "container action"),
+        ] {
+            let errors = image_errors(tail);
+            assert!(errors.contains(why), "{tail}: {errors}");
+        }
+    }
+
+    #[test]
+    fn a_publishing_checkout_keeps_no_credentials() {
+        let step = |with: &str| format!("    steps:\n      - uses: actions/checkout@abc\n{with}");
+        for bad in [
+            "",
+            "        with: {fetch-depth: 1}\n",
+            "        with: {persist-credentials: true}\n",
+        ] {
+            assert!(image_errors(&step(bad)).contains("persist-credentials"));
+        }
+        assert_eq!(
+            image_errors(&step("        with: {persist-credentials: false}\n")),
+            ""
         );
     }
 

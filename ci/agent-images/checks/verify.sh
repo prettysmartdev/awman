@@ -5,6 +5,11 @@
 # as the user and with the environment the image gives the agent. No model
 # call and no credential: the offline part runs without any network.
 #
+# This proves that the image works. It is no security boundary: it runs with
+# the image's own bash, find and grep, which an installer could have replaced.
+# What must hold against a bad image is checked again from the host, on the
+# exported bytes (xtask/src/images/inspect.rs).
+#
 #   verify.sh offline      user, workspace, tools, no sudo, the agent's version
 #   verify.sh installers   npm, pip, uv and rustup install into the home folder
 #
@@ -34,11 +39,9 @@ offline() {
   case "$pw" in ''|'!'*|'*'*) ;; *) fail "awman has a password" ;; esac
   # Files that run with another user's rights: only the ones Debian ships.
   { find / -xdev -type f -perm /6000 2>/dev/null || true; } | sort > "$out/setuid.txt"
+  # The host reads the same list against the exported layers (xtask).
   while read -r f; do
-    case "$f" in
-      /usr/bin/chage|/usr/bin/chfn|/usr/bin/chsh|/usr/bin/expiry|/usr/bin/gpasswd|/usr/bin/mount|/usr/bin/newgrp|/usr/bin/passwd|/usr/bin/su|/usr/bin/umount|/usr/bin/ssh-agent|/usr/bin/wall|/usr/bin/write|/usr/sbin/unix_chkpwd|/usr/lib/openssh/ssh-keysign) ;;
-      *) fail "unexpected setuid or setgid file $f" ;;
-    esac
+    grep -qxF -- "$f" /awman-checks/setuid-allowed.txt || fail "unexpected setuid or setgid file $f"
   done < "$out/setuid.txt"
 
   : > "$out/tools.txt"

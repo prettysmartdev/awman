@@ -56,6 +56,16 @@ jobs:
         run: |
           [ "$GITHUB_SHA" = "$COMMIT" ] || { echo "dispatched at $GITHUB_SHA, not $COMMIT" >&2; exit 1; }
           [[ "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be vX.Y.Z" >&2; exit 1; }
+      # A schedule always runs on the default branch; a dispatch may not. This
+      # stops a mistake, not somebody who may edit this file on a branch.
+      - name: A nightly is published from the default branch only
+        if: ${{ env.MODE == 'nightly' && github.event_name == 'workflow_dispatch' }}
+        env:
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          [ -n "$DEFAULT_BRANCH" ] && [ "$REF" = "refs/heads/$DEFAULT_BRANCH" ] \
+            || { echo "a nightly runs on the default branch, not on $REF" >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -105,20 +115,12 @@ jobs:
         run: |
           cargo run --locked --quiet -p xtask -- images build --image awman-base --out "$RUNNER_TEMP/out" \
             --version "$IMAGE_VERSION" --commit "$GITHUB_SHA" --created "$CREATED"
-      - name: SBOM of the exported image
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          image: oci-archive:${{ runner.temp }}/out/awman-base.tar
-          format: spdx-json
-          output-file: ${{ runner.temp }}/out/awman-base.spdx.json
-          upload-artifact: false
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-awman-base-${{ matrix.platform.arch }}
           path: |
             ${{ runner.temp }}/out/awman-base.tar
             ${{ runner.temp }}/out/awman-base.platform.json
-            ${{ runner.temp }}/out/awman-base.spdx.json
           if-no-files-found: error
           retention-days: 14
 
@@ -157,20 +159,12 @@ jobs:
           cargo run --locked --quiet -p xtask -- images build --image "$IMAGE" --out "$RUNNER_TEMP/out" \
             --base "$RUNNER_TEMP/out/awman-base" \
             --version "$IMAGE_VERSION" --commit "$GITHUB_SHA" --created "$CREATED"
-      - name: SBOM of the exported image
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          image: oci-archive:${{ runner.temp }}/out/${{ matrix.image }}.tar
-          format: spdx-json
-          output-file: ${{ runner.temp }}/out/${{ matrix.image }}.spdx.json
-          upload-artifact: false
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-${{ matrix.image }}-${{ matrix.platform.arch }}
           path: |
             ${{ runner.temp }}/out/${{ matrix.image }}.tar
             ${{ runner.temp }}/out/${{ matrix.image }}.platform.json
-            ${{ runner.temp }}/out/${{ matrix.image }}.spdx.json
           if-no-files-found: error
           retention-days: 14
 
@@ -183,6 +177,12 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 45
+    # Image name to SHA-256, one output per architecture: only the matrix leg
+    # of that architecture sets it. An output cannot be written by another job
+    # of this run; an artifact could be.
+    outputs:
+      accepted_amd64: ${{ steps.accept.outputs.accepted_amd64 }}
+      accepted_arm64: ${{ steps.accept.outputs.accepted_arm64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -202,12 +202,13 @@ jobs:
           pattern: image-*-${{ matrix.platform.arch }}
           path: ${{ runner.temp }}/built
       - name: Run awman's image checks on each archive
+        id: accept
         env:
           IMAGES: ${{ needs.plan.outputs.images }}
           ARCH: ${{ matrix.platform.arch }}
         run: |
           cargo xtask test install-runner
-          mkdir -p "$RUNNER_TEMP/accepted"
+          accepted='{}'
           status=0
           for image in $(jq -r '.[]' <<<"$IMAGES"); do
             tar="$RUNNER_TEMP/built/image-$image-$ARCH/$image.tar"
@@ -222,22 +223,17 @@ jobs:
             if AWMAN_TEST_HOST_RESOURCES="agent-images=$one" \
                 bash tools/ci-test-home.sh cargo xtask test run --suite boundary-agent-images \
                 --evidence-dir "$RUNNER_TEMP/evidence/$image"; then
-              sha256sum "$tar" | cut -d ' ' -f 1 > "$RUNNER_TEMP/accepted/$image"
+              sha=$(sha256sum "$tar" | cut -d ' ' -f 1)
+              accepted=$(jq -c --arg i "$image" --arg s "$sha" '. + {($i): $s}' <<<"$accepted")
               echo "accepted: $image ($ARCH)" >> "$GITHUB_STEP_SUMMARY"
             else
               echo "::error::awman refused $image ($ARCH)" | tee -a "$GITHUB_STEP_SUMMARY"
               status=1
             fi
           done
+          # Written also when an image was refused: the others are published.
+          echo "accepted_$ARCH=$accepted" >> "$GITHUB_OUTPUT"
           exit "$status"
-      - name: Which archives were accepted
-        if: ${{ always() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: accepted-${{ matrix.platform.arch }}
-          path: ${{ runner.temp }}/accepted
-          if-no-files-found: warn
-          retention-days: 14
       - name: Test evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

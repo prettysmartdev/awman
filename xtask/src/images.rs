@@ -5,19 +5,24 @@
 //!   plan                                   JSON for the image workflows
 //!   build --image N --out DIR [--base DIR] [--version V] [--commit C] [--created T]
 //!                                          build, test and export one image for this architecture
-//!   assemble --image N --from DIR… --out DIR --mode M --version V --commit C
-//!                                          join the platforms into one index and write image.json
+//!   assemble --image N (--from DIR --sha256 H)… --out DIR --mode M --version V --commit C --created T
+//!                                          check the accepted archives again, join the platforms into one
+//!                                          index and write image.json; unpacks to <out>/<arch>
 //!   push --record FILE --layout DIR        push by digest only, no tag
 //!   nightly-decide --record FILE           did anything change since the current nightly?
 //!   tag-nightly --record FILE              write nightly-YYYYMMDD and move nightly
-//!   tag-release --version V --seal FILE    write vX.Y.Z for each sealed digest, once
+//!   check-release-tags --releases DIR      every vX.Y.Z image tag still names its sealed digest
+//!   tag-release --version V --seal FILE --repo O/R --commit C [--dry-run]
+//!                                          write vX.Y.Z for each sealed and attested digest, once
 //!   cleanup --image N --owner O [--user] [--dry-run]
 //!                                          remove old nightlies, never what a release reaches
 //!
 //! Building never pushes. See `ci/agent-images.toml` for what is published.
+pub mod audit;
 pub mod build;
 pub mod check_workflow;
 pub mod cleanup;
+pub mod inspect;
 pub mod list;
 pub mod oci;
 pub mod publish;
@@ -37,6 +42,31 @@ pub fn now_rfc3339() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
+/// Both variables are for a build on a developer's machine: one changes what
+/// is built and switches a check off, the other changes where it is pushed.
+fn refuse_overrides(var: &dyn Fn(&str) -> bool) -> Result<()> {
+    if var("GITHUB_ACTIONS") {
+        for name in [build::EXTRA_ARGS_ENV, list::LOCAL_REGISTRY_ENV] {
+            anyhow::ensure!(!var(name), "{name} must not be set on GitHub Actions");
+        }
+    }
+    Ok(())
+}
+
+/// The versions of a package, all pages.
+fn listing(gh: &dyn Fn(&[&str]) -> Result<String>, base: &str) -> Result<Vec<cleanup::Version>> {
+    let mut versions = Vec::new();
+    for page in 1..=50 {
+        let batch = cleanup::parse_versions(&gh(&[&format!("{base}?per_page=100&page={page}")])?)?;
+        let last = batch.len() < 100;
+        versions.extend(batch);
+        if last {
+            return Ok(versions);
+        }
+    }
+    bail!("{base}: too many versions to list safely")
+}
+
 pub fn run(args: &[String]) -> Result<ExitCode> {
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
@@ -44,6 +74,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         );
         return Ok(ExitCode::from(2));
     };
+    refuse_overrides(&|name| std::env::var_os(name).is_some())?;
     let root = crate::gates::root();
     let list = list::load(&root)?;
     match cmd.as_str() {
@@ -108,34 +139,59 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         "assemble" => {
             let image = list.image(&need(rest, "--image")?)?;
             let out = PathBuf::from(need(rest, "--out")?);
+            // What was accepted goes into a new folder, never beside older files.
+            std::fs::create_dir(&out)
+                .with_context(|| format!("--out {} must be a new folder", out.display()))?;
             let mut builds = Vec::new();
             let mut args = rest.iter();
             while let Some(a) = args.next() {
                 if a == "--from" {
                     let dir = PathBuf::from(args.next().context("--from DIR")?);
-                    let record: build::PlatformRecord = crate::release::util::read_json(
-                        &dir.join(format!("{}.platform.json", image.name)),
-                    )?;
-                    builds.push((
-                        record,
-                        oci::read_platform(&build::layout_dir(&dir.join(&image.name))?)?,
-                    ));
+                    let sha = match (args.next().map(String::as_str), args.next()) {
+                        (Some("--sha256"), Some(sha)) => sha,
+                        _ => bail!("--from DIR must be followed by --sha256 HASH"),
+                    };
+                    let n = builds.len();
+                    let unpacked = out.join(format!("platform-{n}"));
+                    let (record, layout) = build::accepted(&dir, &image.name, sha, &unpacked)?;
+                    builds.push((record, layout));
                 }
             }
+            let stamp = publish::Stamp {
+                mode: &need(rest, "--mode")?,
+                version: &need(rest, "--version")?,
+                commit: &need(rest, "--commit")?,
+                created: &need(rest, "--created")?,
+            };
             let layout = out.join(&image.name);
-            std::fs::create_dir_all(&layout)?;
-            let record = publish::assemble(
+            let record = publish::assemble(&image, &builds, &layout, &stamp, &list.platforms)?;
+            // The build jobs checked this too, but they run what the image
+            // installs. This job judges the same bytes for itself. The label
+            // values are computed here, not taken from their records.
+            let labels = build::labels(
                 &image,
-                &builds,
-                &layout,
-                &publish::Stamp {
-                    mode: &need(rest, "--mode")?,
-                    version: &need(rest, "--version")?,
-                    commit: &need(rest, "--commit")?,
-                    created: &flag(rest, "--created").unwrap_or_else(now_rfc3339),
-                },
-                &list.platforms,
-            )?;
+                record.agent_version.as_deref(),
+                &build::inputs(&root, &image, &list)?,
+                build::base_digest(&list),
+                (stamp.version, stamp.commit, stamp.created),
+            );
+            let setuid = inspect::setuid_allowed(&root)?;
+            for (_, platform) in &builds {
+                inspect::check(
+                    platform,
+                    &inspect::Rules {
+                        name: &image.name,
+                        is_agent: image.agent.is_some(),
+                        labels: &labels,
+                        max_compressed_mib: image.max_compressed_mib,
+                        setuid: &setuid,
+                        build_machine_settings: std::env::var_os(build::EXTRA_ARGS_ENV).is_some(),
+                    },
+                )?;
+                // The SBOM is made from this folder.
+                let arch = platform.platform.trim_start_matches("linux/");
+                std::fs::rename(&platform.layout, out.join(arch))?;
+            }
             crate::release::util::write_json(&out.join("image.json"), &record)?;
             println!("{}", serde_json::to_string_pretty(&record)?);
             Ok(ExitCode::SUCCESS)
@@ -156,11 +212,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         "nightly-decide" => {
             let record = publish::read_record(&PathBuf::from(need(rest, "--record")?))?;
             let reg = publish::Skopeo;
-            let nightly = format!("{}:nightly", record.repository);
-            let current = match publish::Registry::manifest(&reg, &nightly)? {
-                Some(_) => Some(publish::Registry::labels(&reg, &nightly)?),
-                None => None,
-            };
+            let current = publish::current_nightly(&reg, &record.repository)?;
             let (publish, reason) = publish::nightly_decision(
                 current.as_ref(),
                 &record,
@@ -173,27 +225,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         }
         "tag-nightly" => {
             let record = publish::read_record(&PathBuf::from(need(rest, "--record")?))?;
-            anyhow::ensure!(
-                record.mode == "nightly" && record.pushed,
-                "{}: not a pushed nightly build",
-                record.name
-            );
-            anyhow::ensure!(
-                record.version.starts_with("nightly-"),
-                "{}: version {}",
-                record.name,
-                record.version
-            );
-            let reg = publish::Skopeo;
-            // The dated tag first: if the move fails, `nightly` is where it was.
-            let dated = publish::set_tag(
-                &reg,
-                &record.repository,
-                &record.index,
-                &record.version,
-                false,
-            )?;
-            let moved = publish::set_tag(&reg, &record.repository, &record.index, "nightly", true)?;
+            let (dated, moved) = publish::tag_nightly(&publish::Skopeo, &record)?;
             println!(
                 "{}: {} {dated:?}, nightly {moved:?}",
                 record.repository, record.version
@@ -201,33 +233,42 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         "check-release-tags" => {
-            // One `<version>.json` seal per published release, already
-            // checked against its Git tag by the caller.
-            let dir = PathBuf::from(need(rest, "--seals")?);
-            let mut seals = Vec::new();
-            for entry in std::fs::read_dir(&dir).with_context(|| dir.display().to_string())? {
-                let path = entry?.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                let version = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .context("seal file name")?
-                    .to_string();
-                seals.push((version, crate::release::util::read_json(&path)?));
+            // `published` lists the versions with a release that is not a
+            // draft; `tags/<version>` holds each annotated tag object and
+            // `seals/<version>` each seal.json that exists.
+            let dir = PathBuf::from(need(rest, "--releases")?);
+            let mut releases: std::collections::BTreeMap<String, audit::Release> =
+                Default::default();
+            for version in std::fs::read_to_string(dir.join("published"))?.lines() {
+                releases.entry(version.trim().into()).or_default().published = true;
             }
-            seals.sort_by(|a, b| a.0.cmp(&b.0));
-            let problems = publish::release_tags_intact(&publish::Skopeo, &seals)?;
-            for p in &problems {
-                eprintln!("FAIL: {p}");
+            for kind in ["tags", "seals"] {
+                for entry in std::fs::read_dir(dir.join(kind)).context(kind)? {
+                    let path = entry?.path();
+                    let version = path.file_name().unwrap_or_default().to_string_lossy();
+                    let release = releases.entry(version.into_owned()).or_default();
+                    let bytes = std::fs::read(&path)?;
+                    if kind == "tags" {
+                        release.tag = Some(String::from_utf8_lossy(&bytes).into_owned());
+                    } else {
+                        release.seal = Some(bytes);
+                    }
+                }
+            }
+            let repositories: Vec<String> =
+                list.images().into_iter().map(|i| i.repository).collect();
+            let report = audit::release_tags(&publish::Skopeo, &repositories, &releases)?;
+            for n in &report.notes {
+                println!("{n}");
+            }
+            for p in &report.problems {
+                println!("FAIL: {p}");
             }
             println!(
-                "{} release seal(s) checked, {} problem(s)",
-                seals.len(),
-                problems.len()
+                "{} problem(s) with image release tags",
+                report.problems.len()
             );
-            Ok(if problems.is_empty() {
+            Ok(if report.problems.is_empty() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -235,38 +276,36 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         }
         "tag-release" => {
             let version = need(rest, "--version")?;
-            publish::release_tag(&version)?;
             let seal: serde_json::Value =
                 crate::release::util::read_json(&PathBuf::from(need(rest, "--seal")?))?;
-            let images = seal["images"]
-                .as_array()
-                .context("the seal lists no images")?;
-            anyhow::ensure!(!images.is_empty(), "the seal lists no images");
-            let known = list.images();
-            let reg = publish::Skopeo;
-            let mut failed = 0;
-            for entry in images {
-                let name = entry["name"].as_str().context("image name")?;
-                let repository = entry["repository"].as_str().context("image repository")?;
-                let index = entry["index"].as_str().context("image index")?;
+            let (repo, commit) = (need(rest, "--repo")?, need(rest, "--commit")?);
+            let signer = format!("{repo}/{}", check_workflow::SOURCE);
+            // The seal says which digest; the attestation says that this
+            // repository's image workflow built it from the release commit.
+            let mut attested = |reference: &str| -> Result<()> {
+                let out = std::process::Command::new("gh")
+                    .args(["attestation", "verify", &format!("oci://{reference}")])
+                    .args(["--repo", &repo, "--signer-workflow", &signer])
+                    .args(["--source-digest", &commit, "--deny-self-hosted-runners"])
+                    .output()
+                    .context("gh")?;
                 anyhow::ensure!(
-                    entry["pushed"].as_bool() == Some(true),
-                    "{name}: the seal does not say this image was pushed"
+                    out.status.success(),
+                    "gh attestation verify: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
                 );
-                // Only this repository's own packages are ever tagged.
-                anyhow::ensure!(
-                    known
-                        .iter()
-                        .any(|i| i.name == name && i.repository == repository),
-                    "{repository} is not one of awman's image packages"
-                );
-                match publish::set_tag(&reg, repository, index, &version, false) {
-                    Ok(outcome) => println!("{repository}:{version} -> {index} ({outcome:?})"),
-                    Err(e) => {
-                        eprintln!("{repository}:{version}: {e:#}");
-                        failed += 1;
-                    }
-                }
+                Ok(())
+            };
+            let (lines, failed) = publish::tag_release(
+                &publish::Skopeo,
+                &list.images(),
+                &seal,
+                &version,
+                rest.iter().any(|a| a == "--dry-run"),
+                &mut attested,
+            )?;
+            for l in &lines {
+                println!("{l}");
             }
             anyhow::ensure!(
                 failed == 0,
@@ -301,29 +340,23 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
                 );
                 Ok(String::from_utf8_lossy(&out.stdout).into_owned())
             };
-            let mut versions = Vec::new();
-            for page in 1..=50 {
-                let batch =
-                    cleanup::parse_versions(&gh(&[&format!("{base}?per_page=100&page={page}")])?)?;
-                let last = batch.len() < 100;
-                versions.extend(batch);
-                if last {
-                    break;
-                }
-                anyhow::ensure!(
-                    page < 50,
-                    "{}: too many versions to list safely",
-                    image.name
-                );
-            }
             let reg = publish::Skopeo;
             let repository = image.repository.clone();
+            let versions = listing(&gh, &base)?;
+            let tags = publish::Registry::tags(&reg, &repository)?;
+            cleanup::require_complete(&versions, &listing(&gh, &base)?, &tags)
+                .with_context(|| image.name.clone())?;
             let plan = cleanup::plan(
                 &versions,
                 &mut |digest| {
-                    let raw = publish::Registry::manifest(&reg, &format!("{repository}@{digest}"))?
-                        .with_context(|| format!("{digest} is listed but cannot be read"))?;
-                    oci::children(&raw)
+                    let raw = publish::Registry::manifest(&reg, &format!("{repository}@{digest}"))?;
+                    raw.map(|raw| {
+                        Ok(cleanup::Links {
+                            children: oci::children(&raw)?,
+                            subject: oci::subject(&raw)?,
+                        })
+                    })
+                    .transpose()
                 },
                 chrono::Utc::now(),
                 list.nightly_keep_days,
@@ -335,17 +368,45 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
                 plan.kept,
                 plan.delete.len()
             );
-            for (id, reason) in &plan.delete {
-                println!(
-                    "  {} {id}: {reason}",
-                    if dry { "would delete" } else { "delete" }
-                );
-                if !dry {
-                    gh(&["-X", "DELETE", &format!("{base}/{id}")])?;
-                }
+            for c in &plan.delete {
+                println!("  {} {}: {}", c.id, c.digest, c.reason);
             }
-            Ok(ExitCode::SUCCESS)
+            if dry {
+                return Ok(ExitCode::SUCCESS);
+            }
+            let outcome = cleanup::execute(
+                &plan,
+                &mut |id| {
+                    let v = serde_json::from_str(&gh(&[&format!("{base}/{id}")])?)?;
+                    Ok(cleanup::version(&v)?.tags)
+                },
+                &mut |id| gh(&["-X", "DELETE", &format!("{base}/{id}")]).map(|_| ()),
+            );
+            println!("{} deleted", outcome.deleted);
+            for s in &outcome.stayed {
+                println!("  stays: {s}");
+            }
+            Ok(if outcome.failed {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            })
         }
         other => bail!("unknown images command {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_local_overrides_are_refused_on_github_actions() {
+        for name in [build::EXTRA_ARGS_ENV, list::LOCAL_REGISTRY_ENV] {
+            let err = refuse_overrides(&|v| v == name || v == "GITHUB_ACTIONS").unwrap_err();
+            assert!(format!("{err:#}").contains(name));
+            refuse_overrides(&|v| v == name).unwrap();
+        }
+        refuse_overrides(&|v| v == "GITHUB_ACTIONS").unwrap();
     }
 }

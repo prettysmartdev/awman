@@ -11,16 +11,18 @@ use std::{
 };
 
 use super::{
+    inspect,
     list::{Image, ImageList},
     oci,
 };
-use crate::release::util::sha256;
+use crate::release::util::{sha256, sha256_file};
 
 pub const CHECKS_DIR: &str = "ci/agent-images/checks";
 pub const NOTICES_DIR: &str = "ci/agent-images/notices";
 pub const SOURCE: &str = "https://github.com/prettysmartdev/awman";
 /// Extra `docker buildx build` arguments, split on whitespace: a proxy or a
-/// mirror for a machine that cannot reach the internet directly.
+/// mirror for a machine that cannot reach the internet directly. Refused on
+/// GitHub Actions (`super::refuse_overrides`).
 pub const EXTRA_ARGS_ENV: &str = "AWMAN_IMAGES_BUILDX_ARGS";
 
 /// What one platform build produced. Written as `<out>/<name>.platform.json`.
@@ -128,6 +130,7 @@ pub fn inputs(root: &Path, image: &Image, list: &ImageList) -> Result<String> {
         &read(format!("templates/Dockerfile.{}", image.template))?,
     );
     add("checks", &read(format!("{CHECKS_DIR}/verify.sh"))?);
+    add("setuid", &read(format!("{CHECKS_DIR}/setuid-allowed.txt"))?);
     add("tools", list.base.tools.join(" ").as_bytes());
     add("version", image.version.join(" ").as_bytes());
     if let Some(dir) = &image.notices {
@@ -166,32 +169,99 @@ fn host_platform() -> Result<&'static str> {
     }
 }
 
-fn unpack(tar_path: &Path, dir: &Path) -> Result<()> {
-    if dir.exists() {
-        fs::remove_dir_all(dir)?;
-    }
-    fs::create_dir_all(dir)?;
-    let mut archive = tar::Archive::new(fs::File::open(tar_path)?);
-    archive.set_preserve_permissions(false);
-    archive
-        .unpack(dir)
-        .with_context(|| format!("unpack {}", tar_path.display()))
-}
-
-/// A layout folder, unpacked from `<folder>.tar` beside it when only the
-/// archive is there (as after an artifact download).
-pub fn layout_dir(dir: &Path) -> Result<PathBuf> {
+/// The `awman-base` layout for an agent build: the folder of a local build, or
+/// the archive beside it when only that is there (after an artifact
+/// download). Publishing never reads a folder; see `accepted`.
+fn base_layout(dir: &Path) -> Result<PathBuf> {
     if !dir.join("index.json").exists() {
-        let tar_path = dir.with_extension("tar");
-        ensure!(
-            tar_path.exists(),
-            "neither {} nor {} exists",
-            dir.display(),
-            tar_path.display()
-        );
-        unpack(&tar_path, dir)?;
+        oci::unpack_archive(&dir.with_extension("tar"), dir)?;
     }
     Ok(dir.to_path_buf())
+}
+
+/// One platform of an image as a build job handed it over: exactly the archive
+/// and its record, the archive with the SHA-256 that awman accepted, unpacked
+/// into `dest`, a new folder. Whatever else is in `dir` is an error, so
+/// nothing that was not accepted can be read by mistake.
+pub fn accepted(
+    dir: &Path,
+    name: &str,
+    sha: &str,
+    dest: &Path,
+) -> Result<(PlatformRecord, oci::Platform)> {
+    let (tar_name, record_name) = (format!("{name}.tar"), format!("{name}.platform.json"));
+    for entry in fs::read_dir(dir).with_context(|| dir.display().to_string())? {
+        let entry = entry?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        ensure!(
+            (file == tar_name || file == record_name) && entry.file_type()?.is_file(),
+            "{}: unexpected {file:?} beside the archive",
+            dir.display()
+        );
+    }
+    let tar_path = dir.join(tar_name);
+    let actual = sha256_file(&tar_path)?;
+    ensure!(
+        actual == sha,
+        "{}: sha256 {actual}, but awman accepted {sha:?}",
+        tar_path.display()
+    );
+    oci::unpack_archive(&tar_path, dest)?;
+    let record = crate::release::util::read_json(&dir.join(record_name))?;
+    Ok((record, oci::read_platform(dest)?))
+}
+
+/// The labels of a published image.
+pub fn labels(
+    image: &Image,
+    agent_version: Option<&str>,
+    inputs: &str,
+    base_digest: &str,
+    (version, commit, created): (&str, &str, &str),
+) -> Vec<(String, String)> {
+    let description = match (&image.agent, agent_version) {
+        (Some(agent), Some(v)) => format!("awman default agent image. Preinstalled: {agent} {v}."),
+        _ => "awman default base image.".to_string(),
+    };
+    let mut labels: Vec<(String, String)> = [
+        ("title", image.name.as_str()),
+        ("description", &description),
+        ("source", SOURCE),
+        ("revision", commit),
+        ("created", created),
+        ("version", version),
+        ("base.digest", base_digest),
+    ]
+    .into_iter()
+    .map(|(k, v)| (format!("org.opencontainers.image.{k}"), v.to_string()))
+    .collect();
+    labels.push(("awman.image.inputs".into(), inputs.into()));
+    if let (Some(agent), Some(v)) = (&image.agent, agent_version) {
+        labels.push(("awman.agent".into(), agent.clone()));
+        labels.push(("awman.agent.cli.version".into(), v.into()));
+    }
+    labels
+}
+
+/// The Debian pin: the same for every image, so a rebuilt awman-base alone
+/// never makes a nightly look changed.
+pub fn base_digest(list: &ImageList) -> &str {
+    list.base.from.rsplit('@').next().unwrap_or_default()
+}
+
+/// A result file of the in-image test. The image wrote it: only a small
+/// plain file counts, never a link that this machine would follow.
+fn read_report(report: &Path, part: &str) -> Result<String> {
+    let path = report.join(part);
+    let meta = fs::symlink_metadata(&path).with_context(|| path.display().to_string())?;
+    ensure!(
+        meta.is_file() && meta.len() <= 4096,
+        "{}: not a small plain file",
+        path.display()
+    );
+    Ok(fs::read_to_string(&path)?
+        .trim_end_matches('\n')
+        .to_string())
 }
 
 pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRecord> {
@@ -211,10 +281,9 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
         fs::read_to_string(root.join(format!("templates/Dockerfile.{}", image.template)))?;
     let dockerfile = work.join("Dockerfile");
     fs::write(&dockerfile, render(&template, image, list)?)?;
-    fs::copy(
-        root.join(CHECKS_DIR).join("verify.sh"),
-        work.join("checks/verify.sh"),
-    )?;
+    for f in ["verify.sh", "setuid-allowed.txt"] {
+        fs::copy(root.join(CHECKS_DIR).join(f), work.join("checks").join(f))?;
+    }
     let kind = if image.agent.is_some() {
         "agent"
     } else {
@@ -246,18 +315,10 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
         "--build-context".into(),
         format!("awman-notices={}", abs(&work.join("notices"))?.display()),
     ];
-    // The Debian pin: the same for every image, so a rebuilt awman-base alone
-    // never makes a nightly look changed.
-    let base_digest = list
-        .base
-        .from
-        .rsplit('@')
-        .next()
-        .unwrap_or_default()
-        .to_string();
+    let base_digest = base_digest(list).to_string();
     match (&image.agent, req.base) {
         (Some(_), Some(base)) => {
-            let base = oci::read_platform(&layout_dir(base)?)?;
+            let base = oci::read_platform(&base_layout(base)?)?;
             ensure!(
                 base.platform == platform,
                 "the base layout is {}, this machine builds {platform}",
@@ -276,7 +337,13 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
     let context = work.join("context").display().to_string();
 
     // 1. Build and test. The test stages sit on top of the image's own
-    //    layers, so what passed here is what step 2 exports.
+    //    layers. Step 2 exports those layers from the builder's cache.
+    //    NOT PROVEN: that nothing was built again in between. If the builder
+    //    dropped a layer from its cache, an unpinned installer would run a
+    //    second time and the export would hold a layer that the in-image test
+    //    did not see. The version label below comes from the test, so
+    //    comparing it catches a changed label, not such a layer. Every host
+    //    check (`inspect`) and awman's import check read the export itself.
     let report = work.join("report");
     let mut args = common.clone();
     args.extend([
@@ -289,17 +356,14 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
     buildx(&args)?;
     for part in ["offline", "installers"] {
         ensure!(
-            fs::read_to_string(report.join(part)).is_ok_and(|s| s.trim() == "ok"),
+            read_report(&report, part)? == "ok",
             "{name}: the in-image test did not finish its {part} part"
         );
     }
     let agent_version = match &image.agent {
         Some(_) => {
-            let v = fs::read_to_string(report.join("agent-version"))
-                .with_context(|| format!("{name}: no agent version"))?
-                .trim()
-                .to_string();
-            ensure!(!v.is_empty(), "{name}: the agent printed no version");
+            let v = read_report(&report, "agent-version")?;
+            inspect::agent_version(&v).with_context(|| name.clone())?;
             Some(v)
         }
         None => None,
@@ -307,36 +371,13 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
 
     // 2. Export the tested image with its labels.
     let inputs = inputs(root, image, list)?;
-    let description = match (&image.agent, &agent_version) {
-        (Some(agent), Some(v)) => format!("awman default agent image. Preinstalled: {agent} {v}."),
-        _ => "awman default base image.".to_string(),
-    };
-    let mut labels: Vec<(String, String)> = vec![
-        ("org.opencontainers.image.title".into(), name.clone()),
-        ("org.opencontainers.image.description".into(), description),
-        ("org.opencontainers.image.source".into(), SOURCE.into()),
-        (
-            "org.opencontainers.image.revision".into(),
-            req.commit.into(),
-        ),
-        (
-            "org.opencontainers.image.created".into(),
-            req.created.into(),
-        ),
-        (
-            "org.opencontainers.image.version".into(),
-            req.version.into(),
-        ),
-        (
-            "org.opencontainers.image.base.digest".into(),
-            base_digest.clone(),
-        ),
-        ("awman.image.inputs".into(), inputs.clone()),
-    ];
-    if let (Some(agent), Some(v)) = (&image.agent, &agent_version) {
-        labels.push(("awman.agent".into(), agent.clone()));
-        labels.push(("awman.agent.cli.version".into(), v.clone()));
-    }
+    let labels = labels(
+        image,
+        agent_version.as_deref(),
+        &inputs,
+        &base_digest,
+        (req.version, req.commit, req.created),
+    );
     let tar_path = req.out.join(format!("{name}.tar"));
     let mut args = common;
     for (k, v) in &labels {
@@ -357,7 +398,10 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
     ]);
     buildx(&args)?;
     let layout = req.out.join(name);
-    unpack(&tar_path, &layout)?;
+    if layout.exists() {
+        fs::remove_dir_all(&layout)?;
+    }
+    oci::unpack_archive(&tar_path, &layout)?;
 
     // 3. Hold the exported bytes against the rules.
     let exported = oci::read_platform(&layout)?;
@@ -366,66 +410,21 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
         "{name}: exported {}",
         exported.platform
     );
-    let config = &exported.config["config"];
-    let user = config["User"].as_str().unwrap_or("");
-    if image.agent.is_some() {
-        ensure!(
-            user == "awman",
-            "{name}: the image runs as {user:?}, not awman"
-        );
-    }
+    inspect::check(
+        &exported,
+        &inspect::Rules {
+            name,
+            is_agent: image.agent.is_some(),
+            labels: &labels,
+            max_compressed_mib: image.max_compressed_mib,
+            setuid: &inspect::setuid_allowed(root)?,
+            build_machine_settings: std::env::var_os(EXTRA_ARGS_ENV).is_some(),
+        },
+    )?;
+    // The label that the exported image carries is the version the test read.
     ensure!(
-        config["WorkingDir"].as_str() == Some("/workspace"),
-        "{name}: working directory is {}",
-        config["WorkingDir"]
-    );
-    ensure!(
-        config["Entrypoint"].as_array().is_none_or(|e| e.is_empty()),
-        "{name}: the image has an entrypoint"
-    );
-    // A proxy or a CA baked into the image is a build-machine detail. It is
-    // tolerated only in a local build that says so through the variable.
-    if std::env::var_os(EXTRA_ARGS_ENV).is_none() {
-        for env in config["Env"].as_array().into_iter().flatten() {
-            let name = env
-                .as_str()
-                .and_then(|e| e.split('=').next())
-                .unwrap_or("")
-                .to_ascii_uppercase();
-            ensure!(
-                !name.ends_with("_PROXY")
-                    && !name.contains("CA_BUNDLE")
-                    && !name.contains("CA_CERTS"),
-                "{name}: the image carries a build machine's {name} setting"
-            );
-        }
-    }
-    let got = exported.labels();
-    for (k, v) in &labels {
-        ensure!(
-            got.get(k) == Some(v),
-            "{name}: label {k} is {:?}, expected {v:?}",
-            got.get(k)
-        );
-    }
-    for local in ["dev.awman.inputs", "dev.awman.repo"] {
-        ensure!(
-            !got.contains_key(local),
-            "{name}: carries the local-build label {local}"
-        );
-    }
-    let limit = image.max_compressed_mib * 1024 * 1024;
-    ensure!(
-        exported.compressed_bytes() <= limit,
-        "{name}: {} MiB compressed is over the limit of {} MiB",
-        exported.compressed_bytes() / (1024 * 1024),
-        image.max_compressed_mib
-    );
-    let secrets = oci::scan_secrets(&exported)?;
-    ensure!(
-        secrets.is_empty(),
-        "{name}: possible credentials in the image:\n  {}",
-        secrets.join("\n  ")
+        exported.labels().get("awman.agent.cli.version") == agent_version.as_ref(),
+        "{name}: the exported image names another agent version than the test"
     );
 
     let record = PlatformRecord {
@@ -439,7 +438,7 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
         agent_version,
         inputs,
         base_digest,
-        labels: got,
+        labels: exported.labels(),
     };
     crate::release::util::write_json(&req.out.join(format!("{name}.platform.json")), &record)?;
     Ok(record)
@@ -494,5 +493,56 @@ mod tests {
         let a = inputs(&root, &images[0], &list).unwrap();
         assert_eq!(a, inputs(&root, &images[0], &list).unwrap());
         assert_ne!(a, inputs(&root, &images[1], &list).unwrap());
+    }
+
+    #[test]
+    fn only_the_accepted_archive_is_read_and_only_into_a_new_folder() {
+        use inspect::fixture::{accounts, archive, config, file, layout};
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |p: &str| tmp.path().join(p);
+        let record = |manifest: &str| PlatformRecord {
+            schema: 1,
+            name: "awman-codex".into(),
+            platform: "linux/amd64".into(),
+            manifest: manifest.into(),
+            compressed_bytes: 1,
+            layers: 1,
+            agent: None,
+            agent_version: None,
+            inputs: "i".into(),
+            base_digest: "b".into(),
+            labels: BTreeMap::new(),
+        };
+        let plain = config(&BTreeMap::new());
+        let good = layout(&at("good"), "amd64", plain.clone(), &accounts());
+        fs::create_dir_all(at("in")).unwrap();
+        archive(&at("good"), &at("in/awman-codex.tar"));
+        crate::release::util::write_json(
+            &at("in/awman-codex.platform.json"),
+            &record(&good.manifest),
+        )
+        .unwrap();
+        let sha = sha256_file(&at("in/awman-codex.tar")).unwrap();
+        let run = |sha: &str, dest: &str| accepted(&at("in"), "awman-codex", sha, &at(dest));
+        assert_eq!(run(&sha, "a").unwrap().1.manifest, good.manifest);
+        // Any other hash, none at all, or a folder that is already there.
+        assert!(run(&"0".repeat(64), "b").is_err());
+        assert!(run("", "b").is_err());
+        assert!(format!("{:#}", run(&sha, "a").unwrap_err()).contains("already exists"));
+        // An unpacked layout of another image beside the accepted archive.
+        let evil = file("opt/x", "untested");
+        layout(&at("in/awman-codex"), "amd64", plain, &[evil]);
+        let err = run(&sha, "c").unwrap_err();
+        assert!(format!("{err:#}").contains("unexpected"), "{err:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_test_report_is_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("ok"), "1.2.3\n").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("ok"), tmp.path().join("link")).unwrap();
+        assert_eq!(read_report(tmp.path(), "ok").unwrap(), "1.2.3");
+        assert!(read_report(tmp.path(), "link").is_err());
     }
 }

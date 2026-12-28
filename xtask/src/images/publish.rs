@@ -43,6 +43,8 @@ pub trait Registry {
     fn push_layout(&self, layout: &Path, reference: &str) -> Result<()>;
     /// Copy an image inside the registry, keeping its digest.
     fn copy(&self, from: &str, to: &str) -> Result<()>;
+    /// Every tag of a repository; none when the registry does not know it.
+    fn tags(&self, repository: &str) -> Result<Vec<String>>;
     /// The labels of an image's configuration.
     fn labels(&self, reference: &str) -> Result<BTreeMap<String, String>>;
 }
@@ -74,9 +76,15 @@ impl Skopeo {
     }
 }
 
+/// The registry's own answers for "no such tag" and "no such repository", in
+/// words or as the error code. Any other text (a refused login, a 404 from
+/// something in between, a missing helper program) is an error, because
+/// taking it for "no tag yet" would let a fixed tag be written again.
 fn absent(stderr: &str) -> bool {
-    let s = stderr.to_ascii_lowercase();
-    s.contains("manifest unknown") || s.contains("name unknown") || s.contains("not found")
+    let s = stderr.to_ascii_lowercase().replace('_', " ");
+    s.contains("manifest unknown")
+        || s.contains("name unknown")
+        || s.contains("repository name not known to registry")
 }
 
 impl Registry for Skopeo {
@@ -116,6 +124,24 @@ impl Registry for Skopeo {
         );
         Ok(())
     }
+    fn tags(&self, repository: &str) -> Result<Vec<String>> {
+        let target = format!("docker://{repository}");
+        let out = self.run(repository, &["list-tags", &target])?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if absent(&stderr) {
+                return Ok(Vec::new());
+            }
+            bail!("could not list the tags of {repository}: {}", stderr.trim());
+        }
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        v["Tags"]
+            .as_array()
+            .context("tag listing")?
+            .iter()
+            .map(|t| Ok(t.as_str().context("tag name")?.to_string()))
+            .collect()
+    }
     fn labels(&self, reference: &str) -> Result<BTreeMap<String, String>> {
         let target = format!("docker://{reference}");
         let out = self.run(
@@ -145,8 +171,6 @@ impl Registry for Skopeo {
     }
 }
 
-/// Join the per-architecture builds of one image. Both platforms must be
-/// there, from the same inputs, with the same agent version.
 /// What a run stamps on every image it assembles.
 pub struct Stamp<'a> {
     pub mode: &'a str,
@@ -155,6 +179,9 @@ pub struct Stamp<'a> {
     pub created: &'a str,
 }
 
+/// Join the per-architecture builds of one image. Both platforms must be
+/// there, from the same inputs, with the same agent version. The records come
+/// from the build jobs, so whatever the layouts can say is read from them.
 pub fn assemble(
     image: &Image,
     builds: &[(PlatformRecord, oci::Platform)],
@@ -183,6 +210,21 @@ pub fn assemble(
             image.name
         );
         ensure!(
+            record.platform == layout.platform,
+            "{}: the record says {}, the image is {}",
+            image.name,
+            record.platform,
+            layout.platform
+        );
+        ensure!(
+            record.agent == image.agent && record.agent_version.is_some() == image.agent.is_some(),
+            "{}: the record names another agent",
+            image.name
+        );
+        if let Some(v) = &record.agent_version {
+            super::inspect::agent_version(v).with_context(|| image.name.clone())?;
+        }
+        ensure!(
             platforms
                 .insert(record.platform.clone(), record.manifest.clone())
                 .is_none(),
@@ -190,7 +232,7 @@ pub fn assemble(
             image.name,
             record.platform
         );
-        sizes.insert(record.platform.clone(), record.compressed_bytes);
+        sizes.insert(record.platform.clone(), layout.compressed_bytes());
     }
     for p in want {
         ensure!(
@@ -305,7 +347,14 @@ pub fn set_tag(
         reg.manifest(&source)?.is_some(),
         "{source} does not exist; it has to be pushed first"
     );
-    let before = reg.manifest(&target)?.map(|raw| oci::digest_of(&raw));
+    let read =
+        || -> Result<Option<String>> { Ok(reg.manifest(&target)?.map(|raw| oci::digest_of(&raw))) };
+    // The registry has no compare-and-swap, so for a fixed tag "not there"
+    // is asked twice before it is believed.
+    let before = match read()? {
+        None if !moving => read()?,
+        other => other,
+    };
     let outcome = match before {
         Some(d) if d == index => return Ok(Tagged::Already),
         Some(d) if !moving => {
@@ -315,15 +364,150 @@ pub fn set_tag(
         None => Tagged::Written,
     };
     reg.copy(&source, &target)?;
-    let after = reg
-        .manifest(&target)?
-        .map(|raw| oci::digest_of(&raw))
-        .with_context(|| format!("{target} is not there after tagging"))?;
+    let after = read()?.with_context(|| format!("{target} is not there after tagging"))?;
     ensure!(
         after == index,
         "{target} names {after} after tagging, not {index}"
     );
     Ok(outcome)
+}
+
+const CREATED: &str = "org.opencontainers.image.created";
+
+/// Whether an image with these labels was built after `candidate`.
+fn newer(current: &BTreeMap<String, String>, candidate: &str) -> Result<bool> {
+    let candidate = chrono::DateTime::parse_from_rfc3339(candidate).context("build date")?;
+    Ok(current
+        .get(CREATED)
+        .and_then(|c| chrono::DateTime::parse_from_rfc3339(c).ok())
+        .is_some_and(|c| c > candidate))
+}
+
+/// The labels of the current `nightly`, or `None` before the first one.
+pub fn current_nightly(
+    reg: &dyn Registry,
+    repository: &str,
+) -> Result<Option<BTreeMap<String, String>>> {
+    let nightly = format!("{repository}:nightly");
+    match reg.manifest(&nightly)? {
+        Some(_) => Ok(Some(reg.labels(&nightly)?)),
+        None => Ok(None),
+    }
+}
+
+/// Write the dated tag, then move `nightly`, and never to an older build: a
+/// job of an earlier run can be started again days later.
+pub fn tag_nightly(reg: &dyn Registry, record: &ImageRecord) -> Result<(Tagged, Tagged)> {
+    ensure!(
+        record.mode == "nightly" && record.pushed,
+        "{}: not a pushed nightly build",
+        record.name
+    );
+    ensure!(
+        record.version.starts_with("nightly-"),
+        "{}: version {}",
+        record.name,
+        record.version
+    );
+    if let Some(current) = current_nightly(reg, &record.repository)? {
+        ensure!(
+            !newer(&current, &record.created)?,
+            "{}: `nightly` was built after this image ({}); it never moves back",
+            record.repository,
+            record.created
+        );
+    }
+    // The dated tag first: if the move fails, `nightly` is where it was.
+    let dated = set_tag(
+        reg,
+        &record.repository,
+        &record.index,
+        &record.version,
+        false,
+    )?;
+    let moved = set_tag(reg, &record.repository, &record.index, "nightly", true)?;
+    Ok((dated, moved))
+}
+
+/// Write `version` on every image that the seal lists. `attested` proves that
+/// this repository's image workflow built a reference from the release
+/// commit; every image has to pass it before the first tag is written.
+/// Returns one line per image and whether all were written.
+///
+/// With `dry_run` nothing is written: every pushed digest must be served and
+/// attested, and its version tag must be free or already right. A rehearsal
+/// seals images that were not pushed; there is nothing to ask about those.
+pub fn tag_release(
+    reg: &dyn Registry,
+    known: &[Image],
+    seal: &serde_json::Value,
+    version: &str,
+    dry_run: bool,
+    attested: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<(Vec<String>, usize)> {
+    release_tag(version)?;
+    let images = seal["images"]
+        .as_array()
+        .context("the seal lists no images")?;
+    ensure!(!images.is_empty(), "the seal lists no images");
+    let mut wanted = Vec::new();
+    for entry in images {
+        let name = entry["name"].as_str().context("image name")?;
+        let repository = entry["repository"].as_str().context("image repository")?;
+        let index = entry["index"].as_str().context("image index")?;
+        oci::require_digest(index)?;
+        let pushed = entry["pushed"].as_bool() == Some(true);
+        ensure!(
+            pushed || dry_run,
+            "{name}: the seal does not say this image was pushed"
+        );
+        // Only this repository's own packages are ever tagged.
+        ensure!(
+            known
+                .iter()
+                .any(|i| i.name == name && i.repository == repository),
+            "{repository} is not one of awman's image packages"
+        );
+        if pushed {
+            wanted.push((repository, index));
+        }
+    }
+    for (repository, index) in &wanted {
+        attested(&format!("{repository}@{index}")).with_context(|| {
+            format!("{repository}@{index}: no valid attestation; no tag written")
+        })?;
+    }
+    if dry_run {
+        let mut lines = vec![format!(
+            "dry run: {} of {} sealed images were pushed; no tag is written",
+            wanted.len(),
+            images.len()
+        )];
+        for (repository, index) in wanted {
+            let served = reg.manifest(&format!("{repository}@{index}"))?;
+            ensure!(served.is_some(), "{repository}@{index} is not served");
+            if let Some(tagged) = reg.manifest(&format!("{repository}:{version}"))? {
+                let tagged = oci::digest_of(&tagged);
+                ensure!(
+                    tagged == index,
+                    "{repository}:{version} already names {tagged}, not {index}"
+                );
+            }
+            lines.push(format!("{repository}@{index}: served and attested"));
+        }
+        return Ok((lines, 0));
+    }
+    let (mut lines, mut failed) = (Vec::new(), 0);
+    for (repository, index) in wanted {
+        lines.push(match set_tag(reg, repository, index, version, false) {
+            Ok(outcome) => format!("{repository}:{version} -> {index} ({outcome:?})"),
+            Err(e) => {
+                failed += 1;
+                format!("FAIL: {repository}:{version}: {e:#}")
+            }
+        });
+    }
+    Ok((lines, failed))
 }
 
 pub fn release_tag(version: &str) -> Result<()> {
@@ -344,6 +528,11 @@ pub fn nightly_decision(
     let Some(current) = current else {
         return (true, "there is no nightly yet".into());
     };
+    match newer(current, &candidate.created) {
+        Ok(false) => {}
+        Ok(true) => return (false, "the current nightly was built later".into()),
+        Err(e) => return (false, format!("this build has no usable date: {e:#}")),
+    }
     let get = |k: &str| current.get(k).map(String::as_str).unwrap_or("");
     let version = candidate.agent_version.as_deref().unwrap_or("");
     if get("awman.agent.cli.version") != version {
@@ -361,7 +550,7 @@ pub fn nightly_decision(
     if get("org.opencontainers.image.base.digest") != candidate.base_digest {
         return (true, "the base image changed".into());
     }
-    let age = chrono::DateTime::parse_from_rfc3339(get("org.opencontainers.image.created"))
+    let age = chrono::DateTime::parse_from_rfc3339(get(CREATED))
         .ok()
         .map(|c| (today - c.date_naive()).num_days());
     match age {
@@ -389,33 +578,6 @@ pub fn read_record(path: &Path) -> Result<ImageRecord> {
     Ok(record)
 }
 
-/// Every image tag a published release sealed, checked against the
-/// registry: each must still name the sealed digest. Returns one line per
-/// tag that is missing or names something else.
-pub fn release_tags_intact(
-    reg: &dyn Registry,
-    seals: &[(String, serde_json::Value)],
-) -> Result<Vec<String>> {
-    let mut problems = Vec::new();
-    for (version, seal) in seals {
-        release_tag(version)?;
-        for entry in seal["images"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-            let repository = entry["repository"].as_str().context("image repository")?;
-            let index = entry["index"].as_str().context("image index")?;
-            oci::require_digest(index)?;
-            let target = format!("{repository}:{version}");
-            match reg.manifest(&target)?.map(|raw| oci::digest_of(&raw)) {
-                Some(d) if d == index => {}
-                Some(d) => problems.push(format!(
-                    "{target} names {d}, but the release sealed {index}"
-                )),
-                None => problems.push(format!("{target} is missing; the release sealed {index}")),
-            }
-        }
-    }
-    Ok(problems)
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -427,6 +589,8 @@ pub mod tests {
         pub refs: RefCell<BTreeMap<String, Vec<u8>>>,
         pub writes: RefCell<Vec<String>>,
         pub fail_copy: RefCell<bool>,
+        /// Labels by digest.
+        pub labels: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
     }
     impl FakeRegistry {
         pub fn put(&self, repository: &str, raw: &[u8]) -> String {
@@ -454,12 +618,26 @@ pub mod tests {
             self.writes.borrow_mut().push(to.to_string());
             Ok(())
         }
-        fn labels(&self, _: &str) -> Result<BTreeMap<String, String>> {
-            Ok(BTreeMap::new())
+        fn tags(&self, repository: &str) -> Result<Vec<String>> {
+            let prefix = format!("{repository}:");
+            let refs = self.refs.borrow();
+            Ok(refs
+                .keys()
+                .filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned))
+                .collect())
+        }
+        fn labels(&self, reference: &str) -> Result<BTreeMap<String, String>> {
+            let digest = self.digest(reference).context("reference")?;
+            Ok(self
+                .labels
+                .borrow()
+                .get(&digest)
+                .cloned()
+                .unwrap_or_default())
         }
     }
 
-    const REPO: &str = "ghcr.io/prettysmartdev/awman-codex";
+    pub const REPO: &str = "ghcr.io/prettysmartdev/awman-codex";
 
     #[test]
     fn a_release_tag_is_written_once_and_never_moved() {
@@ -496,31 +674,6 @@ pub mod tests {
         // Nothing but `nightly` can be asked to move, a release tag least of all.
         assert!(set_tag(&reg, REPO, &new, "v0.16.0", true).is_err());
         assert!(set_tag(&reg, REPO, &new, "nightly-20261227", true).is_err());
-    }
-
-    #[test]
-    fn a_release_tag_that_moved_or_vanished_is_reported() {
-        let reg = FakeRegistry::default();
-        let sealed = reg.put(REPO, b"sealed");
-        let other = reg.put(REPO, b"other");
-        let seal = |v: &str| {
-            (
-                v.to_string(),
-                serde_json::json!({"images": [{"repository": REPO, "index": sealed}]}),
-            )
-        };
-        set_tag(&reg, REPO, &sealed, "v1.0.0", false).unwrap();
-        // Written behind the release flow's back.
-        reg.copy(&format!("{REPO}@{other}"), &format!("{REPO}:v1.1.0"))
-            .unwrap();
-        let problems =
-            release_tags_intact(&reg, &[seal("v1.0.0"), seal("v1.1.0"), seal("v1.2.0")]).unwrap();
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        assert!(problems[0].contains(":v1.1.0 names") && problems[0].contains(&other));
-        assert!(problems[1].contains(":v1.2.0 is missing"));
-        // A release sealed before images existed lists none and is fine.
-        let none = ("v0.9.0".to_string(), serde_json::json!({}));
-        assert!(release_tags_intact(&reg, &[none]).unwrap().is_empty());
     }
 
     #[test]
@@ -618,5 +771,197 @@ pub mod tests {
             )))
             .0
         );
+    }
+
+    #[test]
+    fn nightly_never_moves_to_an_older_build() {
+        let reg = FakeRegistry::default();
+        let push = |raw: &[u8], created: &str, version: &str| {
+            let index = reg.put(REPO, raw);
+            let labels = BTreeMap::from([(CREATED.to_string(), created.to_string())]);
+            reg.labels.borrow_mut().insert(index.clone(), labels);
+            ImageRecord {
+                index,
+                created: created.into(),
+                version: version.into(),
+                pushed: true,
+                ..record("1.2.3", "in")
+            }
+        };
+        let old = push(b"old", "2026-12-20T04:41:00Z", "nightly-20261220");
+        let new = push(b"new", "2026-12-27T04:41:00Z", "nightly-20261227");
+        tag_nightly(&reg, &new).unwrap();
+        // The failed job of last week's run, started again today.
+        let current = current_nightly(&reg, REPO).unwrap().unwrap();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+        let (publish, why) = nightly_decision(Some(&current), &old, today, 7);
+        assert!(!publish && why.contains("later"), "{why}");
+        let err = tag_nightly(&reg, &old).unwrap_err();
+        assert!(format!("{err:#}").contains("never moves back"));
+        assert_eq!(reg.tags(REPO).unwrap(), vec!["nightly", "nightly-20261227"]);
+        // The same build again (a repeated job) is a no-op.
+        assert_eq!(
+            tag_nightly(&reg, &new).unwrap(),
+            (Tagged::Already, Tagged::Already)
+        );
+    }
+
+    #[test]
+    fn a_release_tags_nothing_unless_every_sealed_digest_is_attested() {
+        let list = crate::images::list::load(&crate::gates::root()).unwrap();
+        let known: Vec<Image> = list.images().into_iter().take(2).collect();
+        let reg = FakeRegistry::default();
+        let images: Vec<_> = known
+            .iter()
+            .map(|i| {
+                let index = reg.put(&i.repository, i.name.as_bytes());
+                serde_json::json!({"name": i.name, "repository": i.repository,
+                    "index": index, "pushed": true})
+            })
+            .collect();
+        let seal = serde_json::json!({ "images": images });
+        let second = known[1].repository.clone();
+        let err = tag_release(&reg, &known, &seal, "v1.0.0", false, &mut |r| {
+            ensure!(!r.starts_with(&second), "no attestation");
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("no tag written"), "{err:#}");
+        assert!(reg.writes.borrow().is_empty());
+        let mut asked = Vec::new();
+        let (lines, failed) = tag_release(&reg, &known, &seal, "v1.0.0", false, &mut |r| {
+            asked.push(r.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((lines.len(), failed, reg.writes.borrow().len()), (2, 0, 2));
+        assert!(asked.iter().all(|r| r.contains("@sha256:")), "{asked:?}");
+        // A package that is not awman's, or a digest that was not pushed.
+        let mut foreign = seal.clone();
+        foreign["images"][0]["repository"] = "ghcr.io/other/x".into();
+        assert!(tag_release(&reg, &known, &foreign, "v1.0.0", false, &mut |_| Ok(())).is_err());
+        let mut unpushed = seal;
+        unpushed["images"][0]["pushed"] = false.into();
+        assert!(tag_release(&reg, &known, &unpushed, "v1.0.0", false, &mut |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn a_dry_run_of_the_tagging_checks_every_pushed_image_and_writes_nothing() {
+        let list = crate::images::list::load(&crate::gates::root()).unwrap();
+        let known: Vec<Image> = list.images().into_iter().take(2).collect();
+        let reg = FakeRegistry::default();
+        let entry = |i: &Image, index: String, pushed: bool| {
+            serde_json::json!({"name": i.name, "repository": i.repository,
+                "index": index, "pushed": pushed})
+        };
+        let first = reg.put(&known[0].repository, b"first");
+        let absent = oci::digest_of(b"never pushed");
+        let run = |seal: &serde_json::Value, attested: bool| {
+            tag_release(&reg, &known, seal, "v1.0.0", true, &mut |_| {
+                ensure!(attested, "no attestation");
+                Ok(())
+            })
+        };
+        // A rehearsal: nothing was pushed, so nothing is asked of the registry.
+        let rehearsal = serde_json::json!({"images": [entry(&known[0], absent.clone(), false)]});
+        assert!(run(&rehearsal, false).unwrap().0[0].contains("0 of 1"));
+        let good = serde_json::json!({"images": [entry(&known[0], first.clone(), true)]});
+        assert_eq!(run(&good, true).unwrap().1, 0);
+        assert!(run(&good, false).is_err());
+        let missing = serde_json::json!({"images": [entry(&known[1], absent, true)]});
+        let err = run(&missing, true).unwrap_err();
+        assert!(format!("{err:#}").contains("is not served"), "{err:#}");
+        assert!(reg.writes.borrow().is_empty());
+        // The version already names something else: said before the Git tag.
+        let other = reg.put(&known[0].repository, b"other");
+        set_tag(&reg, &known[0].repository, &other, "v1.0.0", false).unwrap();
+        let err = run(&good, true).unwrap_err();
+        assert!(format!("{err:#}").contains("already names"), "{err:#}");
+        assert_eq!(reg.writes.borrow().len(), 1);
+    }
+
+    #[test]
+    fn only_the_registrys_own_answer_counts_as_absent() {
+        for yes in [
+            "reading manifest x in ghcr.io/a/b: manifest unknown",
+            "MANIFEST_UNKNOWN: manifest unknown to registry",
+            "name unknown: repository name not known to registry",
+            "fetching tags list: repository name not known to registry",
+        ] {
+            assert!(absent(yes), "{yes}");
+        }
+        for no in [
+            "exec: \"docker-credential-x\": executable file not found in $PATH",
+            "unexpected status 404 Not Found",
+            "denied: requested access to the resource is denied",
+            "unauthorized: authentication required",
+            "dial tcp: lookup ghcr.io: no such host",
+        ] {
+            assert!(!absent(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn assemble_trusts_the_layouts_and_refuses_a_record_that_differs() {
+        use crate::images::inspect::fixture;
+        let list = crate::images::list::load(&crate::gates::root()).unwrap();
+        let image = list.image("awman-codex").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let build = |arch: &str| {
+            let layout = fixture::layout(
+                &tmp.path().join(arch),
+                arch,
+                fixture::config(&BTreeMap::new()),
+                &fixture::accounts(),
+            );
+            let record = PlatformRecord {
+                schema: 1,
+                name: image.name.clone(),
+                platform: layout.platform.clone(),
+                manifest: layout.manifest.clone(),
+                compressed_bytes: 7,
+                layers: 1,
+                agent: Some("codex".into()),
+                agent_version: Some("1.2.3".into()),
+                inputs: "i".into(),
+                base_digest: "b".into(),
+                labels: BTreeMap::new(),
+            };
+            (record, layout)
+        };
+        let stamp = Stamp {
+            mode: "release",
+            version: "v1.0.0",
+            commit: "c",
+            created: "t",
+        };
+        let good = vec![build("amd64"), build("arm64")];
+        let run = |builds: &[(PlatformRecord, oci::Platform)], out: &str| {
+            assemble(
+                &image,
+                builds,
+                &tmp.path().join(out),
+                &stamp,
+                &list.platforms,
+            )
+        };
+        // A stray blob in a build's folder does not reach the pushed layout.
+        let stray = format!("blobs/sha256/{}", "e".repeat(64));
+        fs::write(tmp.path().join("amd64").join(&stray), "x").unwrap();
+        let record = run(&good, "out").unwrap();
+        assert!(!tmp.path().join("out").join(&stray).exists());
+        assert_eq!(
+            record.compressed_bytes["linux/amd64"],
+            good[0].1.compressed_bytes()
+        );
+        let mut swapped = good.clone();
+        swapped[0].0.platform = "linux/arm64".into();
+        swapped[1].0.platform = "linux/amd64".into();
+        assert!(format!("{:#}", run(&swapped, "o2").unwrap_err()).contains("the image is"));
+        let mut version = good;
+        for b in &mut version {
+            b.0.agent_version = Some("1.2.3\n::error::x".into());
+        }
+        assert!(run(&version, "o3").is_err());
     }
 }

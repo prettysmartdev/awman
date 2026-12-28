@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Read,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -44,6 +44,7 @@ pub struct Platform {
     /// `linux/amd64` or `linux/arm64`.
     pub platform: String,
     pub config: Value,
+    pub config_digest: String,
     pub layers: Vec<(String, u64)>,
 }
 
@@ -92,7 +93,8 @@ pub fn read_platform(layout: &Path) -> Result<Platform> {
     let config_digest = manifest["config"]["digest"]
         .as_str()
         .context("config digest")?;
-    let config: Value = serde_json::from_slice(&blob(layout, config_digest)?)?;
+    let config_digest = config_digest.to_string();
+    let config: Value = serde_json::from_slice(&blob(layout, &config_digest)?)?;
     let os = config["os"].as_str().unwrap_or("");
     let arch = config["architecture"].as_str().unwrap_or("");
     ensure!(
@@ -132,125 +134,9 @@ pub fn read_platform(layout: &Path) -> Result<Platform> {
         manifest_size: raw.len() as u64,
         platform: format!("{os}/{arch}"),
         config,
+        config_digest,
         layers,
     })
-}
-
-/// Names that hold a credential when they appear below a home folder.
-const SECRET_PATHS: &[&str] = &[
-    ".credentials.json",
-    ".git-credentials",
-    ".netrc",
-    ".npmrc",
-    ".pypirc",
-    "auth.json",
-    "credentials",
-    "hosts.yml",
-    "id_rsa",
-    "id_ed25519",
-    "id_ecdsa",
-    ".claude.json",
-];
-const SECRET_MARKERS: &[&str] = &[
-    "-----BEGIN OPENSSH PRIVATE KEY-----",
-    "-----BEGIN RSA PRIVATE KEY-----",
-    "-----BEGIN EC PRIVATE KEY-----",
-    "-----BEGIN PRIVATE KEY-----",
-    "ghp_",
-    "gho_",
-    "ghs_",
-    "github_pat_",
-    "sk-ant-",
-    "_authToken=",
-    "AKIA",
-];
-
-fn token_like(text: &str, marker: &str) -> bool {
-    // A marker counts only when a long run of token characters follows it,
-    // so prose that mentions a prefix is not a finding.
-    if marker.starts_with("-----") || marker == "_authToken=" {
-        return text.contains(marker);
-    }
-    text.match_indices(marker).any(|(i, _)| {
-        let tail = &text[i + marker.len()..];
-        let run = tail
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-            .count();
-        run >= if marker == "AKIA" { 16 } else { 20 }
-    })
-}
-
-/// Where a build or an agent could have left a credential.
-fn private_place(path: &str) -> bool {
-    ["home/", "root/", "workspace/", "tmp/", "run/secrets/"]
-        .iter()
-        .any(|p| path.starts_with(p))
-}
-
-/// Look for credentials in the image configuration and in every layer.
-/// Returns one line per finding; empty means clean.
-pub fn scan_secrets(p: &Platform) -> Result<Vec<String>> {
-    let mut found = Vec::new();
-    let config_text = serde_json::to_string(&p.config)?;
-    for marker in SECRET_MARKERS {
-        if token_like(&config_text, marker) {
-            found.push(format!("image configuration or history contains {marker}…"));
-        }
-    }
-    for env in p.config["config"]["Env"].as_array().into_iter().flatten() {
-        let Some((name, value)) = env.as_str().and_then(|e| e.split_once('=')) else {
-            continue;
-        };
-        let upper = name.to_ascii_uppercase();
-        let secretish = [
-            "TOKEN",
-            "SECRET",
-            "PASSWORD",
-            "API_KEY",
-            "APIKEY",
-            "CREDENTIAL",
-        ]
-        .iter()
-        .any(|w| upper.contains(w));
-        if secretish && !value.is_empty() {
-            found.push(format!("environment variable {name} is set in the image"));
-        }
-    }
-    for (digest, _) in &p.layers {
-        let file = fs::File::open(blob_path(&p.layout, digest)?)?;
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            let path = entry
-                .path()?
-                .to_string_lossy()
-                .trim_start_matches("./")
-                .to_string();
-            if !entry.header().entry_type().is_file() || !private_place(&path) {
-                continue;
-            }
-            let name = path.rsplit('/').next().unwrap_or("");
-            if SECRET_PATHS.contains(&name) && entry.size() > 0 {
-                found.push(format!("{path}: a file that holds credentials"));
-                continue;
-            }
-            if entry.size() > 1 << 20 {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes)?;
-            let text = String::from_utf8_lossy(&bytes);
-            for marker in SECRET_MARKERS {
-                if token_like(&text, marker) {
-                    found.push(format!("{path}: contains {marker}…"));
-                }
-            }
-        }
-    }
-    found.sort();
-    found.dedup();
-    Ok(found)
 }
 
 /// Join single-platform layouts into one layout with an image index.
@@ -267,11 +153,15 @@ pub fn merge(platforms: &[Platform], out: &Path) -> Result<String> {
             "{} appears twice",
             p.platform
         );
-        for entry in fs::read_dir(p.layout.join("blobs/sha256"))? {
-            let entry = entry?;
-            let dest = blobs.join(entry.file_name());
-            if !dest.exists() && fs::hard_link(entry.path(), &dest).is_err() {
-                fs::copy(entry.path(), &dest)?;
+        // Only what the manifest reaches; nothing else in the folder travels.
+        let reachable = [&p.manifest, &p.config_digest]
+            .into_iter()
+            .chain(p.layers.iter().map(|(d, _)| d));
+        for digest in reachable {
+            let from = blob_path(&p.layout, digest)?;
+            let dest = blob_path(out, digest)?;
+            if !dest.exists() && fs::hard_link(&from, &dest).is_err() {
+                fs::copy(&from, &dest)?;
             }
         }
         let (os, arch) = p.platform.split_once('/').context("platform")?;
@@ -306,6 +196,45 @@ pub fn merge(platforms: &[Platform], out: &Path) -> Result<String> {
     Ok(digest)
 }
 
+/// Unpack an OCI layout archive into `dest`, which must not exist yet. Only
+/// the files a layout consists of are taken: no link, no other name, nothing
+/// twice.
+pub fn unpack_archive(archive: &Path, dest: &Path) -> Result<()> {
+    ensure!(
+        fs::symlink_metadata(dest).is_err(),
+        "{} already exists",
+        dest.display()
+    );
+    fs::create_dir_all(dest.join("blobs/sha256"))?;
+    let file = fs::File::open(archive).with_context(|| archive.display().to_string())?;
+    let mut tar = tar::Archive::new(file);
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.to_string_lossy().into_owned();
+        let name = path.trim_start_matches("./").trim_end_matches('/');
+        let kind = entry.header().entry_type();
+        if kind.is_dir() && matches!(name, "" | "blobs" | "blobs/sha256") {
+            continue;
+        }
+        let known = matches!(name, "oci-layout" | "index.json")
+            || name.strip_prefix("blobs/sha256/").is_some_and(|h| {
+                h.len() == 64
+                    && h.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+        ensure!(
+            known && kind.is_file(),
+            "{}: unexpected entry {path:?} in an image layout",
+            archive.display()
+        );
+        let mut out = fs::File::create_new(dest.join(name))
+            .with_context(|| format!("{path:?} (twice in the archive?)"))?;
+        std::io::copy(&mut entry, &mut out)?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
 /// The image manifests an index names, or the manifest itself.
 pub fn children(raw: &[u8]) -> Result<Vec<String>> {
     let v: Value = serde_json::from_slice(raw).context("manifest JSON")?;
@@ -315,6 +244,13 @@ pub fn children(raw: &[u8]) -> Result<Vec<String>> {
     list.iter()
         .map(|m| Ok(m["digest"].as_str().context("child digest")?.to_string()))
         .collect()
+}
+
+/// The digest a manifest is attached to (`subject`): an attestation or a
+/// signature stored for that image.
+pub fn subject(raw: &[u8]) -> Result<Option<String>> {
+    let v: Value = serde_json::from_slice(raw).context("manifest JSON")?;
+    Ok(v["subject"]["digest"].as_str().map(str::to_owned))
 }
 
 pub fn digest_of(raw: &[u8]) -> String {
