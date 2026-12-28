@@ -1,0 +1,15 @@
+/usr/bin/chage
+/usr/bin/chfn
+/usr/bin/chsh
+/usr/bin/expiry
+/usr/bin/gpasswd
+/usr/bin/mount
+/usr/bin/newgrp
+/usr/bin/passwd
+/usr/bin/ssh-agent
+/usr/bin/su
+/usr/bin/umount
+/usr/bin/wall
+/usr/bin/write
+/usr/lib/openssh/ssh-keysign
+/usr/sbin/unix_chkpwd

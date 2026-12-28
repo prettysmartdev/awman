@@ -83,6 +83,11 @@ slow-timeout = { period = "1s", terminate-after = 300 }
 filter = "package(=awman-cli) & binary(=artifact) & (test(/^upgrade_policy::/))"
 slow-timeout = { period = "1s", terminate-after = 300 }
 
+# boundary-agent-images
+[[profile.default.overrides]]
+filter = "package(=awman-cli) & binary(=boundary) & (test(/^agent_images::/))"
+slow-timeout = { period = "1s", terminate-after = 1800 }
+
 # boundary-apple
 [[profile.default.overrides]]
 filter = "package(=awman-cli) & binary(=boundary) & (test(/^apple::/))"

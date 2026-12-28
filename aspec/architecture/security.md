@@ -144,6 +144,7 @@ The daemon sends no CORS headers.
 - **Private runtime state** — Builtin state, worker control sockets, locks, logs, and writable disk images live under a user-private runtime directory with restrictive permissions and collision-safe ownership. Unix socket paths must fit the platform limit; configuration must leave room for derived paths. Do not use predictable world-writable socket locations or place credentials in worker argv, logs, or persistent runtime metadata.
 - **Builtin catalog upgrades** — A builtin state directory created by an older awman is upgraded in place only from an allowlist of known protocol versions. The previous catalog is backed up (`db.pre-<protocol>`, with a manifest of its files, published atomically under an exclusively claimed name, never overwritten) before any change, copied without following symlinks (descriptor-relative traversal), and synced before anything depends on it. On failure, sandbox files moved aside during the upgrade are put back and the catalog is restored through a journalled restore; a backup that does not match its manifest is never restored. The upgrade is refused while the older awman's sandbox lifecycle locks, image leases or image-import lock are held, and it keeps the leases and the import lock until it ends, so an older awman cannot launch, import or remove an image underneath it. Unversioned, newer, or unknown catalogs are never modified, and there is no downgrade.
 - **Image provenance and source isolation** — Image acquisition uses an explicit typed source (`registry`, `docker-local`, `apple-local`, or `archive`), platform selection, and content digests. A source daemon or registry is used only to acquire an image; execution uses the imported local image. Never scrape private daemon storage or resolve a source against another source kind. Unsupported or blocked source adapters fail explicitly; there is no implicit fallback to another source or runtime. The Apple store is reached only through the in-process XPC bridge (`engine::oci::apple_store`), which pins exact service releases (version and commit) before any image route, has the helper write only into awman's private leased staging directory, and accepts only a single-link regular file owned by the user before normal validation.
+- **Published default agent images** — awman publishes agent images on `ghcr.io/prettysmartdev/` for the agents that `ci/agent-images.toml` clears. They contain no credential, token, proxy or CA setting, and agent images run as the non-root user `awman` without `sudo` or a password; the exact bytes are checked for this when they are built and again by the job that pushes them. The credential check has limits: it searches the image configuration and, in every layer, the folders a build writes to, not Debian's own files or the text of files over 1 MiB. Authentication stays with the user, as for a locally built image. Each image has build provenance and each platform an SBOM attestation, and version tags are never moved by awman. The registry does not enforce that, so user documentation recommends pinning by digest. awman never selects a published image by itself; a repository or global setting, or a Dockerfile, must name it.
 - **macOS code signing (ad-hoc)** — Hypervisor.framework requires the `com.apple.security.hypervisor` entitlement, which only a code signature can carry. The released Apple Silicon binary is ad-hoc signed with exactly the entitlements in `packaging/macos/awman.entitlements`; `com.apple.security.cs.disable-library-validation` is deliberately absent because awman loads no dynamic library. An ad-hoc signature proves integrity since signing, not origin: users verify the published SHA-256. It is not Developer ID signed or notarized, so quarantined downloads are blocked by Gatekeeper and background (launchd) processes' folder-access grants do not survive upgrades; both are documented for users.
 - **Unsafe code boundary** — The awman library is `#![forbid(unsafe_code)]`. Unsafe code lives only in the `awman-host-shims` workspace crate: the builtin worker's descriptor probe, the embedded version marker, and the macOS libxpc transport (`crates/awman-host-shims/src/apple_xpc.rs`). The CLI owns the single awman binary and connects those safe shim interfaces to the engine through a safe adapter; shims may import only awman's Layer 0 constants. The transport uses only public libxpc/libSystem symbols and one capture-free global block. It extracts, loads and spawns nothing.
 - **Opt-in Docker socket bridge** — The builtin runtime does not expose a host Docker socket. If a future builtin bridge is implemented, it must require an explicit user opt-in, mount only the selected socket at the documented guest path, and receive its own threat review and integration gate. The existing host Docker bridge (the `docker()` overlay, see [The `docker()` host-control grant](#the-docker-host-control-grant)) remains a Docker CLI-backend-only exception and stays off by default. As defense in depth, the builtin driver's spec check (`SandboxSpec::check`) refuses any mount whose host path is not a regular file or directory before a VM is created, so a Unix socket, FIFO, or device node — the Docker socket included — can never be shared into a guest through an overlay or other mount.
@@ -1759,10 +1760,43 @@ No self-hosted runner executes repository workflows. All workflow jobs,
 including every release asset build and verification, run on GitHub-hosted
 runners, and `release.yml` uses no environment, release secret or local action.
 Only its `produce` job can write attestations and OIDC tokens; its `validate`
-job only reads. Release publication is performed solely by the maintainer's
-authenticated `gh` login from `make release`, which creates the tag at the
-commit every attestation names as its source. Branch protection, approval rules
-and tag rulesets are optional repository settings; preflight reports the ones
+job only reads. The Git tag and the GitHub release are created solely by the
+maintainer's authenticated `gh` login from `make release`, which creates the tag
+at the commit every attestation names as its source.
+
+Default agent images are pushed and tagged by workflow jobs with their own
+short-lived `GITHUB_TOKEN`; no registry password or other secret exists.
+`packages: write` is held by exactly three jobs: publish and cleanup of
+`images.yml`, and the tagging job of `images-tag.yml`. The workflow lint enforces
+that list and allows no trigger but a schedule or a manual dispatch, no use of
+`secrets`, no expression inside a script, no called workflow, job container or
+service, and no checkout that keeps credentials. `issues: write` is held only by
+the report job of `images.yml`, which runs nothing from the repository or an
+image. The tagging job also has `attestations: read`.
+
+Jobs that run image content or vendor installers hold no write permission. The
+hashes of the accepted archives reach the publishing job as job outputs, not as
+an artifact that another job could replace. That job unpacks exactly those
+archives and checks their configuration and layers again itself, without running
+a program from the image, before it logs in to the registry. A version tag is
+written only for a digest in a seal that matches the release's annotated Git tag,
+and only after every image in that seal has a valid attestation of `images.yml`
+for the release commit. There is one other accepted source, for an image that a
+release went out without: the file `late-image-<name>.json` on the release-state branch.
+That seal must list the name as left out, the file must name the same version,
+commit and repository, and the digest needs the same attestation. The release
+command writes the file once, and a tag is never moved to a second digest.
+
+Accepted residual risks: the late-image file is not covered by the seal, so a
+person with write access to the state branch could choose which attested build of
+the release commit an image that was left out gets. Package write access can move a tag outside these
+workflows, which the nightly detects (a differing or unknown version tag and
+missing evidence all fail) but does not prevent. An unedited `images.yml` refuses
+a nightly off the default branch, but a person who may push a branch and dispatch
+workflows can edit that check away there. Attestations name the branch and commit,
+so a user who verifies them, and the release, reject such an image.
+
+Branch protection, approval rules and tag rulesets are optional repository settings; preflight reports the ones
 this login cannot satisfy but they are not admission requirements.
 
 Native guest, Apple Containers and Docker checks run on the operator's Apple

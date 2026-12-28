@@ -147,6 +147,10 @@ impl W {
         .unwrap();
     }
 
+    /// CI gate and asset build runs; image runs are counted by themselves.
+    fn ci_and_build_dispatches(&self) -> usize {
+        self.calls("dispatch ci.yml ") + self.calls("dispatch release.yml ")
+    }
     fn calls(&self, prefix: &str) -> usize {
         self.store()["calls"]
             .as_array()
@@ -198,6 +202,25 @@ fn one_command_publishes_and_verifies_exactly_the_validated_bytes() {
         "{}",
         run.stdout
     );
+    // The operator confirms each image by tag, digest and agent version.
+    let summary = std::fs::read_to_string(w.world.join("last-summary.txt")).unwrap();
+    for text in ["awman-codex:v0.15.0@sha256:", " 1.2.3", "base image"] {
+        assert!(summary.contains(text), "{text}: {summary}");
+    }
+    let status = w.xtask(&[
+        "release",
+        "status",
+        "--version",
+        VERSION,
+        "--world",
+        w.world.to_str().unwrap(),
+    ]);
+    status.passed();
+    assert!(
+        status.stdout.contains("image awman-codex: verified "),
+        "{}",
+        status.stdout
+    );
     let s = w.store();
     let tag = &s["tags"][VERSION];
     assert_eq!(tag["commit"], r());
@@ -208,7 +231,11 @@ fn one_command_publishes_and_verifies_exactly_the_validated_bytes() {
         .as_str()
         .unwrap()
         .contains(&format!("awman-release-seal: sha256:{seal}")));
-    assert_eq!(w.calls("dispatch "), 5, "one CI gate and four asset builds");
+    assert_eq!(
+        w.ci_and_build_dispatches(),
+        5,
+        "one CI gate and four asset builds"
+    );
     assert_eq!(w.calls("confirm"), 1);
     let release = w.published().expect("published release");
     let assets = release["assets"].as_array().unwrap();
@@ -244,11 +271,54 @@ fn one_command_publishes_and_verifies_exactly_the_validated_bytes() {
     ] {
         assert_eq!(j["phases"][phase]["status"], "done", "{phase}");
     }
+    // Every image is pushed, sealed, tagged and verified under one digest.
+    let images = j["images"].as_object().unwrap();
+    assert_eq!(images.len(), 3);
+    assert_eq!(receipt["images"].as_array().unwrap().len(), 3);
+    for (name, i) in images {
+        let package = &s["packages"][i["repository"].as_str().unwrap()];
+        assert_eq!(package["tags"][VERSION], i["index"], "{name}");
+        assert!(i["pushed"] == true && !assets.iter().any(|a| a["name"] == name.as_str()));
+    }
+    assert_eq!(w.calls("dispatch images.yml images release "), 1);
+    assert_eq!(w.calls("dispatch images-tag.yml "), 1);
+    assert_eq!(w.calls("dry-run images-tag.yml "), 1);
     // A second invocation re-probes and changes nothing.
     w.release(&[]).passed();
-    assert_eq!(w.calls("dispatch "), 5);
+    assert_eq!(w.calls("dispatch images"), 2);
+    assert_eq!(w.ci_and_build_dispatches(), 5);
     assert_eq!(w.calls("tag "), 1);
     assert_eq!(w.calls("publish "), 1);
+}
+
+/// The two operator commands around an image whose installer is down.
+#[test]
+fn an_image_is_left_out_by_name_and_follows_by_its_own_command() {
+    let w = W::new("pipeline::release::left_out");
+    w.edit(|s| s["script"]["images"]["fail"] = json!({"1": "product"}));
+    let stop = w.release(&[]);
+    stop.stopped(1, "FAILED", "image-build-failed");
+    w.release(&["--without-images", "awman-base"])
+        .stopped(2, "BLOCKED", "without-images-refused");
+    w.release(&["--without-images", "awman-codex,"]).passed();
+    assert_eq!(w.calls("tag-image "), 2);
+    w.edit(|s| s["script"]["images"]["fail"] = json!({}));
+    let follow = |image: &str| {
+        let world = w.world.to_str().unwrap();
+        w.xtask(&[
+            "release",
+            "image",
+            "--version",
+            VERSION,
+            "--image",
+            image,
+            "--world",
+            world,
+        ])
+    };
+    follow("awman-opencode").stopped(2, "BLOCKED", "late-image-refused");
+    follow("awman-codex").passed();
+    assert_eq!(w.calls("tag-image "), 3);
 }
 
 // An old plan from the source checkout is never admitted as current.
@@ -299,11 +369,15 @@ fn a_killed_driver_resumes_in_a_new_process_without_dispatching_again() {
     let w = W::new("pipeline::release::killed");
     w.edit(|s| s["faults"] = json!([{"op": "run", "nth": 4, "effect": "crash"}]));
     w.release(&[]).stopped(137, "KILLED", "killed");
-    assert_eq!(w.calls("dispatch "), 5);
+    assert_eq!(w.ci_and_build_dispatches(), 5);
     let resumed = w.release(&[]);
     resumed.passed();
     assert!(resumed.stdout.contains("resumed"), "{}", resumed.stdout);
-    assert_eq!(w.calls("dispatch "), 5, "resume attached to the same runs");
+    assert_eq!(
+        w.ci_and_build_dispatches(),
+        5,
+        "resume attached to the same runs"
+    );
     assert!(w.published().is_some());
 }
 
@@ -337,7 +411,7 @@ fn upload_progress_survives_a_lost_response_and_resume() {
         "{}",
         resumed.stdout
     );
-    assert_eq!(w.calls("dispatch "), 5);
+    assert_eq!(w.ci_and_build_dispatches(), 5);
 }
 
 #[test]
@@ -376,7 +450,7 @@ fn a_failed_assertion_is_never_retried_into_green() {
     w.release(&[]).stopped(1, "FAILED", "ci-failed");
     w.release(&[]).stopped(1, "FAILED", "ci-failed");
     assert_eq!(w.calls("rerun "), 0);
-    assert_eq!(w.calls("dispatch "), 5);
+    assert_eq!(w.ci_and_build_dispatches(), 5);
     assert!(w.store()["tags"].as_object().unwrap().is_empty());
 }
 
@@ -535,6 +609,28 @@ fn a_disposable_repository_rehearsal_publishes_only_the_rehearsal_namespace() {
         .world
         .join(format!("state/disposable-{VERSION}/evidence/receipt.json"))
         .exists());
+    // A disposable release never touches the real packages, and says so.
+    assert_no_package_written(&w);
+    let receipt: Value = serde_json::from_slice(
+        &std::fs::read(
+            w.world
+                .join(format!("state/disposable-{VERSION}/evidence/receipt.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let images = receipt["images"].as_array().unwrap();
+    assert!(images.len() == 3 && images.iter().all(|i| i["outcome"] == "rehearsal"));
+}
+
+/// The seeded packages still hold only their `nightly` tag.
+fn assert_no_package_written(w: &W) {
+    let s = w.store();
+    for (name, p) in s["packages"].as_object().unwrap() {
+        assert_eq!(p["digests"].as_array().unwrap().len(), 1, "{name}");
+        assert_eq!(p["tags"].as_object().unwrap().len(), 1, "{name}");
+    }
+    assert_eq!(w.calls("push-image ") + w.calls("tag-image "), 0);
 }
 
 #[test]
@@ -555,8 +651,14 @@ fn a_rehearsal_never_lands_tags_or_publishes_and_removes_its_draft() {
         .unwrap()
         .keys()
         .any(|k| k.starts_with("heads/rehearsal/")));
-    assert_eq!(w.calls("dispatch "), 5);
+    assert_eq!(w.ci_and_build_dispatches(), 5);
     assert_eq!(w.calls("confirm"), 0);
+    // The images are built, but no package is written, tagged or read.
+    assert_eq!(w.calls("dispatch images.yml images rehearse "), 1);
+    // Its tagging job runs dry, on a seal that lists unpushed images.
+    assert_eq!(w.calls("dispatch images-tag.yml "), 0);
+    assert_eq!(w.calls("dry-run images-tag.yml "), 1);
+    assert_no_package_written(&w);
 }
 
 #[test]
@@ -579,7 +681,11 @@ fn a_second_clone_is_locked_out_until_an_explicit_takeover() {
         owner.trim(),
     ])
     .passed();
-    assert_eq!(w.calls("dispatch "), 5, "the new owner reused every run");
+    assert_eq!(
+        w.ci_and_build_dispatches(),
+        5,
+        "the new owner reused every run"
+    );
     assert_eq!(w.calls("native-run"), 4, "and every selected native result");
     assert!(w.published().is_some());
 }
@@ -593,7 +699,7 @@ fn supersede_starts_a_new_unsealed_generation() {
     w.release(&["--supersede"]).passed();
     assert_eq!(w.journal()["generation"], 2);
     assert_eq!(
-        w.calls("dispatch "),
+        w.ci_and_build_dispatches(),
         10,
         "a new generation has new operation keys"
     );
@@ -868,6 +974,17 @@ scenario_tests! {
     rehearse_upload_transfer_timeout => "upload-transfer-timeout",
     rehearse_upload_timeout_then_lost_response => "upload-timeout-then-lost-response",
     rehearse_controller_repair_reuses_evidence => "controller-repair-reuses-evidence",
+    rehearse_image_build_failed => "image-build-failed",
+    rehearse_image_left_out => "image-left-out",
+    rehearse_image_push_transport => "image-push-transport",
+    rehearse_image_builder_lost => "image-builder-lost",
+    rehearse_image_package_private => "image-package-private",
+    rehearse_image_record_missing => "image-record-missing",
+    rehearse_image_tag_check_failed => "image-tag-check-failed",
+    rehearse_image_tag_partial => "image-tag-partial",
+    rehearse_image_tag_killed => "image-tag-killed",
+    rehearse_image_tag_response_lost => "image-tag-response-lost",
+    rehearse_image_verify_private => "image-verify-private",
 }
 
 #[test]

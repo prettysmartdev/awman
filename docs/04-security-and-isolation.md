@@ -106,6 +106,50 @@ awman's own state (the data directory and files holding credentials, profiles an
 
 ---
 
+## Default agent images
+
+awman publishes [default agent images](11-runtimes.md#default-agent-images) that you can use instead of building your own. An agent image runs next to your code and receives your credentials during a session, so treat its origin like that of any other program you install.
+
+**What they contain.** Debian, common development tools and one agent, installed by the same template that awman uses for a local build. The agent runs as the user `awman`, not as root. There is no `sudo`, `awman` has no password, and the only setuid programs are the ones Debian ships. The image is published without a credential, token or key: a check searches its configuration and, in every layer, the folders that a build writes to, such as home folders, `/etc`, `/opt`, `/usr/local` and `/tmp`. It does not search Debian's own files, or the text of files over 1 MiB, such as the agent's program. You sign in to your agent yourself. As with a local build, awman passes credentials in when a session starts and never writes them into the image.
+
+**How they are published.** GitHub-hosted runners build the images from awman's repository and test each platform before anything is tagged. Only the jobs that publish, tag and clean up can write to the packages, a pull request can never start those, and no stored registry password exists.
+
+### Verifying a default image
+
+Each image has two kinds of attestation, signed through GitHub:
+
+- **Build provenance** names the workflow and the commit that the image was built from. It belongs to the digest of the image as a whole, the one you pin and the one a tag names.
+- **A software bill of materials (SBOM)** in SPDX format lists the Debian packages and what the agent's installer added. Each platform has its own, attached to the per-platform digest.
+
+Verify them with the [GitHub CLI](https://cli.github.com/), signed in to any GitHub account. For a release image, first look up the commit of the release's Git tag, then require exactly that commit:
+
+```sh
+git ls-remote https://github.com/prettysmartdev/awman "refs/tags/v0.16.0^{}"
+gh attestation verify oci://ghcr.io/prettysmartdev/awman-codex:v0.16.0 --repo prettysmartdev/awman --signer-workflow prettysmartdev/awman/.github/workflows/images.yml --source-digest <commit>
+```
+
+For a nightly, require the main branch instead:
+
+```sh
+gh attestation verify oci://ghcr.io/prettysmartdev/awman-codex:nightly --repo prettysmartdev/awman --signer-workflow prettysmartdev/awman/.github/workflows/images.yml --source-ref refs/heads/main
+```
+
+You can use `@sha256:<digest>` in place of the tag to check exactly what you pinned. If verification fails, don't use the image.
+
+To read the SBOM, use the digest of your platform, which `docker buildx imagetools inspect <image>` lists under `Manifests`. The digest of the whole image has no SBOM. For a release image:
+
+```sh
+gh attestation verify oci://ghcr.io/prettysmartdev/awman-codex@sha256:<platform digest> --repo prettysmartdev/awman --signer-workflow prettysmartdev/awman/.github/workflows/images.yml --source-digest <commit> --predicate-type https://spdx.dev/Document/v2.3 --format json --jq '.[0].verificationResult.statement.predicate' > sbom.json
+```
+
+An attestation proves where an image was built and from which source. It does not prove that the software inside has no vulnerabilities, and the agent itself comes from its vendor.
+
+### Why pin a digest
+
+A tag is a name that the registry can point at something else. awman never moves a `vX.Y.Z` tag, but the registry doesn't enforce that, and `nightly` moves by design. A digest is a hash of the image: if the content differs, the digest does too, and the pull fails instead of giving you something else. Pin the digest you verified, and change it when you decide to upgrade. A pinned image gets no security updates until you do.
+
+---
+
 ## Worktree isolation
 
 The `--worktree` flag on `exec workflow` runs agent sessions in an isolated Git worktree rather than your main working directory. `chat` and `exec prompt` can use worktrees too; see [Session worktrees](#session-worktrees). The agent's changes land on a separate branch, completely isolated from your current work until you decide what to do with them.

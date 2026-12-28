@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 /// Every `templates/Dockerfile.<name>`, each with a build test below.
 const DOCKERFILE_TEMPLATES: &[&str] = &[
     "antigravity",
+    "base",
     "claude",
     "cline",
     "codex",
@@ -149,7 +150,9 @@ fn every_dockerfile_template_has_a_build_test() {
 fn shipped_templates_equal_the_files_under_templates() {
     for agent in DOCKERFILE_TEMPLATES
         .iter()
-        .filter(|a| !["project", "custom"].contains(a))
+        // `base` is the recipe of the published default base image. awman
+        // does not ship it in the binary; `cargo xtask images` builds it.
+        .filter(|a| !["project", "custom", "base"].contains(a))
     {
         let file = std::fs::read_to_string(templates_dir().join(format!("Dockerfile.{agent}")))
             .unwrap_or_else(|e| panic!("Dockerfile.{agent}: {e}"));
@@ -171,6 +174,28 @@ fn the_project_template_builds() {
     let tag = engine.unique_tag("awman-boundary-project");
     let cleanup = crate::docker::engine::Cleanup::new(&engine);
     let (dockerfile, context) = engine.write_context("project", project_dockerfile_dev());
+    cleanup.build_image(&tag, &dockerfile, &context);
+    assert!(engine.has_image(&tag));
+    drop(cleanup);
+    sandbox.finish();
+}
+
+/// The default base that awman publishes: it builds from its pinned Debian,
+/// and an agent template builds on top of it as on a project image.
+#[test]
+fn the_default_base_template_builds() {
+    let mut sandbox = support::sandbox("templates::the_default_base_template_builds");
+    let engine = Engine::grant(&mut sandbox);
+    let base_tag = engine.unique_tag("awman-boundary-default-base");
+    let tag = engine.unique_tag("awman-boundary-default-base-opencode");
+    let cleanup = crate::docker::engine::Cleanup::new(&engine);
+    let base = std::fs::read_to_string(templates_dir().join("Dockerfile.base"))
+        .expect("templates/Dockerfile.base");
+    let (dockerfile, context) = engine.write_context("default-base", &base);
+    cleanup.build_image(&base_tag, &dockerfile, &context);
+    assert!(engine.has_image(&base_tag));
+    let rendered = shipped("opencode").replace("{{AWMAN_BASE_IMAGE}}", &base_tag);
+    let (dockerfile, context) = engine.write_context("default-base-opencode", &rendered);
     cleanup.build_image(&tag, &dockerfile, &context);
     assert!(engine.has_image(&tag));
     drop(cleanup);

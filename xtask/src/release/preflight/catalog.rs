@@ -10,6 +10,8 @@ pub struct Scope<'a> {
     pub remaining: &'a Remaining<'a>,
     pub linux_host: Option<&'a str>,
     pub rehearsal: bool,
+    /// The attempt pushes to the real image packages (never a rehearsal).
+    pub publishes_images: bool,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Budget {
@@ -81,6 +83,9 @@ pub fn select(s: &Scope<'_>, _mode: Mode) -> Vec<CheckSpec> {
     }
     if any(&["dispatch"]) {
         add(&mut out, s, "github.runner-capacity", "github", 30, 0, None);
+        if s.publishes_images && !s.plan.images.is_empty() {
+            add(&mut out, s, "github.image-packages", "github", 120, 0, None);
+        }
         add(&mut out, s, "source.kit-manifest", "controller", 5, 0, None);
         add(
             &mut out,
@@ -178,6 +183,7 @@ mod tests {
                 remaining: &remaining,
                 linux_host: Some("build@host"),
                 rehearsal: true,
+                publishes_images: false,
             },
             Mode::Admission,
         );
@@ -199,6 +205,7 @@ mod tests {
                 remaining: &remaining,
                 linux_host: None,
                 rehearsal: false,
+                publishes_images: true,
             },
             Mode::Admission,
         );

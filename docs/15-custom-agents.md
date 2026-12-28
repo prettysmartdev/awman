@@ -341,6 +341,21 @@ dockerfile = "pi.Dockerfile"
 
 Start the file with `FROM {{AWMAN_BASE_IMAGE}}` to layer on top of your project's image; awman substitutes the placeholder when it copies the file into `.awman/`. If the line is missing, awman warns: `no FROM {{AWMAN_BASE_IMAGE}}; the project image will not be layered underneath`. If the image switches to a non-root `USER`, also set `ENV HOME` for that user: on Docker and Apple Containers, awman refuses an image whose non-root user has no declared `HOME`, because it cannot otherwise know where the agent reads its settings and credentials.
 
+### Building on the default base
+
+There is no published image for a custom agent: awman always builds it, on top of your project's image. If your project needs no image of its own yet, use awman's [default base](11-runtimes.md#what-the-default-base-holds) as the project image. It has Git, compilers, Python, Node.js and common command-line tools. Put one line in `Dockerfile.dev`:
+
+```dockerfile
+FROM ghcr.io/prettysmartdev/awman-base@sha256:<digest>
+```
+
+See [Pinning by digest](11-runtimes.md#pinning-by-digest) for how to read the digest. Two things differ in the definition of your agent:
+
+- **Leave out `needs_node`.** The base already has Node.js 24.
+- **Keep `--prefix=/usr/local` in `npm install -g` steps.** On this base, a global npm install without it goes to `/home/awman/.local`, the agent's home folder.
+
+During a session the agent has no root access. It can still [install tools into its home folder](11-runtimes.md#installing-more-without-root) with `npm`, `pip`, `uv` or `rustup`, but they are gone when the container ends. Put what every session needs in `Dockerfile.dev` instead; see [Moving to your own image](11-runtimes.md#moving-to-your-own-image).
+
 ### How images are rendered and rebuilt
 
 The generated file is `.awman/Dockerfile.<name>` and starts with a two-line header recording the hash of the definition it was generated from:
@@ -491,8 +506,10 @@ env = ["GEMINI_API_KEY"]
 
 [image]
 needs_node = true
-install = ["npm install -g @google/gemini-cli"]
+install = ["npm install -g --prefix=/usr/local @google/gemini-cli"]
 ```
+
+If your project image is awman's [default base](#building-on-the-default-base), leave out `needs_node`.
 
 Defining this agent is the whole migration: no built-in `gemini` is restored behind it. Until a `gemini` definition (or a switch to `antigravity`) exists, a `gemini` selection in `agents.default`, a workflow's `agent` field or a step is refused before any step starts, and the error names both options. Add `plan_kind = "plan"` to `[modes]` if you want `--plan` reported as a plan-mode launch.
 

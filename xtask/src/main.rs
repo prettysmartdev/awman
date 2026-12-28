@@ -16,6 +16,7 @@ mod ci;
 mod evidence;
 mod fixtures;
 mod gates;
+mod images;
 mod lint;
 mod manifest;
 mod matrix;
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
         "evidence" => evidence::run(&args),
         "test" => test::run(&args),
         "fixtures" => fixtures::run(&args),
+        "images" => images::run(&args),
         "lint" => lint::run(&args),
         "matrix" => matrix::run(&args),
         "native-validation" => native_validation::run(&args),

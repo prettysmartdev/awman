@@ -113,8 +113,8 @@ are included; add `JSON=1` for per-job detail) and
 - decision-to-verified-publication duration, only when both `DECIDED_AT` and the
   verification receipt exist; admission duration separately;
 - preparation, hosted queue, build, download and CI, host checks (each of the
-  four), seal/upload, confirmation, and
-  publish/anonymous verification;
+  four), default agent images (build, tag, anonymous verification), seal/upload,
+  confirmation, and publish/anonymous verification;
 - the observed critical path, retries, recovery and pauses;
 - each target missed and the next concrete improvement;
 - where the ledger and evidence are retained.

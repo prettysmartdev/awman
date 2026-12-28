@@ -127,6 +127,7 @@ pub const IMPLEMENTED: &[&str] = &[
     Offline::ID,
     PublicNetwork::ID,
     RegistryCredentials::ID,
+    AgentImages::ID,
 ];
 
 pub(crate) fn require<C: Capability>(tier: Tier, ctx: &ProbeContext) -> Granted<C> {
@@ -636,6 +637,42 @@ impl Capability for RegistryCredentials {
     }
 }
 
+/// Built default agent images, named as `agent-images=<absolute dir>`: one
+/// `<image-name>.tar` per image, each an OCI image layout of one platform
+/// (`docker buildx build --output type=oci`). Reading them needs no engine.
+#[derive(Debug, Clone)]
+pub struct AgentImages {
+    /// The named directory.
+    pub dir: PathBuf,
+    /// Its `*.tar` files, sorted; never empty.
+    pub archives: Vec<PathBuf>,
+}
+impl Capability for AgentImages {
+    const ID: &'static str = "agent-images";
+    fn probe(ctx: &ProbeContext) -> Result<Self, String> {
+        let dir = PathBuf::from(ctx.host_resource("agent-images")?);
+        if !dir.is_absolute() {
+            return Err(format!(
+                "agent-images must be <absolute dir>, got {:?}",
+                dir.display()
+            ));
+        }
+        let unreadable = |e: std::io::Error| format!("{}: {e}", dir.display());
+        let mut archives = Vec::new();
+        for entry in std::fs::read_dir(&dir).map_err(unreadable)? {
+            let path = entry.map_err(unreadable)?.path();
+            if path.extension().is_some_and(|e| e == "tar") && path.is_file() {
+                archives.push(path);
+            }
+        }
+        if archives.is_empty() {
+            return Err(format!("{} has no *.tar image archive", dir.display()));
+        }
+        archives.sort();
+        Ok(AgentImages { dir, archives })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,6 +753,37 @@ mod tests {
             require::<AwmanBinary>(Tier::Component, &ctx());
         });
         assert!(text.starts_with("BLOCKED[awman-binary]: "), "{text}");
+    }
+
+    #[test]
+    fn agent_images_block_without_an_absolute_directory_of_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = |value: &str| {
+            let vars = BTreeMap::from([(
+                "AWMAN_TEST_HOST_RESOURCES".to_string(),
+                std::ffi::OsString::from(value),
+            )]);
+            AgentImages::probe(&ProbeContext::with_runtime(
+                RuntimeEnv::from_vars(&vars, PathBuf::from("/tmp")),
+                dir.path().to_path_buf(),
+            ))
+        };
+        let named = format!("agent-images={}", dir.path().display());
+        assert!(probe("docker=x").unwrap_err().contains("is not named in"));
+        assert!(probe("agent-images").unwrap_err().contains("absolute"));
+        assert!(probe("agent-images=oci").unwrap_err().contains("absolute"));
+        probe(&format!("{named}/missing")).unwrap_err();
+        // Neither another file nor a directory named like an archive counts.
+        std::fs::write(dir.path().join("awman-base.json"), b"{}").unwrap();
+        std::fs::create_dir(dir.path().join("dir.tar")).unwrap();
+        assert!(probe(&named).unwrap_err().contains("no *.tar"));
+        for name in ["awman-codex.tar", "awman-base.tar"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        assert_eq!(
+            probe(&named).unwrap().archives,
+            ["awman-base.tar", "awman-codex.tar"].map(|n| dir.path().join(n))
+        );
     }
 
     #[test]

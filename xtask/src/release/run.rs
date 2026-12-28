@@ -42,6 +42,9 @@ pub struct Options {
     /// `REHEARSAL_REPO`: complete publication rehearsal in a disposable,
     /// allowlisted repository under the `rehearsal-*` tag namespace.
     pub rehearsal_repo: Option<String>,
+    /// `WITHOUT_IMAGES`: images that failed in this attempt's image run and
+    /// that this release goes out without. Given each time, never inherited.
+    pub without_images: Vec<String>,
 }
 
 pub struct Ctx<'a> {
@@ -63,6 +66,8 @@ pub struct Ctx<'a> {
     pub invoked: std::time::Instant,
     pub progress: Option<Progress>,
     pub fresh: bool,
+    /// `WITHOUT_IMAGES` of this invocation.
+    pub without_images: Vec<String>,
 }
 
 impl Ctx<'_> {
@@ -112,6 +117,16 @@ impl Ctx<'_> {
         }
         let key = self.claim_key();
         let parent = self.j.claim_oid.clone();
+        // A published release can have late images here, which only this
+        // branch records. Every write replaces the whole tree.
+        if self.j.release.seal_sha256.is_some() && seal.is_none() {
+            let current = self.w.forge.read_claim(&key)?;
+            for (name, bytes) in current.map(|c| c.files).unwrap_or_default() {
+                if name.starts_with(super::evidence::LATE_IMAGE_PREFIX) {
+                    files.insert(name, bytes);
+                }
+            }
+        }
         match self.w.forge.write_claim(
             &key,
             parent.as_deref(),
@@ -377,6 +392,12 @@ fn rebuild(
         native_stage: BTreeMap::new(),
         decided_at_raw: doc.decided_at_raw.clone(),
         preflight: None,
+        images_run: None,
+        images: BTreeMap::new(),
+        images_tag_check: None,
+        images_tag: None,
+        images_tagged: BTreeSet::new(),
+        images_left_out: doc.images_left_out.clone(),
     };
     let done = |j: &mut Journal, phase: &str| {
         j.phases.insert(
@@ -404,6 +425,17 @@ fn rebuild(
             run_id: Some(*run),
             ..Default::default()
         };
+    }
+    if let Some(run) = doc.images_run {
+        j.images_run = Some(super::journal::ImagesRun {
+            dispatch: super::journal::Dispatch {
+                key: j.key("images"),
+                acked: true,
+                run_id: Some(run),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
     }
     j.release.draft_id = doc.draft_id;
     if doc.schema == 1 {
@@ -501,12 +533,22 @@ fn restore_sealed_evidence(
     }
     j.native = serde_json::from_value(ev["native"].clone())
         .map_err(|e| Stop::new("seal-mismatch", format!("native evidence: {e}")))?;
+    if let Some(images) = ev.get("images") {
+        j.images = serde_json::from_value(images["items"].clone())
+            .map_err(|e| Stop::new("seal-mismatch", format!("image evidence: {e}")))?;
+        if let Some(run) = &mut j.images_run {
+            run.run_attempt = images["run_attempt"].as_u64().unwrap_or(0) as u32;
+        }
+    }
     if ev != super::evidence::release_evidence(j)
         || j.native.len() != plan.native.len()
         || !plan
             .native
             .iter()
             .all(|n| j.native.get(&n.id).is_some_and(|r| r.outcome == "passed"))
+        || !super::phases::images::complete(plan, j)
+        || seal.images != super::phases::images::sealed(plan, j)
+        || seal.images_left_out != j.images_left_out
     {
         return Err(Stop::new(
             "seal-mismatch",
@@ -950,6 +992,15 @@ fn run_invocation(
         store.attach_timing(r.clone());
     }
 
+    if !opts.without_images.is_empty()
+        && (opts.supersede || superseding.is_some() || journal.is_none())
+    {
+        return Err(Stop::new(
+            "without-images-refused",
+            "this is a new attempt: only an image that failed in its own image run can be left out",
+        ));
+    }
+
     // ── explicit supersede of an unsealed attempt ───────────────────────
     if opts.supersede && !recovering_supersede && superseding.is_none() {
         if let Some(j) = journal.take() {
@@ -1055,6 +1106,7 @@ fn run_invocation(
                 invoked,
                 progress: None,
                 fresh: false,
+                without_images: opts.without_images.clone(),
             };
             if let Some(m) = &ctx.j.timing {
                 let previous = m.invocation_ids.last().cloned().unwrap_or_default();
@@ -1082,6 +1134,7 @@ fn run_invocation(
                 // Record the new owner (and keep the old one) before any mutation.
                 ctx.update_claim(None)?;
             }
+            super::phases::images::check_choice(&ctx)?;
             resume_checks(&mut ctx)?;
             drive(&mut ctx)
         }
@@ -1147,6 +1200,7 @@ fn resume_checks(ctx: &mut Ctx) -> Step {
                 },
                 linux_host: ctx.linux_host.as_deref(),
                 rehearsal: ctx.j.rehearsal,
+                publishes_images: ctx.j.publishes_images(),
             },
             version: &ctx.j.tag_name(),
             commit: &ctx.j.commit,
@@ -1296,6 +1350,7 @@ fn start_new(
                     },
                     linux_host: linux_host.as_deref(),
                     rehearsal: opts.rehearse,
+                    publishes_images: !opts.rehearse && opts.rehearsal_repo.is_none(),
                 },
                 version: &tag_name,
                 commit: &head.commit,
@@ -1391,6 +1446,12 @@ fn start_new(
         native_stage: BTreeMap::new(),
         decided_at_raw: opts.decided_at_raw.clone(),
         preflight: Some(preflight),
+        images_run: None,
+        images: BTreeMap::new(),
+        images_tag_check: None,
+        images_tag: None,
+        images_tagged: BTreeSet::new(),
+        images_left_out: Vec::new(),
     };
     j.timing = meta;
     j.phases.insert(
@@ -1444,6 +1505,7 @@ fn start_new(
         invoked,
         progress: None,
         fresh: true,
+        without_images: Vec::new(),
     };
     drive(&mut ctx)
 }
@@ -1478,7 +1540,7 @@ fn still_done(ctx: &mut Ctx, phase: &str) -> Step<bool> {
                             .as_deref()
                             == Some(sha)
                     })
-                })
+                }) && super::phases::images::retained(ctx)
         }
         "land" => {
             let main = ctx
@@ -1498,7 +1560,7 @@ fn still_done(ctx: &mut Ctx, phase: &str) -> Step<bool> {
                 t.annotated
                     && t.commit == j.commit
                     && super::evidence::tag_seal(&t.message).as_deref() == Some(seal.as_str())
-            })
+            }) && super::phases::images::all_tagged(ctx)?
         }
         "publish" => {
             let id = j.release.draft_id;
@@ -1787,6 +1849,14 @@ fn print_timings(ctx: &Ctx) {
                 println!("  {p:<10} {:>6} s", (f - s).num_seconds());
             }
         }
+    }
+    for l in &ctx.j.images_left_out {
+        println!(
+            "  WITHOUT {}: {}; to add it: {}",
+            l.name,
+            l.reason,
+            super::phases::images::late_command(&ctx.j.version, &l.name)
+        );
     }
     println!("  timings: {}", ctx.store.path("timings.jsonl").display());
     let health = ctx.store.timing_health();

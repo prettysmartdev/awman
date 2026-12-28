@@ -111,6 +111,10 @@ added together.
 | `time_to_stop_ms` | Decision to the last stop, for a lineage that did not verify |
 | `longest_hosted_chain_ms` | The longest per-asset interval from build dispatch to that asset's inputs being released to host checks |
 | `native_tail_ms` | Last asset released to last real-host check finished |
+| `images_run_ms` | The `images.yml` run, from creation to end as GitHub reports it (SOURCE-OBSERVED). It runs beside the asset builds and CI, so it overlaps them. |
+| `images_tag_check_ms` | Dispatching and awaiting the dry run of `images-tag.yml` before the confirmation |
+| `images_tag_ms` | Dispatching and awaiting `images-tag.yml` and reading the tags back |
+| `images_verify_ms` | Anonymous verification of the version tags and attestations |
 
 If the controller is killed with no end record, its stop time is unknown:
 `active_controller_ms` and `pause_ms` are reported as bounds, not exact values.
@@ -124,7 +128,12 @@ and, separately, a breakdown verdict with reason codes.
 - **COMPLETE**: the pinned inventory (four assets, four native kits, the four
   native checks, six sealed files) and every boundary required on the path
   taken are present and closed, retained work links back to its original
-  timings, and a loss-free ledger checkpoint follows the finish.
+  timings, and a loss-free ledger checkpoint follows the finish. The four image
+  fields are additive: a missing one never makes a sample INCOMPLETE, and samples
+  without images have none. A release that used `WITHOUT_IMAGES` has the point
+  event `images.left-out`; the report names the images on the line
+  `images left out (WITHOUT_IMAGES)` and in `images_left_out` of the JSON output.
+  Building and tagging such an image later (`make release-image`) is not timed.
 - **INCOMPLETE**: something required is missing, for example a missing event or
   source timestamp, an unclosed interval, a truncated or failed ledger write,
   lost ledger history, an incomplete host trace, or a pre-schema ledger.
@@ -197,6 +206,8 @@ Limits on attribution:
   carried over from its own attempt, and a skipped job claims no time.
 - Seal re-authentication is timed in two groups (hosted records, native
   results), not per record.
+- The jobs and steps of the image workflows are not imported; only the whole
+  `images.yml` run is timed, once per run attempt.
 - Host slot accounting identifies a host as the Mac (`local`) or the Linux host
   (`ssh`).
 - The confirmation mode is recorded on the `confirm.prompt` interval as
@@ -349,6 +360,19 @@ values in this table are **ESTIMATED**.
 | Land, tag and publish | 1 min |
 | Anonymous download and verification | 2 min |
 | **ESTIMATED total** | **55.5 min** |
+
+The default agent images are not in this allocation. The `images.yml` run
+overlaps the hosted chain, but two runs of `images-tag.yml` extend the critical
+path: the dry run between the seal and the confirmation, and the tagging run
+between the Git tag and publication. Each starts a runner and builds its tool.
+
+| Critical-path addition | Value |
+|---|---:|
+| Dry run of `images-tag.yml` (`images_tag_check_ms`) | UNMEASURED; ESTIMATED 2 min |
+| Tagging run and read-back (`images_tag_ms`) | UNMEASURED; ESTIMATED 2 min |
+
+With both, the path is ESTIMATED at 59.5 minutes, which leaves half a minute
+under the 60-minute objective. The targets are unchanged.
 
 The one historical observation does not support the 20-minute hosted allocation:
 the v0.14.0 macOS chain took 44m08s (SOURCE-OBSERVED) with only one native kit.
@@ -568,7 +592,8 @@ attempt ledger are reported as separate, unattached samples. If the sample used
 A rehearsal skips confirm, land, tag, publish and verify. Label every figure from
 it **prepublication**; it never has a decision-to-verification duration. Its
 elapsed time from the decision to the end of the rehearsal is the report's
-critical-path total.
+critical-path total. Its image run builds and tests but does not push, and
+its dry run of `images-tag.yml` checks no digest.
 
 ### 4b. Disposable-repository sample (`REHEARSAL_REPO`)
 
@@ -577,7 +602,7 @@ This runs the complete path, including publication under
 authorize. Never substitute the production repository.
 
 One-time setup, outside any sample: create the disposable repository, push a copy
-of the source with `release.yml`, `ci.yml` and the fixture pins active on its
+of the source with `release.yml`, `ci.yml`, `images.yml`, `images-tag.yml` and the fixture pins active on its
 default branch, clone it on the Mac, repeat steps 1 and 2 in that clone (its Git
 config and state are separate), and authorize it:
 
@@ -600,6 +625,8 @@ cp -R "$STATE/disposable-vX.Y.Z" "$STATE/timing-invocations" "$SAMPLE/"
 ```
 
 If a run stops and you abandon or supersede it, archive it first, as in step 4a.
+The image run of a disposable repository pushes nothing, so the sample has no
+image push, tagging or image verification time; disclose that.
 
 Answer the confirmation prompt as you would in production, or use `YES=1`
 throughout and say so: with `YES=1` the sample contains no human wait. Do not mix
@@ -656,6 +683,7 @@ them. Confirm after each sample that no owned object remains on either host.
 | Upload of the largest asset, against the 900 s deadline | UNMEASURED | UNMEASURED | 0 |
 | Added time after the hosted chain | UNMEASURED | UNMEASURED | 0 |
 | Added hosted time for the two extra kits | UNMEASURED | UNMEASURED | 0 |
+| Default agent images: `images.yml` run, tagging dry run, tagging, anonymous verification | UNMEASURED | UNMEASURED | 0 |
 
 ## Optimization backlog
 

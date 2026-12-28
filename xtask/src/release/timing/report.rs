@@ -556,6 +556,26 @@ pub(super) fn render_text(a: &Analysis) -> String {
                 writeln!(out, "    check {check}: {}", duration(Some(d))).unwrap();
             }
         }
+        // Additive: overlaps the lines above and is never required.
+        let images = super::timing::stats::field::IMAGES
+            .iter()
+            .zip(["build", "tagging dry run", "tag", "anonymous verification"])
+            .filter_map(|((_, key), title)| {
+                let d = s.durations.get(*key)?;
+                Some(format!("{title} {}", duration(Some(d))))
+            })
+            .collect::<Vec<_>>();
+        if !images.is_empty() {
+            writeln!(out, "  images: {}", images.join("; ")).unwrap();
+        }
+        if !s.images_left_out.is_empty() {
+            writeln!(
+                out,
+                "  images left out (WITHOUT_IMAGES): {}",
+                s.images_left_out.join(", ")
+            )
+            .unwrap();
+        }
         for (title, key) in [
             (
                 "admission-to-finish",

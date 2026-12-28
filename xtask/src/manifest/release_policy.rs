@@ -324,6 +324,14 @@ pub fn validate(m: &Manifest) -> Result<()> {
     Ok(())
 }
 
+/// What decides which images are published, and the workflows that push and
+/// tag them.
+const IMAGE_POLICY_INPUTS: [&str; 3] = [
+    crate::images::list::LIST_PATH,
+    ".github/workflows/images.yml",
+    ".github/workflows/images-tag.yml",
+];
+
 /// Publication-critical policy, independently comparable when main advances.
 /// Advisory nightly scheduling does not invalidate passing release work.
 pub fn digest(m: &Manifest) -> Result<String> {
@@ -372,13 +380,19 @@ pub fn digest(m: &Manifest) -> Result<String> {
         .collect();
     let mut source_inputs = BTreeMap::new();
     if !m.root.as_os_str().is_empty() {
-        for path in [
+        let mut paths = vec![
             "aspec/architecture/security.md",
             "rust-toolchain.toml",
             ".config/nextest.toml",
             ".github/workflows/ci.yml",
             ".github/workflows/release.yml",
-        ] {
+        ];
+        // Only for a checkout that publishes images: the digest of an older
+        // checkout, which this controller also computes, must not change.
+        if crate::gates::release_plan::image_list(&m.root)?.is_some() {
+            paths.extend(IMAGE_POLICY_INPUTS);
+        }
+        for path in paths {
             let path_on_disk = m.root.join(path);
             source_inputs.insert(
                 path,
@@ -491,6 +505,46 @@ mod tests {
             changed.release.native.get_mut(id).unwrap().budget_seconds += 100;
             assert!(validate(&changed).is_err(), "{id}");
         }
+    }
+    #[test]
+    fn image_inputs_are_bound_only_for_a_checkout_that_lists_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = manifest();
+        m.root = dir.path().into();
+        let put = |path: &str, text: &str| {
+            let to = dir.path().join(path);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(to, text).unwrap();
+        };
+        // Without a list, an image workflow is not a policy input.
+        let before = digest(&m).unwrap();
+        put(".github/workflows/images.yml", "one");
+        assert_eq!(before, digest(&m).unwrap());
+        let plan = crate::gates::release_plan::create(&m).unwrap();
+        assert!(plan.get("images").is_none());
+        // With one, the list and both workflows are.
+        let root = crate::gates::root();
+        put(
+            crate::images::list::LIST_PATH,
+            &std::fs::read_to_string(root.join(crate::images::list::LIST_PATH)).unwrap(),
+        );
+        for entry in std::fs::read_dir(root.join("templates")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                let name = entry.file_name().into_string().unwrap();
+                put(
+                    &format!("templates/{name}"),
+                    &std::fs::read_to_string(entry.path()).unwrap(),
+                );
+            }
+        }
+        let listed = digest(&m).unwrap();
+        assert_ne!(before, listed);
+        put(".github/workflows/images.yml", "two");
+        assert_ne!(listed, digest(&m).unwrap());
+        let plan = crate::gates::release_plan::create(&m).unwrap();
+        assert_eq!(plan["images"][0]["name"], "awman-base");
+        crate::release::plan::Plan::parse(&serde_json::to_vec(&plan).unwrap()).unwrap();
     }
     #[test]
     fn runtime_changes_are_bound_into_policy_digest() {

@@ -133,6 +133,7 @@ clean:
 #
 #   make release [VERSION=vX.Y.Z] [LINUX_HOST=user@host] [YES=1]
 #                [SUPERSEDE=1] [TAKEOVER=<owner>] [REHEARSE=1]
+#                [WITHOUT_IMAGES=awman-codex,...]
 # LINUX_HOST overrides the saved Git destination for Linux KVM and Docker.
 export LINUX_HOST
 ifneq ($(filter release release-%,$(MAKECMDGOALS)),)
@@ -141,7 +142,7 @@ $(error REPAIR=1 was removed with the SBX kit builder)
 endif
 endif
 RELEASE_ARGS = $(if $(VERSION),--version $(VERSION)) $(if $(LINUX_HOST),--linux-host $(LINUX_HOST))
-.PHONY: release-decide release release-status release-doctor release-abandon release-rehearse release-timings fixtures-pin
+.PHONY: release-decide release release-image release-status release-doctor release-abandon release-rehearse release-timings fixtures-pin
 # One-time fixture preparation, separate from the timed release. Publishes a
 # fixtures-<main commit> prerelease, verifies both architectures and commits pins.
 fixtures-pin:
@@ -152,7 +153,12 @@ release-decide:
 	@cargo xtask release decide --version "$(VERSION)" $(if $(DECIDED_AT),--decided-at '$(DECIDED_AT)') $(if $(filter 1,$(REHEARSE)),--rehearse) $(if $(REHEARSAL_REPO),--rehearsal-repo $(REHEARSAL_REPO))
 
 release:
-	@cargo xtask release run $(RELEASE_ARGS) $(if $(DECIDED_AT),--decided-at $(DECIDED_AT)) $(if $(REHEARSAL_REPO),--rehearsal-repo $(REHEARSAL_REPO)) $(if $(filter 1,$(YES)),--yes) $(if $(filter 1,$(SUPERSEDE)),--supersede) $(if $(TAKEOVER),--takeover $(TAKEOVER)) $(if $(filter 1,$(REHEARSE)),--rehearse)
+	@cargo xtask release run $(RELEASE_ARGS) $(if $(DECIDED_AT),--decided-at $(DECIDED_AT)) $(if $(REHEARSAL_REPO),--rehearsal-repo $(REHEARSAL_REPO)) $(if $(filter 1,$(YES)),--yes) $(if $(filter 1,$(SUPERSEDE)),--supersede) $(if $(TAKEOVER),--takeover $(TAKEOVER)) $(if $(filter 1,$(REHEARSE)),--rehearse) $(if $(WITHOUT_IMAGES),--without-images '$(WITHOUT_IMAGES)')
+
+# Build and tag an image that a published release left out (WITHOUT_IMAGES):
+#   make release-image VERSION=vX.Y.Z IMAGE=awman-codex
+release-image:
+	@cargo xtask release image --version "$(VERSION)" --image "$(IMAGE)"
 
 # Read-only: phase table, first error and its recovery.
 release-status:

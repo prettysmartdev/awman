@@ -226,6 +226,7 @@ release-artifact = {}
 offline = {}
 public-network = {}
 registry-credentials = {}
+agent-images = {}
 
 [tiers.unit]
 budget_seconds = 1
@@ -236,7 +237,7 @@ guarantees = ["tempdir", "loopback", "subprocess", "awman-binary", "fake-cli", "
 [tiers.boundary]
 budget_seconds = 120
 guarantees = ["tempdir", "loopback", "subprocess", "awman-binary", "fake-cli", "local-git"]
-allowed_capabilities = ["docker", "local-registry", "git-transports", "apple-containers", "public-network", "guest-fixtures", "offline"]
+allowed_capabilities = ["docker", "local-registry", "git-transports", "apple-containers", "public-network", "guest-fixtures", "offline", "agent-images"]
 [tiers.guest]
 budget_seconds = 300
 guarantees = ["tempdir", "loopback", "subprocess", "awman-binary", "hypervisor", "builtin-payload", "guest-fixtures"]
@@ -260,7 +261,7 @@ mod tests {
         for tier in Tier::ALL {
             assert!(config.tiers.contains_key(tier.name()), "{tier}");
         }
-        assert_eq!(config.capabilities.len(), 18);
+        assert_eq!(config.capabilities.len(), 19);
     }
 
     #[test]
