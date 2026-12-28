@@ -968,7 +968,9 @@ async fn an_interrupted_end_of_a_wait_is_finished_by_the_next_resume() {
 
 /// Nothing changed, although not everything can be found where recovery looks
 /// first: the Git identity came with a flag, and the login file is being
-/// written.
+/// written. The login is a file only on Linux; elsewhere it is kept by the
+/// system's own store, which a test does not write to.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_identity_flag_or_an_unreadable_login_is_no_changed_credential() {
     const TOKEN: &str = "sk-ant-oat01-lost-run-login";
