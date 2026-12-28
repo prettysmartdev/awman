@@ -942,10 +942,20 @@ async fn an_owed_teardown_stops_when_its_lease_expires() {
         owed_teardown("daemon::session_leases::an_owed_teardown_stops_when_its_lease_expires")
             .await;
     let (w, docker) = (&owed.w, &owed.w.host.docker);
-    forget(docker);
-    docker.on(&["exec"]).hold_until_released();
+    // The stops that failed until now released whatever was held. The last of
+    // them ends before the teardown is held, and that starts only once its
+    // agent is not listed any more.
     docker.on(&["stop"]);
     docker.on(&["rm"]);
+    wait_for_async("the earlier stops ended", PATIENCE, || async {
+        let stop = |call: &&Call| matches!(call.argv[0].as_str(), "stop" | "rm");
+        let calls = docker.calls();
+        let ended = calls.iter().filter(stop).all(|call| call.exit.is_some());
+        ended.then_some(())
+    })
+    .await;
+    docker.on(&["exec"]).hold_until_released();
+    forget(docker);
     // Its agent is gone, so the teardown runs, under a lease that is live.
     let prefix = command_container_prefix(&owed.command);
     let phase = wait_for_async("the teardown runs", PATIENCE, || async {
@@ -969,7 +979,9 @@ async fn an_owed_teardown_stops_when_its_lease_expires() {
     .await;
     let gone = renewed.elapsed();
     assert!(gone < Duration::from_secs(4), "after {gone:?}");
-    forget(docker);
+    // Nothing is listed any more. What the removal released stays released:
+    // the teardown may not have seen it yet.
+    docker.on(&["ps", "-a"]);
     assert_eq!(w.claim(&owed.id, lease(2, LONG)).await.0, 200);
     docker.on(&["run"]).stdout("agent finished\n");
     let next = wait_for_async("the session is free", PATIENCE, || async {
