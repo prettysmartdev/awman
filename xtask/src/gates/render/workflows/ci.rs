@@ -27,8 +27,9 @@ fn tpl(text: &str, pairs: &[(&str, &str)]) -> String {
 fn timeout(tier: &str) -> u64 {
     match tier {
         "unit" => 20,
-        // Windows component cells pass in ~25 min on a slow hosted runner.
-        "component" => 45,
+        // Windows component cells pass in ~25 min on a slow hosted runner,
+        // the slowest cells in ~40.
+        "component" => 60,
         "boundary" => 30,
         "guest" | "soak" => 45,
         _ => 30,
