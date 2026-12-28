@@ -881,11 +881,22 @@ async fn a_failed_command_holds_its_session_until_its_container_is_gone() {
     })
     .await;
     assert_eq!(value["cleanup_status"], "pending", "{value}");
-    wait_for_async("the session is held", Duration::from_secs(20), || async {
-        let (code, body) = submit(&host, &session).await;
-        (code == 409 && body["code"] == "session_cleanup_pending").then_some(())
+    // A submit before the first stop has failed is accepted and queued, so
+    // wait for that failure in the record and submit once.
+    wait_for_async("a stop has failed", Duration::from_secs(20), || async {
+        let stuck = database(&host).with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COALESCE(MAX(stuck), 0) FROM command_cleanups",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        });
+        (stuck.unwrap() == 1).then_some(())
     })
     .await;
+    let (code, body) = submit(&host, &session).await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["code"], "session_cleanup_pending", "{body}");
     host.docker.on(&["ps", "-a", "--no-trunc", "--filter"]);
     until(&host, &command, "the cleanup is over", |value| {
         value.get("cleanup_status").is_none()
