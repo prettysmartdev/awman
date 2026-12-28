@@ -674,6 +674,7 @@ impl CommandLayerFactory {
                 .clone()
                 .or_else(|| self.settings_profile.clone()),
             agent_session: None,
+            worker: self.engines.ephemeral_secrets.for_worker_command(),
         };
         // Entering the settings profile blocks, so it runs on the blocking
         // pool. Credentials mirror the same step in `chat` and `exec_prompt`
@@ -777,7 +778,12 @@ impl CommandLayerFactory {
         if let Some(profile) = profile.get_mut() {
             let redaction = instance.output_redaction();
             redaction.absorb(&proxy.output_redaction());
-            profile.bind_redaction(redaction)?;
+            let caller = crate::command::commands::launch_policy::profile_recovery::caller_values(
+                &self.engines,
+                session,
+            );
+            profile.bind_git_identity(&self.grant_env)?;
+            profile.bind_run_redaction(redaction, &caller)?;
             profile.bind_resource(&instance.handle_preview().name)?;
         }
         // Reports and profile binding may yield control to the caller after
@@ -786,6 +792,9 @@ impl CommandLayerFactory {
             crate::command::launch::start_gate(instance, &self.cancel).await,
             &step.name,
         )?;
+        if let Some(profile) = profile.get_mut() {
+            profile.launch_attempted()?;
+        }
         let execution = instance.run_with_frontend(Box::new(proxy))?;
         self.launched.mark();
         {

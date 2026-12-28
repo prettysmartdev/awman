@@ -1,11 +1,18 @@
 //! Worker shared handles and the supervised push pool.
 use crate::command::commands::api_server::{
     cancel::TokenRegistry,
+    owned_runtime::{CommandContainers, CommandStops},
     queue_worker::{ApiCommandFrontendFactory, QueueWorker, QueueWorkerDeps},
 };
 use crate::command::daemon_api::worker::WorkerApi;
-use crate::data::{config::daemon::WorkerSettings, daemon_state::*};
+use crate::command::recovery::CancelledTeardown;
+use crate::data::{
+    command_cleanups::{CleanupReason, CommandCleanupStore},
+    config::daemon::WorkerSettings,
+    daemon_state::*,
+};
 use crate::engine::{
+    agent_runtime::StopRequest,
     daemon::{core::Core, feature::*},
     error::EngineError,
 };
@@ -15,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 pub struct WorkerShared {
     pub api: Arc<WorkerApi>,
     pub command_cancels: Arc<TokenRegistry>,
+    pub recovery: Arc<crate::command::recovery::RestartRecovery>,
 }
 impl std::ops::Deref for WorkerShared {
     type Target = WorkerApi;
@@ -128,28 +136,10 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
         let task = tokio::spawn(async move {
             let _done = done_guard;
             let _stop_children = stop.clone().drop_guard();
-            let make = || {
-                QueueWorker::new(
-                    format!("worker-{}", uuid::Uuid::new_v4()),
-                    QueueWorkerDeps {
-                        store: shared.store.clone(),
-                        engines: shared.engines.clone(),
-                        sessions: shared.sessions.clone(),
-                        event_buses: shared.event_buses.clone(),
-                        paths: shared.paths.clone(),
-                        frontend_factory: factory.clone(),
-                        lifecycle: shared.lifecycle(),
-                        lifecycle_store: shared.lifecycle_store.clone(),
-                        cancels: shared.command_cancels.clone(),
-                    },
-                )
-                .with_executor(executor.clone())
-                .with_daemon_settings(live_daemon_settings(shared.clone()))
-                .with_snapshots(shared.snapshots.clone())
-            };
-            pull.recover()
-                .await
-                .map_err(|error| EngineError::Other(error.to_string()))?;
+            // An earlier start's leases end first: recovery must not race an
+            // owner that still runs. It waits for no runtime and no server.
+            pull.stop_now().await;
+            shared.recovery.recover()?;
             let pull_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
                 pull.run_until(stop.clone()),
             ));
@@ -159,29 +149,6 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
                 .lock()
                 .unwrap()
                 .push(pull_task.as_ref().abort_handle());
-            crate::command::commands::api_server::queue_worker::finalize_completed_from_sidecars(
-                &shared.store,
-                &shared.paths,
-            )?;
-            crate::command::commands::api_server::queue_worker::recover_automation_executions(
-                &shared.store,
-                &shared.paths,
-            )?;
-            shared
-                .lifecycle_store
-                .finalize_interrupted_cancellations(&chrono::Utc::now().to_rfc3339())?;
-            for id in shared.store.recover_stale_commands(0)? {
-                shared.command_cancels.unregister(&id);
-                crate::command::commands::api_server::owned_runtime::stop_command_containers(
-                    shared.engines.runtime.clone(),
-                    &id,
-                )
-                .await?;
-            }
-            make()
-                .recover_cancelled_cleanup()
-                .await
-                .map_err(|e| EngineError::Other(e.to_string()))?;
             let mut workers: Vec<(CancellationToken, WorkerTask)> = Vec::new();
             loop {
                 if stop.is_cancelled() {
@@ -244,7 +211,7 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
                 }
                 for _ in workers.len()..target {
                     let token = stop.child_token();
-                    let worker = make();
+                    let worker = queue_worker(&shared, &factory).with_executor(executor.clone());
                     let task = tokio::spawn(worker.run_until(token.clone()));
                     aborts.lock().unwrap().push(task.abort_handle());
                     workers.push((token, WorkerTask(task)));
@@ -299,18 +266,25 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
         if let Err(e) = self.shared.cancel_all() {
             tracing::error!(%e,"failed to cancel worker jobs");
         }
-        for id in self.shared.command_cancels.cancel_all() {
-            if let Err(error) =
-                crate::command::commands::api_server::owned_runtime::stop_command_containers(
-                    self.shared.engines.runtime.clone(),
-                    &id,
-                )
+        let stops = self.shared.command_cancels.cancel_all().into_iter().map(|id| async move {
+            // A cancelled workflow may already be in its teardown.
+            let stopped = CommandContainers::of(&id)
+                .agents_only()
+                .stop(self.shared.engines.runtime.clone(), StopRequest::graceful())
                 .await
-            {
-                tracing::error!(%error,%id,"failed to stop cancelled command containers");
+                .and_then(CommandStops::into_result);
+            if let Err(error) = stopped {
+                tracing::error!(%error, %id, "failed to stop cancelled command containers");
+                let command = crate::data::ids::CommandId::parse(&id).expect("persisted command id");
+                if let Err(error) = CommandCleanupStore::new(self.shared.store.clone())
+                    .insert(&command, CleanupReason::StopNotConfirmed)
+                {
+                    tracing::error!(%error, %id, "failed to record the cleanup of a stopped command");
+                }
             }
             self.shared.command_cancels.unregister(&id);
-        }
+        });
+        futures_util::future::join_all(stops).await;
         if let Some(pull) = self.pull.get() {
             pull.stop_now().await;
         }
@@ -372,6 +346,41 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
     }
     fn share(&self) -> usize {
         self.settings_tx.borrow().max_concurrent_jobs
+    }
+}
+
+fn queue_worker<F: ApiCommandFrontendFactory + 'static>(
+    shared: &Arc<WorkerShared>,
+    factory: &Arc<F>,
+) -> QueueWorker<F> {
+    QueueWorker::new(
+        format!("worker-{}", uuid::Uuid::new_v4()),
+        QueueWorkerDeps {
+            store: shared.store.clone(),
+            engines: shared.engines.clone(),
+            sessions: shared.sessions.clone(),
+            event_buses: shared.event_buses.clone(),
+            paths: shared.paths.clone(),
+            frontend_factory: factory.clone(),
+            lifecycle: shared.lifecycle(),
+            lifecycle_store: shared.lifecycle_store.clone(),
+            cancels: shared.command_cancels.clone(),
+        },
+    )
+    .with_daemon_settings(live_daemon_settings(shared.clone()))
+    .with_snapshots(shared.snapshots.clone())
+    .with_leases(shared.leases.clone())
+}
+
+#[async_trait::async_trait]
+impl<F: ApiCommandFrontendFactory + 'static> CancelledTeardown for WorkerFeature<F> {
+    async fn finish(
+        &self,
+        command: &crate::data::ids::CommandId,
+    ) -> Result<(), crate::command::error::CommandError> {
+        queue_worker(&self.shared, &self.factory)
+            .finish_cancelled_teardown(command)
+            .await
     }
 }
 

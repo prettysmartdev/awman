@@ -53,6 +53,8 @@ fn command() -> CommandSubmission {
         args: vec!["hello".into()],
         secrets: None,
         allow_remote_input: false,
+        on_restart: None,
+        lease_epoch: None,
         interaction: None,
         labels: Labels::empty(),
         work_item: None,
@@ -223,14 +225,18 @@ async fn typed_run_registers_before_return_and_outlives_its_caller() {
     let command = admitted.run.as_ref().unwrap().command_id.clone();
     drop(admitted);
     assert!(matches!(
-        worker::commands_cancel(api, &command).await.unwrap(),
+        worker::commands_cancel(api, &CommandRequestContext::default(), &command)
+            .await
+            .unwrap(),
         awman::command::commands::api_server::CancelOutcome::Cancelled(_)
     ));
     drop(buses);
     settled(api, &session).await;
     assert_cancelled_once(api, &session, &command);
     // Repeated cancellation must not append another final pair.
-    worker::commands_cancel(api, &command).await.unwrap();
+    worker::commands_cancel(api, &CommandRequestContext::default(), &command)
+        .await
+        .unwrap();
     assert_cancelled_once(api, &session, &command);
     server.shutdown().await;
 }
@@ -379,7 +385,9 @@ async fn http_disconnect_and_idempotent_retry_keep_one_setup_owner() {
     assert_eq!(response["command_id"], run.command_id.as_str());
     assert_eq!(api.lifecycle_store.list_runs().unwrap().len(), 1);
     assert_eq!(api.task_handles.lock().await.len(), 1);
-    worker::commands_cancel(api, &run.command_id).await.unwrap();
+    worker::commands_cancel(api, &CommandRequestContext::default(), &run.command_id)
+        .await
+        .unwrap();
     drop(buses);
     settled(api, run.session_id.as_str()).await;
     assert_cancelled_once(api, run.session_id.as_str(), &run.command_id);

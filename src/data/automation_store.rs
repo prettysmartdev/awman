@@ -419,6 +419,78 @@ params![
     }
     Ok(())
 }
+/// Move the delivery of an unanswered turn forward.
+fn deliver(
+    c: &Connection,
+    turn: &TurnId,
+    phase: DeliveryPhase,
+    expected_execution: &ExecutionId,
+) -> Result<()> {
+    let old:String=c.query_row(
+"SELECT delivery_phase FROM agent_turns WHERE turn_id=? AND execution_id=? AND result_json IS NULL",
+params![
+    turn,
+    expected_execution,
+],
+|r|r.get(0))?;
+    let old: DeliveryPhase = decode(&json(&old)?)?;
+    if phase < old {
+        return Err(invalid("delivery cannot regress"));
+    }
+    cas(c.execute(
+"UPDATE agent_turns SET delivery_phase=? WHERE turn_id=? AND execution_id=? AND result_json IS NULL",
+params![
+    enum_text(&phase)?,
+    turn,
+    expected_execution,
+])?)
+}
+fn observe(
+    c: &Connection,
+    turn: &TurnId,
+    execution_id: &ExecutionId,
+    native_session_id: Option<&crate::data::settings_profile::NativeSessionId>,
+    native_turn_id: Option<&str>,
+    started_at: Option<chrono::DateTime<Utc>>,
+) -> Result<()> {
+    let started_at = started_at.map(|time| {
+        chrono::DateTime::from_timestamp_millis(time.timestamp_millis()).expect("valid timestamp")
+    });
+    if let Some(id) = native_turn_id {
+        crate::data::settings_profile::NativeSessionId::parse(id)
+            .map_err(|_| invalid("invalid native turn id"))?;
+    }
+    let e = execution(c, execution_id)?;
+    let t: TurnRecord = read_record(
+        c,
+        "agent_turns",
+        TURN_COLUMNS,
+        "turn_id=? AND execution_id=?",
+        &[turn, execution_id],
+    )?
+    .ok_or_else(|| invalid("turn not found"))?;
+    if t.result.is_some()
+        || (native_session_id.is_some() && native_session_id != e.native_session_id.as_ref())
+        || t.native_session_id
+            .as_ref()
+            .is_some_and(|id| Some(id) != native_session_id)
+        || t.native_turn_id
+            .as_deref()
+            .is_some_and(|id| Some(id) != native_turn_id)
+        || (t.started_at.is_some() && started_at.is_some() && t.started_at != started_at)
+    {
+        return Err(invalid("immutable turn observation"));
+    }
+    cas(c.execute(
+"UPDATE agent_turns SET native_session_id=COALESCE(native_session_id,?1),native_turn_id=COALESCE(native_turn_id,?2),started_at=COALESCE(started_at,?3) WHERE turn_id=?4 AND execution_id=?5 AND result_json IS NULL",
+params![
+    native_session_id.map(|id|id.as_str()),
+    native_turn_id,
+    started_at.map(|t|t.to_rfc3339()),
+    turn,
+    execution_id,
+])?)
+}
 fn transition(
     conn: &Connection,
     expected: u64,
@@ -1007,27 +1079,7 @@ params![
         if phase == DeliveryPhase::Terminal {
             return Err(invalid("terminal delivery requires result"));
         }
-        self.transaction(|c| {
-            let old:String=c.query_row(
-"SELECT delivery_phase FROM agent_turns WHERE turn_id=? AND execution_id=? AND result_json IS NULL",
-params![
-    turn,
-    expected_execution,
-],
-|r|r.get(0))?;
-            let old:DeliveryPhase=decode(&json(&old)?)?;
-            if phase<old {
-return Err(invalid("delivery cannot regress"));
-}
-            cas(c.execute(
-"UPDATE agent_turns SET delivery_phase=? WHERE turn_id=? AND execution_id=? AND result_json IS NULL",
-params![
-    enum_text(&phase)?,
-    turn,
-    expected_execution,
-])?)
-}
-)
+        self.transaction(|c| deliver(c, turn, phase, expected_execution))
     }
     pub fn observe_turn(
         &self,
@@ -1037,37 +1089,33 @@ params![
         native_turn_id: Option<&str>,
         started_at: Option<chrono::DateTime<Utc>>,
     ) -> Result<()> {
-        let started_at = started_at.map(|time| {
-            chrono::DateTime::from_timestamp_millis(time.timestamp_millis())
-                .expect("valid timestamp")
-        });
-        if let Some(id) = native_turn_id {
-            crate::data::settings_profile::NativeSessionId::parse(id)
-                .map_err(|_| invalid("invalid native turn id"))?;
-        }
         self.transaction(|c| {
-            let e=execution(c,
-execution_id)?;
-            let t:TurnRecord=read_record(c,
-"agent_turns",
-TURN_COLUMNS,
-"turn_id=? AND execution_id=?",
-&[turn,
-execution_id])?.ok_or_else(||invalid("turn not found"))?;
-            if t.result.is_some() || (native_session_id.is_some() && native_session_id!=e.native_session_id.as_ref()) || t.native_session_id.as_ref().is_some_and(|id|Some(id)!=native_session_id) || t.native_turn_id.as_deref().is_some_and(|id|Some(id)!=native_turn_id) || (t.started_at.is_some() && started_at.is_some() && t.started_at!=started_at) {
-return Err(invalid("immutable turn observation"));
-}
-            cas(c.execute(
-"UPDATE agent_turns SET native_session_id=COALESCE(native_session_id,?1),native_turn_id=COALESCE(native_turn_id,?2),started_at=COALESCE(started_at,?3) WHERE turn_id=?4 AND execution_id=?5 AND result_json IS NULL",
-params![
-    native_session_id.map(|id|id.as_str()),
-    native_turn_id,
-    started_at.map(|t|t.to_rfc3339()),
-    turn,
-    execution_id,
-])?)
-}
-)
+            observe(
+                c,
+                turn,
+                execution_id,
+                native_session_id,
+                native_turn_id,
+                started_at,
+            )
+        })
+    }
+    /// The provider named its conversation: the turn is delivered, and the
+    /// execution and its turn carry the identity. All of it or nothing, so
+    /// that a failed write can be repeated.
+    pub fn observe_identity(
+        &self,
+        turn: &TurnId,
+        expected: u64,
+        next: &AutomationSnapshot,
+        at: chrono::DateTime<Utc>,
+    ) -> Result<()> {
+        let id = &next.execution_id;
+        self.transaction(|c| {
+            deliver(c, turn, DeliveryPhase::Acknowledged, id)?;
+            transition(c, expected, next, None)?;
+            observe(c, turn, id, next.native_session_id.as_ref(), None, Some(at))
+        })
     }
     pub fn complete_turn(
         &self,

@@ -280,3 +280,50 @@ fn one_shot_startup_refuses_repository_process_settings() {
     assert!(err.contains("agents.auth.refresh.threshold"), "{err}");
     s.finish();
 }
+
+/// Neither command leaves the reader to believe that the list is a firewall,
+/// or that the older key is the one to use.
+#[test]
+fn config_says_where_host_ports_are_enforced_and_which_key_is_deprecated() {
+    let sandbox = crate::support::sandbox(
+        "command::config::config_says_where_host_ports_are_enforced_and_which_key_is_deprecated",
+    );
+    let enforced = "Docker and Apple Containers do not enforce it";
+    let run = |args: &[&str]| {
+        let out = crate::support::awman(&sandbox).args(args).run();
+        out.assert_success();
+        (out.stdout_text(), out.stderr_text())
+    };
+    let config = |text: &str| {
+        std::fs::write(sandbox.awman_home().join("config.json"), text).unwrap();
+    };
+    config(r#"{"network":{"hostPorts":[4100]}}"#);
+    let (show, warnings) = run(&["config", "show"]);
+    assert!(show.contains(enforced), "{show}");
+    assert!(
+        show.contains("runtime.builtin.network.hostPorts (deprecated: use network.hostPorts)"),
+        "{show}"
+    );
+    assert!(!warnings.contains("deprecated"), "{warnings}");
+    let (get, _) = run(&["config", "get", "network.hostPorts"]);
+    assert!(get.contains(enforced) && get.contains("4100"), "{get}");
+
+    // Both in one file: it works, and the warning names the one that counts.
+    config(
+        r#"{"network":{"hostPorts":[4100]},
+            "runtime":{"builtin":{"network":{"mode":"public","hostPorts":[4200]}}}}"#,
+    );
+    let (show, warnings) = run(&["config", "show"]);
+    for text in [&show, &warnings] {
+        assert!(
+            text.contains("network.hostPorts is used; remove runtime.builtin"),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        warnings.matches("deprecated").count(),
+        1,
+        "one warning: {warnings}"
+    );
+    sandbox.finish();
+}

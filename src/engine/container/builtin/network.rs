@@ -21,7 +21,7 @@
 //! In every mode: inbound connections are refused (awman publishes no guest
 //! ports), private/LAN, loopback, link-local and cloud-metadata destinations
 //! are refused, the host is reachable only on authorised ports via
-//! [`HOST_ALIAS`], TLS is never intercepted (API credentials stay end-to-end
+//! [`HOST_NAME`] (or the older [`HOST_ALIAS`]), TLS is never intercepted (API credentials stay end-to-end
 //! between the agent and its service), the host's proxy environment is not
 //! applied to guest traffic, and DNS rebinding protection stays on.
 //! `allowlist` also turns on strict hostname checking, so a TLS connection
@@ -38,6 +38,7 @@ use serde::Serialize;
 use crate::data::config::builtin_network::{
     BuiltinNetworkSettings, NetworkAllowEntry, NetworkMode, HOST_ALIAS,
 };
+use crate::data::config::host_access::HOST_NAME;
 
 /// Everything the SDK driver applies to one VM's network.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,15 +194,17 @@ pub fn compile(settings: &BuiltinNetworkSettings) -> NetworkPlan {
         }
         NetworkMode::Allowlist => {
             // DNS queries match name rules regardless of protocol and port,
-            // so resolving the host alias is allowed only when host ports
-            // are; the UDP/53 filter keeps it from matching real flows.
+            // so resolving the host's names is allowed only when host ports
+            // are; the UDP/53 filter keeps them from matching real flows.
             if !settings.host_ports.is_empty() {
-                rules.push(rule(
-                    Domain(HOST_ALIAS.into()),
-                    vec![ProtocolWire::Udp],
-                    vec![53],
-                    Allow,
-                ));
+                for name in [HOST_NAME, HOST_ALIAS] {
+                    rules.push(rule(
+                        Domain(name.into()),
+                        vec![ProtocolWire::Udp],
+                        vec![53],
+                        Allow,
+                    ));
+                }
             }
         }
         NetworkMode::None => unreachable!("handled above"),

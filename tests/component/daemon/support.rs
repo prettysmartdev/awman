@@ -2,14 +2,17 @@
 //! the address already bound by the fixture; no bind-close-rebind reservation.
 use crate::support;
 use awman::command::{
+    commands::api_server::queue_worker::ApiCommandFrontendFactory,
     daemon_api::DaemonApi,
     daemon_runtime::{DaemonBootstrap, DaemonRuntime},
+    dispatch::Engines,
 };
 use awman::data::{
     config::{ConfigFile, FileKind},
     daemon_state::StopMode,
 };
 use awman::engine::daemon::core::{TerminalHub, TerminalHubConfig};
+use awman::engine::git::snapshot_methods::SnapshotMethods;
 use awman::frontend::api::routes::{build_router_for_listener, ListenerPolicy};
 use awman_test_support::TestSandbox;
 use serde_json::{json, Value};
@@ -55,6 +58,17 @@ impl Api {
         Self::boot(sandbox, extra).await
     }
     async fn boot(sandbox: &TestSandbox, extra: Value) -> Self {
+        let factory = awman::frontend::api::ApiFrontendFactory;
+        Self::restart_hosted(sandbox, extra, factory, SnapshotMethods::default()).await
+    }
+    /// [`Self::restart_with_config`] in a host that brings its own frontends
+    /// for pushed commands and more snapshot methods.
+    pub async fn restart_hosted(
+        sandbox: &TestSandbox,
+        extra: Value,
+        push_frontend_factory: impl ApiCommandFrontendFactory + 'static,
+        methods: SnapshotMethods,
+    ) -> Self {
         let listener = sandbox.ports().tcp_listener();
         let addr = listener.local_addr().unwrap();
         let env = support::env_snapshot(sandbox);
@@ -66,12 +80,18 @@ impl Api {
         let config = ConfigFile::from_value(doc, FileKind::Global).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, serde_json::to_vec(&config.to_value()).unwrap()).unwrap();
-        let (runtime, claim) = DaemonRuntime::bootstrap(DaemonBootstrap {
+        let bootstrap = DaemonBootstrap {
             env,
             set: Default::default(),
-            push_frontend_factory: awman::frontend::api::ApiFrontendFactory,
+            push_frontend_factory,
             terminal_hub: Arc::new(TerminalHub::new(TerminalHubConfig::default())),
             engine_presentation: Arc::new(awman::command::instance::frontend::PlainPresentation),
+        };
+        let (runtime, claim) = DaemonRuntime::bootstrap_with_engine_factory(bootstrap, |config| {
+            let mut engines = Engines::for_process_config(config)?;
+            let git = (*engines.git_engine).clone();
+            engines.git_engine = Arc::new(git.with_snapshot_methods(methods));
+            Ok(engines)
         })
         .await
         .unwrap();

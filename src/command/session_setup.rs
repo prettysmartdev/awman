@@ -44,7 +44,6 @@ use crate::data::session::{SessionOpenOptions, SessionType};
 use crate::data::session_manager::SessionManager;
 use crate::data::session_setup_event::{SessionSetupState, SessionSetupStatus, SetupEventPayload};
 use crate::engine::error::EngineError;
-use crate::engine::git::snapshot::GitRefs;
 use crate::engine::git::transport::TransportGuard;
 use crate::engine::git::{GitFrontend, MergeRefOutcome};
 use crate::engine::ready::frontend::ReadyFrontend;
@@ -372,17 +371,14 @@ impl SessionSetup {
         let started = match self.session_transport() {
             Err(error) => Err(error),
             Ok(transport) => {
+                let url = self.plan.repo_url.clone().unwrap_or_default();
                 let start = SnapshotStart {
                     store: self.store.clone(),
                     session: self.session_id.clone(),
                     clone: self.plan.resolved_workdir.clone(),
                     branch: self.plan.branch.clone(),
                     snapshots,
-                    method: GitRefs {
-                        engine: (*self.engines.git_engine).clone(),
-                        url: self.plan.repo_url.clone().unwrap_or_default(),
-                        transport,
-                    },
+                    method: self.engines.git_engine.snapshot_store(url, transport),
                 };
                 tokio::task::spawn_blocking(move || start.run(&TransportGuard::new(cancel)))
                     .await
@@ -912,7 +908,25 @@ impl SessionSetup {
         // else mis-targets the per-agent Dockerfile lookup and re-downloads the
         // template every session.
         let session_guard = session.read().await;
-        let agent = match LaunchPolicy::for_session(&session_guard).resolve_agent(&None) {
+        //
+        // A session created with `agents` prepares those instead. A cloned
+        // repository can define some of them, so they are resolved here.
+        let resolved = match self.plan.agents.first() {
+            None => LaunchPolicy::for_session(&session_guard)
+                .resolve_agent(&None)
+                .map_err(|e| e.to_string()),
+            Some(first) => self
+                .plan
+                .agents
+                .iter()
+                .try_for_each(|agent| {
+                    crate::engine::agent::AgentRegistry::resolve_for_session(&session_guard, agent)
+                        .map(drop)
+                })
+                .map(|()| first.clone())
+                .map_err(|e| e.to_string()),
+        };
+        let agent = match resolved {
             Ok(a) => a,
             Err(e) => {
                 drop(session_guard);
@@ -938,6 +952,7 @@ impl SessionSetup {
         };
         let ready_options = ReadyEngineOptions {
             agent,
+            only_agents: self.plan.agents.clone(),
             refresh: None,
             // API setup builds missing or stale source images without
             // forcing a rebuild.
@@ -1240,6 +1255,7 @@ mod persistence_contracts {
                 mount_authority: None,
                 project: None,
                 snapshots: None,
+                agents: vec![],
             },
             engines.clone(),
             sessions.clone(),

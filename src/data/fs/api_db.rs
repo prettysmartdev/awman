@@ -13,7 +13,7 @@ use rusqlite::{
     Connection, OptionalExtension, TransactionBehavior,
 };
 
-use crate::data::command_status::{CommandCompletion, CommandStatus};
+use crate::data::command_status::{CommandCompletion, CommandStatus, OnRestart};
 use crate::data::error::DataError;
 use crate::data::execution_event::FIRST_ATTEMPT;
 use crate::data::fs::api_labels::{LabelSelector, Labels};
@@ -21,6 +21,7 @@ use crate::data::fs::api_paths::ApiPaths;
 use crate::data::session::SessionKind;
 use crate::data::session_setup_event::SessionSetupStatus;
 use crate::data::session_status::SessionStatus;
+use crate::data::worker::owner_leases::OwnerLease;
 
 /// Persistable session metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +29,8 @@ pub struct SessionRecord {
     pub project_id: Option<String>,
     /// `snapshots` as the session's creator sent it.
     pub snapshots: Option<crate::data::workspace_snapshot::SessionSnapshots>,
+    /// `agents` as the session's creator sent it. `None` when it was left out.
+    pub agents: Option<Vec<String>>,
     pub context_key: Option<String>,
     pub id: String,
     pub workdir: String,
@@ -106,6 +109,9 @@ pub enum SessionCommandAdmission {
     Closing,
     /// Session is `closed`.
     Closed,
+    /// awman tried to stop an earlier command's containers and could not
+    /// confirm that they are gone.
+    CleanupPending,
 }
 
 /// Persistable command metadata.
@@ -133,6 +139,21 @@ pub struct CommandRecord {
     /// Which execution of the command this is (1-based). A re-queue after a
     /// daemon restart increments it.
     pub attempt: u32,
+    /// What its sender asked to happen if awman stops while it runs.
+    pub on_restart: Option<OnRestart>,
+    /// The epoch of the owner lease that it was sent under.
+    pub lease_epoch: Option<i64>,
+    /// awman has not confirmed yet that its containers are gone.
+    pub cleanup_pending: bool,
+}
+
+/// The terms that a queued command is sent under, besides what it runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommandTerms {
+    pub allow_remote_input: bool,
+    pub on_restart: Option<OnRestart>,
+    /// The epoch of the owner lease that the command runs under.
+    pub lease_epoch: Option<u64>,
 }
 
 /// Rows used to build the session queue read model. Query order is the store's
@@ -403,6 +424,15 @@ pub mod failure_codes {
     pub const PAUSED: &str = "paused";
     /// The stored queue row could not be decoded, so the command never ran.
     pub const INVALID_QUEUE_RECORD: &str = "invalid_queue_record";
+    /// The command ran under a lease when awman stopped. Its owner starts a new
+    /// one.
+    pub const DAEMON_RESTARTED: &str = "daemon_restarted";
+    /// The owner of the session did not renew its lease in time.
+    pub const LEASE_EXPIRED: &str = "lease_expired";
+    /// Another owner took the session over.
+    pub const LEASE_LOST: &str = "lease_lost";
+    /// The owner of the session gave its lease back.
+    pub const LEASE_RELEASED: &str = "lease_released";
     /// Anything the worker could not classify (a panic, a missing session).
     pub const INTERNAL: &str = "internal";
 }
@@ -731,6 +761,9 @@ impl SqliteSessionStore {
         // WI 0145: kind marker of an in-memory session credential (no value).
         Self::add_column_if_missing(conn, "sessions", "git_auth_kind", "TEXT")?;
         Self::add_column_if_missing(conn, "sessions", "context_key", "TEXT")?;
+        // JSON array of the agents whose images setup prepares; NULL means
+        // the default agent.
+        Self::add_column_if_missing(conn, "sessions", "agents", "TEXT")?;
         // WI 0078: the session's versioned mount authority JSON; NULL on rows
         // written before it existed, which restore refuses to infer.
         Self::add_column_if_missing(conn, "sessions", "mount_authority", "TEXT")?;
@@ -795,6 +828,19 @@ impl SqliteSessionStore {
         Self::add_column_if_missing(conn, "idempotency_keys", "resource_kind", "TEXT")?;
         Self::add_column_if_missing(conn, "idempotency_keys", "resource_id", "TEXT")?;
         Self::add_column_if_missing(conn, "commands", "active_execution_id", "TEXT")?;
+        Self::add_column_if_missing(conn, "commands", "on_restart", "TEXT")?;
+        Self::add_column_if_missing(conn, "commands", "lease_epoch", "INTEGER")?;
+        Self::add_column_if_missing(conn, "commands", "runtime_name", "TEXT")?;
+        Self::add_column_if_missing(conn, "commands", "runtime_endpoint", "TEXT")?;
+        Self::add_column_if_missing(
+            conn,
+            "commands",
+            "completion_recorded",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        crate::data::api_lifecycle_store::migrate_cancellations(conn)?;
+        crate::data::worker::lease_store::migrate(conn)?;
+        crate::data::command_cleanups::migrate(conn)?;
         crate::data::session_snapshots::migrate(conn)?;
         crate::data::automation_store::migrate(conn)?;
         crate::data::fs::schema_version::migrate_ids(conn)?;
@@ -916,6 +962,21 @@ impl SqliteSessionStore {
         Ok(affected > 0)
     }
 
+    /// Record the agents whose images the session's setup prepares.
+    pub fn set_session_agents(
+        &self,
+        id: &str,
+        agents: &[crate::data::session::AgentName],
+    ) -> Result<(), DataError> {
+        let json = serde_json::to_string(agents)
+            .map_err(|e| DataError::Other(format!("encode agents: {e}")))?;
+        self.lock().execute(
+            "UPDATE sessions SET agents = ?1 WHERE id = ?2",
+            params![json, id],
+        )?;
+        Ok(())
+    }
+
     /// Update the setup_status for a session. Returns true if the row was
     /// updated (i.e. the session exists).
     pub fn update_setup_status(
@@ -936,7 +997,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots, agents \
              FROM sessions WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], session_record_from_row)?;
@@ -956,7 +1017,13 @@ impl SqliteSessionStore {
         session_id: &str,
     ) -> Result<SessionCommandAdmission, DataError> {
         Ok(match self.get_session(session_id)? {
-            Some(s) if s.status == SessionStatus::Active => SessionCommandAdmission::Accepted,
+            Some(s) if s.status == SessionStatus::Active => {
+                if crate::data::command_cleanups::session_is_stuck(&self.lock(), session_id)? {
+                    SessionCommandAdmission::CleanupPending
+                } else {
+                    SessionCommandAdmission::Accepted
+                }
+            }
             Some(s) if s.status == SessionStatus::Closing => SessionCommandAdmission::Closing,
             Some(_) => SessionCommandAdmission::Closed,
             None => SessionCommandAdmission::NotFound,
@@ -968,7 +1035,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots, agents \
              FROM sessions ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], session_record_from_row)?;
@@ -990,7 +1057,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots, agents \
              FROM sessions WHERE status = ?1 ORDER BY created_at",
         )?;
         let rows = stmt.query_map(params![status.as_str()], session_record_from_row)?;
@@ -1081,7 +1148,7 @@ impl SqliteSessionStore {
         labels: &[LabelSelector],
     ) -> Result<Vec<SessionRecord>, DataError> {
         let mut sql = String::from(
-            "SELECT id,workdir,created_at,status,closed_at,setup_status,session_type,cloned_path,repo_url,branch,base_ref,merge_refs,push,git_auth_kind,context_key,project_id,snapshots FROM sessions s WHERE 1=1",
+            "SELECT id,workdir,created_at,status,closed_at,setup_status,session_type,cloned_path,repo_url,branch,base_ref,merge_refs,push,git_auth_kind,context_key,project_id,snapshots,agents FROM sessions s WHERE 1=1",
         );
         let mut args: Vec<Value> = Vec::new();
         if let Some(status) = status {
@@ -1105,24 +1172,22 @@ impl SqliteSessionStore {
         &self,
         filter: &CommandListFilter<'_>,
     ) -> Result<Vec<CommandRecord>, DataError> {
-        let mut sql = String::from(
-            "SELECT c.id,c.session_id,c.subcommand,c.args,c.status,c.exit_code,c.started_at,c.finished_at,c.log_path,c.worker_id,c.queued_at,c.result,c.attempt,c.listener,c.trace_parent,c.allow_remote_input,c.listener_name,(SELECT CASE WHEN snapshot_json IS NULL OR (revision=json_extract(snapshot_json,'$.revision') AND active_turn_id IS json_extract(snapshot_json,'$.active_turn_id') AND execution_id=json_extract(snapshot_json,'$.execution_id') AND native_session_id IS json_extract(snapshot_json,'$.native_session_id')) THEN snapshot_json ELSE 'corrupt automation snapshot' END FROM agent_executions e WHERE e.execution_id=c.active_execution_id) FROM commands c WHERE 1=1",
-        );
+        let mut sql = format!("SELECT {COMMAND_COLUMNS} FROM commands WHERE 1=1");
         let mut args: Vec<Value> = Vec::new();
         if let Some(session) = filter.session_id {
-            sql.push_str(" AND c.session_id=?");
+            sql.push_str(" AND session_id=?");
             args.push(Value::from(session.to_owned()));
         }
         if let Some(status) = filter.status {
             if status.canonical() == CommandStatus::Queued {
-                sql.push_str(" AND c.status IN ('queued','pending')");
+                sql.push_str(" AND status IN ('queued','pending')");
             } else {
-                sql.push_str(" AND c.status=?");
+                sql.push_str(" AND status=?");
                 args.push(Value::from(status.as_str().to_owned()));
             }
         }
-        append_label_predicates(&mut sql, &mut args, "command", "c.id", filter.labels);
-        sql.push_str(" ORDER BY c.queued_at DESC, c.rowid DESC LIMIT ?");
+        append_label_predicates(&mut sql, &mut args, "command", "commands.id", filter.labels);
+        sql.push_str(" ORDER BY queued_at DESC, commands.rowid DESC LIMIT ?");
         args.push(Value::from(filter.limit));
         let conn = self.lock();
         let mut stmt = conn.prepare(&sql)?;
@@ -1140,7 +1205,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots, agents \
              FROM sessions \
              WHERE setup_status IN ('initializing', 'cloning_repository', \
                                     'setting_up_branch', 'merging_refs', 'running_ready') \
@@ -1225,6 +1290,8 @@ impl SqliteSessionStore {
             )?;
             let snapshots = "DELETE FROM session_snapshots WHERE session_id = ?1";
             conn.execute(snapshots, params![sid])?;
+            let lease = "DELETE FROM worker_leases WHERE id = ?1 AND kind = 'owner'";
+            conn.execute(lease, params![sid])?;
             conn.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
             deleted.push((sid.clone(), cmd_count));
         }
@@ -1327,11 +1394,9 @@ impl SqliteSessionStore {
 
     pub fn get_command(&self, id: &str) -> Result<Option<CommandRecord>, DataError> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, session_id, subcommand, args, status, exit_code, \
-                    started_at, finished_at, log_path, worker_id, queued_at, result, attempt, listener, trace_parent, allow_remote_input, listener_name,(SELECT CASE WHEN snapshot_json IS NULL OR (revision=json_extract(snapshot_json,'$.revision') AND active_turn_id IS json_extract(snapshot_json,'$.active_turn_id') AND execution_id=json_extract(snapshot_json,'$.execution_id') AND native_session_id IS json_extract(snapshot_json,'$.native_session_id')) THEN snapshot_json ELSE 'corrupt automation snapshot' END FROM agent_executions e WHERE e.execution_id=commands.active_execution_id)
-             FROM commands WHERE id = ?1",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COMMAND_COLUMNS} FROM commands WHERE id = ?1"
+        ))?;
         let mut rows = stmt.query_map(params![id], command_record_from_row)?;
         match rows.next() {
             Some(row) => Ok(Some(row?)),
@@ -1702,13 +1767,22 @@ impl SqliteSessionStore {
         labels: &Labels,
         context: &crate::data::daemon_state::CommandRequestContext,
     ) -> Result<(), DataError> {
-        self.enqueue_command_with_terminal_input(
-            id, session_id, subcommand, args, log_path, labels, context, false,
+        self.enqueue_command_with_terms(
+            id,
+            session_id,
+            subcommand,
+            args,
+            log_path,
+            labels,
+            context,
+            CommandTerms::default(),
         )
     }
 
+    /// [`DataError::SessionLease`], and nothing written, if the session has an
+    /// owner lease that `terms` do not name.
     #[allow(clippy::too_many_arguments)]
-    pub fn enqueue_command_with_terminal_input(
+    pub fn enqueue_command_with_terms(
         &self,
         id: &str,
         session_id: &str,
@@ -1717,11 +1791,13 @@ impl SqliteSessionStore {
         log_path: &str,
         labels: &Labels,
         context: &crate::data::daemon_state::CommandRequestContext,
-        allow_remote_input: bool,
+        terms: CommandTerms,
     ) -> Result<(), DataError> {
         let now = chrono::Utc::now().to_rfc3339();
         let mut conn = self.lock();
         let tx = conn.transaction()?;
+        let lease = OwnerLease::read(&tx, session_id)?;
+        OwnerLease::admits(lease.as_ref(), terms.lease_epoch).map_err(DataError::SessionLease)?;
         tx.execute(
             "DELETE FROM labels WHERE owner_kind=?1 AND owner_id=?2",
             params![LabelOwner::Command.as_str(), id],
@@ -1733,9 +1809,9 @@ impl SqliteSessionStore {
             )?;
         }
         tx.execute(
-            "INSERT INTO commands (id, session_id, subcommand, args, status, log_path, queued_at, listener, trace_parent, allow_remote_input, listener_name)
-             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![id, session_id, subcommand, args, log_path, now,context.listener.as_str(),context.trace_parent, allow_remote_input, context.listener_name],
+            "INSERT INTO commands (id, session_id, subcommand, args, status, log_path, queued_at, listener, trace_parent, allow_remote_input, listener_name, on_restart, lease_epoch)
+             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![id, session_id, subcommand, args, log_path, now,context.listener.as_str(),context.trace_parent, terms.allow_remote_input, context.listener_name, terms.on_restart.map(OnRestart::as_str), terms.lease_epoch.map(|epoch| epoch as i64)],
         )?;
         tx.commit()?;
         Ok(())
@@ -1745,8 +1821,9 @@ impl SqliteSessionStore {
         let now = chrono::Utc::now().to_rfc3339();
         let conn = self.lock();
         // Atomically claim the next eligible queued command and ensure no
-        // other command in the same session is already running.
-        let mut stmt = conn.prepare(
+        // other command in the same session is already running, and that no
+        // container of an earlier one can still be in its workspace.
+        let mut stmt = conn.prepare(&format!(
             "UPDATE commands
              SET status = 'running', worker_id = ?1, started_at = ?2
              WHERE id = (
@@ -1758,12 +1835,15 @@ impl SqliteSessionStore {
                        WHERE r.session_id = c.session_id
                          AND r.status = 'running'
                    )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM command_cleanups k
+                       WHERE k.session_id = c.session_id
+                   )
                  ORDER BY c.queued_at ASC, c.rowid ASC
                  LIMIT 1
              )
-             RETURNING id, session_id, subcommand, args, status, exit_code,
-                       started_at, finished_at, log_path, worker_id, queued_at, result, attempt, listener, trace_parent, allow_remote_input, listener_name,(SELECT CASE WHEN snapshot_json IS NULL OR (revision=json_extract(snapshot_json,'$.revision') AND active_turn_id IS json_extract(snapshot_json,'$.active_turn_id') AND execution_id=json_extract(snapshot_json,'$.execution_id') AND native_session_id IS json_extract(snapshot_json,'$.native_session_id')) THEN snapshot_json ELSE 'corrupt automation snapshot' END FROM agent_executions e WHERE e.execution_id=commands.active_execution_id)",
-        )?;
+             RETURNING {COMMAND_COLUMNS}"
+        ))?;
         let mut rows = stmt.query_map(params![worker_id, now], command_record_from_row)?;
         match rows.next() {
             Some(row) => Ok(Some(row?)),
@@ -1836,14 +1916,13 @@ impl SqliteSessionStore {
         limit: i64,
     ) -> Result<Vec<CommandRecord>, DataError> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, session_id, subcommand, args, status, exit_code,
-                    started_at, finished_at, log_path, worker_id, queued_at, result, attempt, listener, trace_parent, allow_remote_input, listener_name,(SELECT CASE WHEN snapshot_json IS NULL OR (revision=json_extract(snapshot_json,'$.revision') AND active_turn_id IS json_extract(snapshot_json,'$.active_turn_id') AND execution_id=json_extract(snapshot_json,'$.execution_id') AND native_session_id IS json_extract(snapshot_json,'$.native_session_id')) THEN snapshot_json ELSE 'corrupt automation snapshot' END FROM agent_executions e WHERE e.execution_id=commands.active_execution_id)
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COMMAND_COLUMNS}
              FROM commands
              WHERE session_id = ?1
              ORDER BY queued_at DESC, rowid DESC
-             LIMIT ?2",
-        )?;
+             LIMIT ?2"
+        ))?;
         let rows = stmt.query_map(params![session_id, limit], command_record_from_row)?;
         let mut result = Vec::new();
         for row in rows {
@@ -1879,13 +1958,12 @@ impl SqliteSessionStore {
         session_id: &str,
     ) -> Result<Option<CommandRecord>, DataError> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, session_id, subcommand, args, status, exit_code,
-                    started_at, finished_at, log_path, worker_id, queued_at, result, attempt, listener, trace_parent, allow_remote_input, listener_name,(SELECT CASE WHEN snapshot_json IS NULL OR (revision=json_extract(snapshot_json,'$.revision') AND active_turn_id IS json_extract(snapshot_json,'$.active_turn_id') AND execution_id=json_extract(snapshot_json,'$.execution_id') AND native_session_id IS json_extract(snapshot_json,'$.native_session_id')) THEN snapshot_json ELSE 'corrupt automation snapshot' END FROM agent_executions e WHERE e.execution_id=commands.active_execution_id)
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COMMAND_COLUMNS}
              FROM commands
              WHERE session_id = ?1 AND status = 'running'
-             LIMIT 1",
-        )?;
+             LIMIT 1"
+        ))?;
         let mut rows = stmt.query_map(params![session_id], command_record_from_row)?;
         match rows.next() {
             Some(row) => Ok(Some(row?)),
@@ -1909,34 +1987,17 @@ impl SqliteSessionStore {
         Ok(ids)
     }
 
-    /// Re-queue pushed commands a dead worker left `running`. Pulled-lease
-    /// rows (`worker_id = 'pull'`) are never re-queued: they cannot run
-    /// without their lease, and a live TUI or CLI host may still own one.
-    pub fn recover_stale_commands(&self, timeout_secs: u64) -> Result<Vec<String>, DataError> {
-        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(timeout_secs as i64);
-        let cutoff_str = cutoff.to_rfc3339();
-        let conn = self.lock();
-        let ids: Vec<String> = {
-            let mut stmt = conn.prepare(
-                "SELECT id FROM commands
-                 WHERE status = 'running' AND started_at IS NOT NULL AND started_at < ?1
-                   AND worker_id IS NOT 'pull'
-                   AND NOT EXISTS (SELECT 1 FROM agent_executions WHERE command_id = commands.id AND launch_phase IN ('launching', 'running', 'ended'))",
-            )?;
-            let rows = stmt
-                .query_map(params![cutoff_str], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-        conn.execute(
+    /// Queue a command again that awman left `running` when it stopped.
+    /// Never one with an agent execution that started: `false`, unchanged.
+    pub fn requeue_interrupted(&self, command: &CommandRecord) -> Result<bool, DataError> {
+        let changed = self.lock().execute(
             "UPDATE commands SET status = 'queued', worker_id = NULL, started_at = NULL,
-                 attempt = attempt + 1
-             WHERE status = 'running' AND started_at IS NOT NULL AND started_at < ?1
-                   AND worker_id IS NOT 'pull'
+                 attempt = attempt + 1, completion_recorded = 0
+             WHERE id = ?1 AND status = 'running' AND attempt = ?2
                    AND NOT EXISTS (SELECT 1 FROM agent_executions WHERE command_id = commands.id AND launch_phase IN ('launching', 'running', 'ended'))",
-            params![cutoff_str],
+            params![command.id, command.attempt],
         )?;
-        Ok(ids)
+        Ok(changed > 0)
     }
 
     pub fn queue_position_for_command(
@@ -1974,16 +2035,40 @@ impl SqliteSessionStore {
         Ok(affected > 0)
     }
 
+    /// Mark a session `closing` for a request that names `epoch`, or none. The
+    /// session's lease is checked in the same transaction, so that no owner
+    /// can take the session over in between. [`DataError::SessionLease`], and
+    /// nothing written, if the request may not touch it.
+    pub fn begin_close(&self, id: &str, epoch: Option<u64>) -> Result<bool, DataError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        OwnerLease::admits(OwnerLease::read(&tx, id)?.as_ref(), epoch)
+            .map_err(DataError::SessionLease)?;
+        let affected = tx.execute(
+            "UPDATE sessions SET status = ?1 WHERE id = ?2 AND status != 'closed'",
+            params![SessionStatus::Closing.as_str(), id],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
     /// Close a session: set status to 'closed' and closed_at timestamp.
     /// Unlike close_session which only works on 'active' sessions, this works
-    /// from any non-closed status.
+    /// from any non-closed status. Its owner lease is released with it.
     pub fn close_session_force(&self, id: &str, closed_at: &str) -> Result<bool, DataError> {
-        let conn = self.lock();
-        let affected = conn.execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let affected = tx.execute(
             "UPDATE sessions SET status = 'closed', closed_at = ?1
              WHERE id = ?2 AND status != 'closed'",
             params![closed_at, id],
         )?;
+        tx.execute(
+            "UPDATE worker_leases SET state = 'released'
+             WHERE id = ?1 AND kind = 'owner' AND state = 'held'",
+            params![id],
+        )?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 }
@@ -2038,6 +2123,9 @@ fn session_end(conn: &Connection, id: &str) -> Result<SessionEnd, DataError> {
     if live > 0 {
         return held(format!("{live} of its commands have not finished"));
     }
+    if crate::data::command_cleanups::session_is_held(conn, id)? {
+        return held("a container of one of its commands may still be running".into());
+    }
     let executions = count(
         "SELECT COUNT(*) FROM agent_executions e JOIN commands c ON c.id = e.command_id \
          WHERE c.session_id = ?1 AND (e.launch_phase != 'ended' \
@@ -2087,6 +2175,9 @@ fn session_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionR
         snapshots: row
             .get::<_, Option<String>>(16)?
             .and_then(|json| serde_json::from_str(&json).ok()),
+        agents: row
+            .get::<_, Option<String>>(17)?
+            .and_then(|json| serde_json::from_str(&json).ok()),
         id: row.get(0)?,
         workdir: row.get(1)?,
         created_at: row.get(2)?,
@@ -2107,6 +2198,15 @@ fn session_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionR
         context_key: row.get(14)?,
     })
 }
+
+/// The columns that [`command_record_from_row`] reads, in its order, from a
+/// statement on `commands` (not aliased).
+const COMMAND_COLUMNS: &str = "commands.id, session_id, subcommand, args, status, exit_code, \
+    started_at, finished_at, log_path, worker_id, queued_at, result, attempt, listener, \
+    trace_parent, allow_remote_input, listener_name, \
+    (SELECT CASE WHEN snapshot_json IS NULL OR (revision=json_extract(snapshot_json,'$.revision') AND active_turn_id IS json_extract(snapshot_json,'$.active_turn_id') AND execution_id=json_extract(snapshot_json,'$.execution_id') AND native_session_id IS json_extract(snapshot_json,'$.native_session_id')) THEN snapshot_json ELSE 'corrupt automation snapshot' END FROM agent_executions e WHERE e.execution_id=commands.active_execution_id), \
+    on_restart, lease_epoch, \
+    EXISTS (SELECT 1 FROM command_cleanups k WHERE k.command_id = commands.id)";
 
 fn command_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommandRecord> {
     Ok(CommandRecord {
@@ -2137,6 +2237,17 @@ fn command_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommandR
         queued_at: row.get(10)?,
         result: row.get(11)?,
         attempt: u32::try_from(row.get::<_, i64>(12)?).unwrap_or(FIRST_ATTEMPT),
+        on_restart: match row.get::<_, Option<String>>(18)? {
+            None => None,
+            Some(_) => Some(status_column(
+                row,
+                18,
+                "commands.on_restart",
+                OnRestart::parse,
+            )?),
+        },
+        lease_epoch: row.get(19)?,
+        cleanup_pending: row.get(20)?,
     })
 }
 

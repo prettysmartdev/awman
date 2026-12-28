@@ -17,6 +17,8 @@ use crate::command::{
     },
     dispatch::Engines,
     error::CommandError,
+    recovery::{CleanupParts, ContainerCleanups},
+    session_leases::{LeaseParts, SessionLeases},
 };
 use crate::data::{
     config::{env::EnvSnapshot, EffectiveConfig},
@@ -139,6 +141,19 @@ impl DaemonRuntime {
         )
         .await?;
         let command_cancels = recovered.command_cancels.clone();
+        let snapshots =
+            Arc::new(crate::command::daemon_api::session_snapshots::SessionSnapshotWork::default());
+        // Whichever features are on: a lease ends on time in any case.
+        let leases = SessionLeases::new(LeaseParts {
+            store: recovered.store.clone(),
+            lifecycle_store: recovered.lifecycle_store.clone(),
+            lifecycle: recovered.lifecycle().with_snapshots(snapshots.clone()),
+            canceller: recovered.canceller(),
+            setups: recovered.setup_cancels.clone(),
+            engines: engines.clone(),
+            paths: recovered.paths.clone(),
+        })?;
+        leases.restore()?;
         let api = Arc::new(crate::command::daemon_api::worker::WorkerApi {
             live_config: RwLock::new(Some(config.clone())),
             settings_tx: None,
@@ -151,7 +166,8 @@ impl DaemonRuntime {
             workdir_roots: recovered.workdir_roots.clone(),
             started_at: core.started_at(),
             setup_stopping: std::sync::atomic::AtomicBool::new(false),
-            snapshots: Default::default(),
+            snapshots,
+            leases,
             task_handles: tokio::sync::Mutex::new(Vec::new()),
             engines: engines.clone(),
             sessions: recovered.sessions.clone(),
@@ -162,12 +178,35 @@ impl DaemonRuntime {
         let worker = Arc::new(WorkerShared {
             api,
             command_cancels,
+            recovery: recovered.recovery.clone(),
         });
         let worker_feature = WorkerFeature::new(
             worker.clone(),
             b.push_frontend_factory,
             settings.worker.clone(),
         );
+        // As long as the daemon, whichever features are on.
+        let cleanups = ContainerCleanups::new(CleanupParts {
+            store: worker.store.clone(),
+            lifecycle_store: worker.lifecycle_store.clone(),
+            lifecycle: worker.lifecycle(),
+            sessions: worker.sessions.clone(),
+            runtime: engines.runtime.clone(),
+            paths: worker.paths.clone(),
+            cancels: worker.command_cancels.clone(),
+            teardown: worker_feature.clone(),
+            profiles:
+                crate::command::commands::launch_policy::profile_recovery::ProfileRecovery::new(
+                    &engines,
+                ),
+            git: engines.git_engine.clone(),
+        })?;
+        let cleanup_task = cleanups.spawn(core.shutdown());
+        crate::command::commands::launch_policy::profile_upkeep::ProfileUpkeep::new(
+            &engines, &b.env,
+        )?
+        .spawn(core.shutdown());
+        cleanups.wait_at_start().await;
         let engine_host =
             super::features::engine::engine_host(&core, b.engine_presentation.clone());
         let squad_feature = SquadFeature::new(
@@ -218,6 +257,7 @@ impl DaemonRuntime {
             squad_feature,
             apply_worker: Box::new(move |s| worker_feature.apply_settings(s)),
             changes: tokio::sync::Mutex::new(()),
+            cleanup_task: Mutex::new(Some(cleanup_task)),
             shutdown_done: std::sync::atomic::AtomicBool::new(false),
             terminals: Default::default(),
         });

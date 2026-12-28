@@ -261,6 +261,9 @@ pub enum CommandError {
     SettingsProfileBusy(String),
     #[error("native session not found in this profile")]
     NativeSessionNotFound,
+    /// An interrupted run's history cannot be proven free of secrets.
+    #[error("conversation {id} cannot be resumed: {reason}")]
+    CredentialsChanged { id: String, reason: &'static str },
     #[error("owner-local profile access required")]
     ProfileOwnerRequired,
     #[error(transparent)]
@@ -528,6 +531,15 @@ pub enum CommandError {
         reason: String,
     },
 
+    /// An `agents` list that names nothing, a malformed name or one name twice.
+    #[error("agents is not valid: {reason}")]
+    SessionAgentsInvalid { reason: String },
+
+    /// An `agents` entry without a definition. Its own code, because
+    /// `unknown_agent` answers 404 and this is part of the request.
+    #[error("{message}")]
+    SessionAgentUnknown { message: String },
+
     // ── Session Git credentials and command secrets (WI 0145) ─────────────
     /// `git_auth` on a session whose repository the session helper cannot
     /// serve: not a remote session, or not `https://` (or `http://` to a
@@ -577,6 +589,18 @@ pub enum CommandError {
 
     #[error("the session was created without snapshots")]
     SnapshotsNotEnabled,
+
+    #[error("a container of an earlier command in this session may still be running; awman keeps trying to remove it")]
+    SessionCleanupPending,
+
+    #[error("the session belongs to an owner with a lease; send its current epoch")]
+    LeaseRequired,
+
+    #[error("this epoch does not own the session now; take the session over with a higher one")]
+    LeaseLost,
+
+    #[error("a session's lease is only for this computer's owner, over the local listener")]
+    LeaseOwnerOnly,
 
     /// The caller's epoch is lower than one that the session has seen.
     #[error("lease_epoch {epoch} is lower than one that this session has seen")]
@@ -1046,6 +1070,8 @@ impl CommandError {
         | CommandError::SessionFieldRemoteOnly { .. }
         | CommandError::SessionFieldRequiresBranch { .. }
         | CommandError::SessionRefInvalid { .. }
+        | CommandError::SessionAgentsInvalid { .. }
+        | CommandError::SessionAgentUnknown { .. }
         | CommandError::GitAuthUnsupportedUrl { .. }
         | CommandError::GitAuthUnsupportedPlatform
         | CommandError::GitAuthInvalid { .. }
@@ -1101,14 +1127,18 @@ impl CommandError {
         | CommandError::SnapshotEmptyRepository
         | CommandError::SnapshotWorkspaceChanged { .. }
         | CommandError::SnapshotsOwnerOnly
+        | CommandError::LeaseRequired
+        | CommandError::LeaseLost
+        | CommandError::LeaseOwnerOnly
         | CommandError::SnapshotsNotEnabled
+        | CommandError::SessionCleanupPending
         | CommandError::SnapshotLeaseLost { .. }
         | CommandError::SnapshotPending { .. }
         | CommandError::SnapshotReleaseBusy
         | CommandError::SnapshotRemoteFailed { .. }
         | CommandError::CredentialsLost
         | CommandError::CommandSecretsLost => 1,
-        CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::ProfileOwnerRequired => 1,
+        CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::CredentialsChanged { .. } | CommandError::ProfileOwnerRequired => 1,
         CommandError::WorkflowRepoScope { .. } => 2,
         CommandError::LeaseWorkflowRefused { .. }
         | CommandError::WorkflowAcpFallbackRefused { .. }
@@ -1179,6 +1209,7 @@ impl CommandError {
             | "workflow_file_not_found" => 404,
             "workflow_acp_unsupported"
             | "settings_profile_busy"
+            | "credentials_changed"
             | "process_scoped_setting"
             | "native_capability_unavailable"
             | "agent_projects_disabled"
@@ -1191,6 +1222,7 @@ impl CommandError {
             | "snapshot_workspace_changed"
             | "snapshots_not_enabled"
             | "snapshot_pending"
+            | "session_cleanup_pending"
             | "merge_target_dirty"
             | "merge_conflict"
             | "worktree_exists"
@@ -1226,6 +1258,8 @@ impl CommandError {
             | "session_field_remote_only"
             | "session_field_requires_branch"
             | "session_ref_invalid"
+            | "session_agents_invalid"
+            | "session_agent_unknown"
             | "git_auth_unsupported_url"
             | "git_auth_unsupported_platform"
             | "invalid_git_auth"
@@ -1245,7 +1279,10 @@ impl CommandError {
                 // An unfamiliar remote code remains intact, but never claims a
                 // caller-error HTTP status just because its exit value is 2/4.
                 Self::Relayed(_) => 500,
-                Self::SnapshotReleaseBusy | Self::SnapshotLeaseLost { .. } => 409,
+                Self::SnapshotReleaseBusy
+                | Self::SnapshotLeaseLost { .. }
+                | Self::LeaseRequired
+                | Self::LeaseLost => 409,
                 Self::SnapshotRemoteFailed { .. } => 502,
                 _ => match self.exit_code() {
                     2 => 400,
@@ -1342,6 +1379,7 @@ impl CommandError {
             }
             CommandError::SettingsProfileBusy(_)
             | CommandError::NativeSessionNotFound
+            | CommandError::CredentialsChanged { .. }
             | CommandError::ProfileOwnerRequired => PREFLIGHT,
             CommandError::WorkflowRepoScope { .. }
             | CommandError::LeaseWorkflowRefused { .. }
@@ -1429,6 +1467,8 @@ impl CommandError {
             | CommandError::SessionFieldRemoteOnly { .. }
             | CommandError::SessionFieldRequiresBranch { .. }
             | CommandError::SessionRefInvalid { .. }
+            | CommandError::SessionAgentsInvalid { .. }
+            | CommandError::SessionAgentUnknown { .. }
             | CommandError::GitAuthUnsupportedUrl { .. }
             | CommandError::GitAuthUnsupportedPlatform
             | CommandError::GitAuthInvalid { .. }
@@ -1439,7 +1479,11 @@ impl CommandError {
             | CommandError::SnapshotEmptyRepository
             | CommandError::SnapshotWorkspaceChanged { .. }
             | CommandError::SnapshotsOwnerOnly
+            | CommandError::LeaseRequired
+            | CommandError::LeaseLost
+            | CommandError::LeaseOwnerOnly
             | CommandError::SnapshotsNotEnabled
+            | CommandError::SessionCleanupPending
             | CommandError::SnapshotLeaseLost { .. }
             | CommandError::SnapshotPending { .. }
             | CommandError::SnapshotReleaseBusy
@@ -1574,6 +1618,9 @@ impl CommandError {
             CommandError::NativeSessionNotFound => {
                 crate::data::agent_failure::NATIVE_SESSION_NOT_FOUND
             }
+            CommandError::CredentialsChanged { .. } => {
+                crate::data::agent_failure::CREDENTIALS_CHANGED
+            }
             CommandError::ProfileOwnerRequired => "forbidden",
             CommandError::WorkflowRepoScope { .. } => "workflow_repo_scope",
             CommandError::LeaseWorkflowRefused { .. } => "lease_workflow_refused",
@@ -1683,6 +1730,8 @@ impl CommandError {
             CommandError::SessionFieldRemoteOnly { .. } => "session_field_remote_only",
             CommandError::SessionFieldRequiresBranch { .. } => "session_field_requires_branch",
             CommandError::SessionRefInvalid { .. } => "session_ref_invalid",
+            CommandError::SessionAgentsInvalid { .. } => "session_agents_invalid",
+            CommandError::SessionAgentUnknown { .. } => "session_agent_unknown",
             CommandError::GitAuthUnsupportedUrl { .. } => "git_auth_unsupported_url",
             CommandError::GitAuthUnsupportedPlatform => "git_auth_unsupported_platform",
             CommandError::GitAuthInvalid { .. } => "invalid_git_auth",
@@ -1694,8 +1743,11 @@ impl CommandError {
             CommandError::SnapshotIncomplete { .. } => "snapshot_incomplete",
             CommandError::SnapshotEmptyRepository => "snapshot_empty_repository",
             CommandError::SnapshotWorkspaceChanged { .. } => "snapshot_workspace_changed",
-            CommandError::SnapshotsOwnerOnly => "forbidden",
+            CommandError::SnapshotsOwnerOnly | CommandError::LeaseOwnerOnly => "forbidden",
+            CommandError::LeaseRequired => "lease_required",
+            CommandError::LeaseLost => "lease_lost",
             CommandError::SnapshotsNotEnabled => "snapshots_not_enabled",
+            CommandError::SessionCleanupPending => "session_cleanup_pending",
             CommandError::SnapshotLeaseLost { .. } => "lease_lost",
             CommandError::SnapshotPending { .. } => "snapshot_pending",
             CommandError::SnapshotReleaseBusy => "worker_busy",

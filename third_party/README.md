@@ -6,7 +6,7 @@ All sources come from immutable published crates. Their `PATCH.md` files record 
 |---|---|---|
 | `microsandbox-filesystem-0.7.8` | Target-aware guest-agent build input (`MSB_EMBED_ARTIFACTS_ROOT/<target-arch>/agentd`); stale-handle reporting for host replacement and distinct guest identities after detected inode reuse; failed regular-file create never unlinks a shared name | Equivalent upstream build input API; upstream stale-handle reporting and safe create failure handling plus the host-replacement and guest Git index tests |
 | `microsandbox-0.7.8` | Isolated local backend builder (`build_lazy_isolated`) that ignores installed Microsandbox config | Pinned upstream isolated builder plus hostile-config and native coexistence checks |
-| `microsandbox-network-0.7.8` | Explicit visible-SNI enforcement without interception; exact DNS binding for suffix rules; guest host alias `host.builtin.internal` | Equivalent pinned upstream option plus SDK-boundary and native guest network tests |
+| `microsandbox-network-0.7.8` | Explicit visible-SNI enforcement without interception; exact DNS binding for suffix rules; guest host aliases `host.builtin.internal` and `host.awman.internal` | Equivalent pinned upstream option plus SDK-boundary and native guest network tests |
 | `microsandbox-types-0.7.8` | Preserve `strict_sni` through local/cloud NetworkSpec conversions | Remove with network patch after configuration roundtrip and native tests |
 | `microsandbox-runtime-0.7.8` | Private kernel memory for Linux x86_64 fresh boots, owner-only Unix lifecycle locks, and a one-second guest cache bound for host-shared directory mounts | Equivalent upstream runner plus native concurrent boot and optimized artifact acceptance with umask `0002`; upstream cache bound or invalidation for host bind mounts |
 
@@ -22,7 +22,7 @@ Microsandbox trees are published `0.7.8` crates from upstream revision `7b7b9dc8
 |---|---|---|
 | `microsandbox-0.7.8` | `d4e2876d9ac789a99f9c7641be568ee8996d78eeebd19aa524aa2662273b3e44` | `196167178dc241f18d15aa55ed0abb76e67565a181dbf6e3a319afa46c441e42` |
 | `microsandbox-filesystem-0.7.8` | `e890749fd6c87b7966865a4f7a0add888926adce222fdd4525eb64e047fee30b` | `6890ab06119012cdb407c4aa45c7a25b2fb5b3d0f28c0db4a0b9e4f89112c8ed` |
-| `microsandbox-network-0.7.8` | `9bfc80d59e60d46b44d19c60e3e9abe5c1b3b41c92cad739f661b752376902c2` | `5dbe1bbd4ee65adb2a518ded77e6737c87225dab1d4ad76a39b8c4538c17a665` |
+| `microsandbox-network-0.7.8` | `9bfc80d59e60d46b44d19c60e3e9abe5c1b3b41c92cad739f661b752376902c2` | `cf5104d7e33de76368ae9ec577bc699fd7455be5b96de4188cff11442c0aa084` |
 | `microsandbox-types-0.7.8` | `74af7e859dcfb714bf612e7e27ad682aaedc946be419ace40e661d7e6ae74ba6` | `f0db5e8555259e07288a97a45a4d3dcb66a561a98cd4c1229bbd26b0f4b0fa41` |
 | `microsandbox-runtime-0.7.8` | `b9748ae73d3b183f52f13bf1c41fe216268978ff24fbd8a3a628f14cf8cc874e` | `80741f490617bacb3b4c7998097f9476a8822ef04142b387ea909061dfcff699` |
 

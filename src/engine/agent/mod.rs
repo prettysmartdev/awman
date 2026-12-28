@@ -1584,6 +1584,16 @@ impl AgentEngine {
         Ok(Some(session.effective_config().builtin_launch_settings()?))
     }
 
+    /// Whether this session's containers must resolve `host.awman.internal`:
+    /// `network.hostPorts` lists a port. Builtin has its own network settings.
+    pub(crate) fn host_access_requested(&self, session: &Session) -> Result<bool, EngineError> {
+        if self.runtime.capabilities().per_launch_vm_settings {
+            return Ok(false);
+        }
+        let ports = session.effective_config().host_ports();
+        Ok(!ports.map_err(EngineError::Config)?.is_empty())
+    }
+
     /// The common launch boundary: trust first, before options, Dockerfiles
     /// or images can be prepared.
     pub(crate) fn resolve_definition(
@@ -1857,6 +1867,9 @@ impl AgentEngine {
         ];
         if let Some(launch) = builtin_launch {
             options.push(ContainerOption::BuiltinLaunch(launch));
+        }
+        if self.host_access_requested(session)? {
+            options.push(ContainerOption::HostAccess);
         }
         options.push(ContainerOption::ProgramStatus(
             crate::engine::agent_runtime::program_status::ProgramStatusBridgeConfig {

@@ -422,6 +422,21 @@ test success; implementation runs the applicable manifest gates and architecture
    reference is one: `make docs-reference` regenerates
    `docs/14-command-reference.md`.
 
+### Where recovery and leases are tested
+
+| What | Where |
+|---|---|
+| What becomes of each kind of interrupted command, and the hold on its session | `daemon::restart_recovery` |
+| Owner leases: routes, epochs, expiry, takeover, and the work that a lease ends | `daemon::session_leases` |
+| Snapshots, also at scale, with other methods and under a lease | `daemon::session_snapshots::*` |
+| `agents` on session create | `daemon::session_agents` |
+| The settings profile of a lost run: proof, waiting, refusal, held containers | `command::settings_profiles::recovery` |
+| A real daemon process killed at each point of a command, counting launches | `daemon::kill_points` |
+| The same promises against a real Docker Engine: a container that ignores SIGTERM or was never started, and the address of `host.awman.internal` | `docker::recovery`, `docker::host_access` (boundary) |
+
+A test that says "after a crash" either kills a real process or writes the exact
+state that a kill leaves. A clean shutdown is not a crash.
+
 Property tests use `proptest` and snapshot tests use `insta` (pinned in
 [localdev.md](localdev.md)). Record the seed of a property test with
 `evidence::note("seed", …)` so a failure is reproducible.

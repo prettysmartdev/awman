@@ -1511,7 +1511,11 @@ the copy keep their own class (a refused entry or an I/O failure is exit 1; a ca
 
 User-facing labels and explanations call the embedded backend the "builtin
 runtime". Dependency names belong in internal implementation details and the attribution at the bottom of the runtimes documentation. The
-guest hostname for explicitly allowed host ports is `host.builtin.internal`.
+hostname for host ports is `host.awman.internal` on every runtime that has one;
+`host.builtin.internal` stays an alias on builtin. `network.hostPorts` lists the ports.
+Builtin enforces the list. Docker and Apple Containers do not, and `awman config` and the
+docs must say so wherever they show the key. `runtime.builtin.network.hostPorts` is its
+deprecated name: it works, warns once, and loses to the new key in the same file.
 
 `runtime.kind` selects `docker` (default), `apple` or `builtin`. `builtin` is
 experimental. The builtin microVM is an experimental
@@ -1573,7 +1577,7 @@ The builtin block supports `stateDir`, `vcpus` (default 2), `memory` (default
 `4GiB`, minimum `128MiB`), `rootDisk` (default `30GiB`, minimum `256MiB`),
 `mountQuota` (default `30GiB`, minimum `1MiB`), `imageSource`, per-image `images`,
 per-host `registries`, `builder.enabled`, and `network` (`public`, `allowlist`,
-or `none`; optional `allow` and `hostPorts`; global-only `nameservers` and
+or `none`; optional `allow`; the deprecated `hostPorts`; global-only `nameservers` and
 `trustHostCas`).
 
 ```json

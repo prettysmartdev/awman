@@ -512,7 +512,9 @@ impl<'a> WorkflowAdmission<'a> {
                 sink,
             );
         }
-        if workflow.uses_settings_profiles(self.profiles.command_profile())
+        if !workflow
+            .settings_profiles(self.profiles.command_profile())
+            .is_empty()
             && self.profiles == ProfileScope::Unowned
         {
             return Err(CommandError::ProfileOwnerRequired);
@@ -889,7 +891,7 @@ impl<'a> WorkflowAdmission<'a> {
                         &a.agent,
                         &settings_profile::ProfileRequest {
                             name: Some(name.clone()),
-                            agent_session: None,
+                            ..Default::default()
                         },
                         &Default::default(),
                         &resolved,

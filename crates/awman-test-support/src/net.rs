@@ -102,11 +102,18 @@ impl Ports {
     /// A listener on `127.0.0.1:0`, tracked for the leak check. Hand it (or
     /// its `local_addr()`) to the code under test.
     pub fn tcp_listener(&self) -> TcpListener {
+        self.tcp_listener_at(std::net::Ipv4Addr::LOCALHOST.into())
+    }
+
+    /// [`Self::tcp_listener`] on another address of this machine, for a
+    /// client that loopback does not reach, such as a real container.
+    pub fn tcp_listener_at(&self, address: std::net::IpAddr) -> TcpListener {
+        assert!(!address.is_unspecified(), "name one address");
         self.shared.check_may_use_network();
-        // The one sanctioned bind site for tests: port 0, loopback, tracked.
+        // The one sanctioned bind site for tests: port 0, one address, tracked.
         #[allow(clippy::disallowed_methods)]
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .unwrap_or_else(|e| panic!("BLOCKED[loopback]: cannot bind 127.0.0.1:0: {e}"));
+        let listener = TcpListener::bind((address, 0))
+            .unwrap_or_else(|e| panic!("BLOCKED[loopback]: cannot bind {address}:0: {e}"));
         let addr = listener.local_addr().expect("listener address");
         let tracked = TrackedTcp::from_address(addr);
         #[cfg(target_os = "linux")]

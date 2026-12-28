@@ -35,7 +35,8 @@
 //! stderr <text>       written to stderr
 //! exit <code>         default 0
 //! read-stdin          read stdin to end of file and record it
-//! hold                block until `.fake/<persona>/release` exists
+//! hold                block until `.fake/<persona>/release` exists, or a file
+//!                     `release` in the directory of this one call
 //! hold-after-output   block after stdout and stderr have been flushed
 //! touch <path>        create this file (and its parents)
 //! spawn-child         start a child that sleeps forever (process-tree tests)
@@ -269,6 +270,10 @@ fn docker_store(dir: &Path, args: &[String], call: &Path, exit: i32) -> Option<S
     None
 }
 
+fn released(dir: &Path, call: &Path) -> bool {
+    dir.join("release").exists() || call.join("release").exists()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -354,7 +359,7 @@ fn main() {
     }
     if rule.hold {
         let _ = std::fs::write(call.join("held"), b"");
-        while !dir.join("release").exists() {
+        while !released(&dir, &call) {
             pause(10);
         }
     }
@@ -368,7 +373,7 @@ fn main() {
     let _ = stderr.flush();
     if rule.hold_after_output {
         let _ = std::fs::write(call.join("held"), b"");
-        while !dir.join("release").exists() {
+        while !released(&dir, &call) {
             pause(10);
         }
     }

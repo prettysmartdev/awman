@@ -962,11 +962,9 @@ fn normalize_dns_name(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// Case-insensitive match against [`crate::HOST_ALIAS`] with trailing-dot tolerance.
+/// Case-insensitive match against [`crate::HOST_ALIASES`] with trailing-dot tolerance.
 fn is_host_alias_query(query_name: &str) -> bool {
-    query_name
-        .trim_end_matches('.')
-        .eq_ignore_ascii_case(crate::HOST_ALIAS)
+    crate::is_host_alias(query_name.trim_end_matches('.'))
 }
 
 /// Synthesize an A/AAAA response for `host.microsandbox.internal`. Returns
@@ -1034,6 +1032,27 @@ mod tests {
         q.set_query_class(DNSClass::IN);
         msg.add_query(q);
         msg
+    }
+
+    #[test]
+    fn both_host_names_are_synthesized() {
+        let gateway = GatewayIps {
+            ipv4: Some(Ipv4Addr::new(100, 96, 0, 1)),
+            ipv6: None,
+        };
+        for name in ["host.builtin.internal.", "Host.AWMAN.internal."] {
+            assert!(is_host_alias_query(name), "{name}");
+            let query = make_query(name, RecordType::A);
+            let bytes = synthesize_host_alias_response(&query, gateway, RecordType::A).unwrap();
+            let response = Message::from_bytes(&bytes).unwrap();
+            assert_eq!(
+                response.answers[0].data,
+                RData::A(A::from(Ipv4Addr::new(100, 96, 0, 1)))
+            );
+        }
+        for name in ["awman.internal.", "x.host.awman.internal.", "host.microsandbox.internal."] {
+            assert!(!is_host_alias_query(name), "{name}");
+        }
     }
 
     /// Black-hole UDP server: recv the query, never send a reply, so the

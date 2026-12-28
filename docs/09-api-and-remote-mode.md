@@ -125,6 +125,7 @@ Sessions and commands accept [labels](#labels). A label key is `<namespace>/<nam
   "pid": 1234,
   "uptime_ms": 12345,
   "agents": ["claude", "codex"],
+  "cleanups_pending": 0,
   "snapshots": { "method": "git-refs", "readable": ["git-refs"] },
   "listeners": {
     "local": { "transport": "unix_socket", "address": "/home/u/.awman/data/daemon/api.sock" },
@@ -140,6 +141,9 @@ Sessions and commands accept [labels](#labels). A label key is `<namespace>/<nam
 ```
 
 `capabilities` (a list of strings) is what the older `features` list used to be; `features` is now an object keyed by feature name holding each feature's state. See [Server health](#server-health).
+
+`cleanups_pending` counts the commands that ended or were queued again while
+their containers are [not confirmed gone](#after-a-daemon-restart) yet.
 
 The `api_init` capability means `init` is available through the worker command
 route and its structured result includes the files it created, updated, kept
@@ -162,6 +166,34 @@ The `workspace_snapshots` capability means that a session can take and start
 from [workspace snapshots](#workspace-snapshots). `snapshots` tells how they
 are stored: `method` is the one that new snapshots use, and `readable` lists
 the methods whose snapshot IDs this awman can use.
+
+The `session_leases` capability means that a session can have an
+[owner lease](#session-leases). Check it before you use one: an older awman
+ignores `lease` and `lease_epoch` and starts the session or command without any
+protection.
+
+<a id="host-access"></a>
+**A service on the daemon's machine.** For the local owner, the answer can also have:
+
+```json
+"host_access": { "name": "host.awman.internal", "address": "172.17.0.1" }
+```
+
+An agent reaches a service on this machine at `name`. The service must listen on
+`address`: the gateway of Docker's default bridge, or `127.0.0.1` on the builtin
+runtime. The field and the `host_access` capability always come together. Both are
+left out when:
+
+- the global [`network.hostPorts`](07-configuration.md#host-ports) is empty;
+- the runtime is Apple Containers;
+- Docker doesn't answer within a second, or does not run directly on this
+  machine (Docker Desktop, a rootless or a remote daemon);
+- the request comes with an API key instead of over the owner's local socket.
+
+A restarted runtime can have another address. The answer is never more than a few
+seconds old, so ask again before you start a service for a new command. A process on
+this machine and every container on that bridge can connect to the address, so the
+service must authenticate its callers.
 
 The `lease_image_reuse` capability appears while the daemon's pull worker
 reuses content-keyed images across leases; see
@@ -243,7 +275,7 @@ A local session binds to a directory that's already on the server's allowlist (c
 SESSION=$(curl -sk -X POST "$SERVER/v1/worker/sessions" \
   -H "Authorization: Bearer $KEY" \
   -H 'Content-Type: application/json' \
-  -d "{\"session_type\":\"local\",\"workdir\":\"$HOME/my-project\"}" | jq -r .session_id)
+  -d "{\"session_type\":\"local\",\"workdir\":\"$HOME/my-project\"}" | jq -r .id)
 
 # 2. Wait for session setup (it runs `ready`) to finish
 until [ "$(curl -sk "$SERVER/v1/worker/sessions/$SESSION" \
@@ -312,7 +344,7 @@ SESSION=$(curl -sk -X POST "$SERVER/v1/worker/sessions" \
     "session_type": "remote",
     "repo_url": "https://github.com/org/my-project",
     "branch": "main"
-  }' | jq -r .session_id)
+  }' | jq -r .id)
 
 # 2. Wait for the clone and setup to finish ("failed" means setup failed)
 until [ "$(curl -sk "$SERVER/v1/worker/sessions/$SESSION" \
@@ -801,6 +833,8 @@ This is the complete route table. Request and response details for the worker pu
 | `PUT` | `/v1/contexts/{key}/files/{*path}` | core | feature | Create or replace one keyed context file |
 | `DELETE` | `/v1/contexts/{key}/files/{*path}` | core | feature | Delete one keyed context file (`204`) |
 | `POST` | `/v1/worker/runs` | worker | feature | Create a session and run a command in one request |
+| `PUT` | `/v1/worker/sessions/{id}/lease` | worker | owner/local | Get, renew or take over the session's lease |
+| `DELETE` | `/v1/worker/sessions/{id}/lease` | worker | owner/local | Release the lease (`?epoch=`); its work stops |
 | `POST` | `/v1/worker/sessions/{id}/snapshots` | worker | owner/local | Take a snapshot of the session's workspace |
 | `GET` | `/v1/worker/sessions/{id}/snapshots/{snapshot}` | worker | owner/local | State of a snapshot; `wait_ms` waits for the final one |
 | `POST` | `/v1/worker/snapshots/release` | worker | owner/local | Remove workspace snapshots that are no longer needed |
@@ -1037,10 +1071,17 @@ curl -sk -X POST https://localhost:9876/v1/worker/sessions \
   -d '{"session_type":"remote","repo_url":"https://github.com/org/repo","branch":"main"}'
 ```
 
-`session_type` defaults to `local`. The API body uses `session_type` as its discriminator (`local` or `remote`); the `awman remote session start` CLI exposes the same choice as `--type`. Both types return HTTP 202 immediately with the new session ID:
+`session_type` defaults to `local`. The API body uses `session_type` as its discriminator (`local` or `remote`); the `awman remote session start` CLI exposes the same choice as `--type`. Both types return HTTP 201 immediately with the new session's record, whose `id` names it in every later request (shortened here):
 
 ```json
-{ "session_id": "ses_a1b2c3d4e5f67890abcdef1234567890" }
+{
+  "id": "ses_a1b2c3d4e5f67890abcdef1234567890",
+  "status": "active",
+  "setup_status": "initializing",
+  "session_type": "local",
+  "workdir": "/home/user/my-project",
+  "created_at": "2026-11-06T10:00:00.000Z"
+}
 ```
 
 Setup (cloning, for a remote session, then the same checks and image preparation as `awman ready`) continues in the background. Commands can be submitted once `GET /v1/worker/sessions/:id` reports `ready`; until then `POST /v1/worker/commands` returns HTTP 409 `session_not_ready`. [`POST /v1/worker/runs`](#one-shot-runs) queues a command without waiting.
@@ -1063,8 +1104,25 @@ Setup (cloning, for a remote session, then the same checks and image preparation
 | `branch` | The session branch. If it exists on `origin`, the session continues it; otherwise it is created. |
 | `base_ref` | Branch, tag or commit the new session branch is created from. Defaults to `origin`'s default branch. If `branch` already exists on `origin`, setup fails (omit `base_ref` to continue it). |
 | `merge_refs` | Branch names on `origin`, merged into the session branch in order before the session becomes `ready`. |
+| `lease` | Creates the session with an [owner lease](#session-leases). For the local owner only, and for both session types. |
 | `snapshots` | Lets the local owner take [workspace snapshots](#workspace-snapshots) of the session, or start it from one. Does not require `branch`. |
 | `push` | When `true`, the session branch is committed and pushed to `origin` after each successful `exec` workflow or prompt command. Default `false`. |
+
+<a id="session-agents"></a>
+**Agents** — setup prepares the image of the default agent (`agents.default`). If the session's commands use other agents, name them in `agents`, so that their images are ready before the first command:
+
+```json
+{ "session_type": "local", "workdir": "/home/user/my-project", "agents": ["codex", "opencode"] }
+```
+
+Setup then prepares exactly these agents, and does not look at the default agent's image. `agents` has no capability name: a daemon that predates it ignores the field and prepares the default agent's image. If the image of any of them can't be prepared, setup fails. The field works for both session types and in the `session` part of [`POST /v1/worker/runs`](#one-shot-runs), and the session's record shows it as it was sent. It doesn't choose the agent of a command: use `--agent` for that.
+
+| Request | Answer |
+|---------|--------|
+| An empty list, a malformed name, or a name listed twice | HTTP 400 `session_agents_invalid` |
+| An agent that has no definition | HTTP 400 `session_agent_unknown`; nothing is cloned |
+| A custom agent whose definition is not approved, in a local session | HTTP 403 `agent_untrusted` |
+| A remote session with a name that this server doesn't know | Accepted, because the repository can define the agent. If the clone has no such definition, or it is not approved, setup fails with `setup_error.stage` `resolve_agent` |
 
 **Repo context key** — a session body of either type can carry an optional `context_key`, such as `"context_key": "team-notes"`. The session's repo context then lives in the [keyed directory](#context-api) for that key instead of the one inferred from the repository's `origin`, so sessions on different clones or remotes can share notes. The key must match `^[a-z0-9][a-z0-9._-]{0,127}$`; an invalid key returns HTTP 400 `invalid_argument_value` and creates no session. The key is echoed in the session's create and detail responses and survives a daemon restart. A `context_key` selects the directory only: the agent sees it when the command's overlays include `context(repo)` (see [Keyed repo context](08-overlays.md#keyed-repo-context)).
 
@@ -1169,7 +1227,7 @@ SESSION=$(curl -sk -X POST https://localhost:9876/v1/worker/sessions \
   -H 'Authorization: Bearer <api-key>' \
   -H 'Content-Type: application/json' \
   -d '{"session_type":"remote","repo_url":"https://github.com/org/my-project","branch":"main"}' \
-  | jq -r .session_id)
+  | jq -r .id)
 
 until [ "$(curl -sk https://localhost:9876/v1/worker/sessions/$SESSION \
   -H 'Authorization: Bearer <api-key>' | jq -r .setup_status)" = ready ]; do sleep 5; done
@@ -1329,6 +1387,101 @@ Closed sessions cannot receive new commands. Closing preserves all command recor
 
 ---
 
+### Session leases
+
+An external runner that uses awman can die, or lose its connection to whatever
+gives it work, while its agents go on. With a lease, a session belongs to one
+owner for a short time that the owner keeps extending. If it stops doing so,
+awman kills the session's work, and only the next owner can use the session.
+Two owners never have containers in one session at the same time.
+
+```sh
+awman daemon api --raw PUT /v1/worker/sessions/<session-id>/lease --json \
+  --data '{"owner": "runner-7", "epoch": 12, "ttl_ms": 30000}'
+```
+
+| Field | Meaning |
+|-------|---------|
+| `owner` | 1 to 200 characters, none of them a control character. A name of your choice for whoever holds the lease. |
+| `epoch` | A whole number from 0 to 9007199254740991. Every new owner needs a higher one than the last. |
+| `ttl_ms` | 2000 to 600000. How long the lease lasts from this request on. |
+
+What the request does depends on the lease that the session has:
+
+| The session has | Request | Answer |
+|-----------------|---------|--------|
+| No lease yet | An epoch that is not lower than any it has seen (from [snapshots](#workspace-snapshots)) | The lease is yours |
+| A released lease | A higher epoch | The lease is yours |
+| A lease | The same `owner` and `epoch` | Renewed |
+| A lease, expired or not | A higher epoch | Taken over: the work of the last owner is stopped |
+| Any | A lower epoch, the same one with another `owner`, or one whose lease has ended | HTTP 409 `lease_lost`; nothing changes |
+
+```json
+{ "owner": "runner-7", "epoch": 12, "expires_at": "2026-03-01T12:00:30.000Z", "stopping": [] }
+```
+
+`stopping` names the commands that this request ended. Renew about every third
+of `ttl_ms`. To create a session with a lease, send the same object as `lease`
+in `POST /v1/worker/sessions`, or as `session.lease` in `POST /v1/worker/runs`.
+Its time then covers the setup too. The session's record shows the last `lease`,
+with `state` `expired` or `released` once it is not held any more.
+
+**Using the session.** Whatever changes a leased session has to name the current
+epoch:
+
+| Request | Where |
+|---------|-------|
+| `POST /v1/worker/commands` | `lease_epoch` in the body |
+| `POST /v1/worker/runs` | `command.lease_epoch`, the same number as `session.lease.epoch`; otherwise HTTP 400 |
+| `DELETE /v1/worker/sessions/{id}` | `?epoch=` |
+| `DELETE /v1/worker/sessions/{id}/lease` | `?epoch=` |
+| [Snapshots](#workspace-snapshots) | `lease_epoch` in the body, as always |
+
+Without it, the answer is HTTP 409 `lease_required`. With another epoch, or on a
+session that has no lease, it is `lease_lost`. Neither answer is kept for an
+`Idempotency-Key`, so you can correct the request and send it with the same key.
+
+**When a lease ends** because it expired, was taken over or was released, awman
+does the same each time:
+
+- Queued commands are cancelled, and running ones are killed, without the usual
+  time to finish. A setup that still runs is stopped, except when a session
+  that had no owner gets its first lease. A stopped setup leaves the session
+  `failed`. No owner can use it any more, so create a new one.
+- They end as `cancelled`, with `failure.code` `lease_expired`, `lease_lost`
+  (taken over) or `lease_released`.
+- Nothing more of them is pushed, no snapshot that is still `pending` is stored,
+  and a workflow's teardown does not run. A push that has already begun may
+  still arrive.
+- A command that had recorded its result before that keeps it.
+- The session stays, with its files. The next owner's commands wait until the
+  runtime has confirmed that the last containers are gone. If it can't, new
+  commands get [`session_cleanup_pending`](#after-a-daemon-restart), and awman
+  keeps trying.
+
+The first lease of a session also ends the commands that were sent without one,
+as `lease_lost`. A session that is closing can't be taken over (HTTP 409
+`session_closing`), but its owner can still renew the lease while it drains.
+
+**How fast.** The containers of an expired lease are gone within two seconds
+of `expires_at` if the runtime answers. If Docker itself hangs, nobody can
+promise when a container is gone. The session is then held back until Docker
+says so.
+
+**Across a restart.** Leases continue with the time that they had left. If one
+ran out while awman was not running, it ends when awman starts, before any
+command does. With Docker and Apple Containers, containers go on while awman is
+down, so they can outlive the lease by the time until awman runs again. A
+builtin VM ends together with the daemon.
+
+**Who can do this.** Only the local owner, through the owner-only socket or named
+pipe. An API key on a network listener gets HTTP 403 `forbidden` for the lease
+routes and for `lease`, `lease_epoch` and `?epoch=`. It can read a leased session
+and its commands, but not send, cancel or close anything in it. The local owner
+can cancel a single command without the epoch. A request that a web page or a
+proxy passed on, with an `Origin`, `Forwarded` or `X-Forwarded-For` header, gets
+the same answer as one from the network.
+
 ### Workspace snapshots
 
 A workspace snapshot is the state of a session's files at one moment, stored
@@ -1393,7 +1546,7 @@ awman daemon api --raw POST /v1/worker/sessions/<session-id>/snapshots --json \
 
 | Field | Meaning |
 |-------|---------|
-| `lease_epoch` | Required, a whole number from 0 to 9007199254740991. The caller's epoch for the key. A session refuses one that is lower than any it has seen. |
+| `lease_epoch` | Required, a whole number from 0 to 9007199254740991. The caller's epoch for the key. A session refuses one that is lower than any it has seen, and one with a [lease](#session-leases) refuses all but the lease's. |
 | `wait` | `true` (the default) answers when the state is final. `false` answers as soon as the files are saved on this machine. |
 | `stored` | Optional. The newest snapshot of this key that you have safely noted. awman removes the older ones in the background. |
 | `git_auth` | Optional credentials for this request only, in the [same form as for a session](#create-a-session). Needed after a daemon restart if the session was created with `git_auth`. |
@@ -1428,7 +1581,7 @@ It answers with the same object, without `changed`. `failure.code` is one of:
 | `push_failed` | The remote refused the snapshot |
 | `push_unreachable` | The remote was not reached, also after the retries |
 | `git_auth_failed` | The Git credentials were refused |
-| `lease_lost` | A higher `lease_epoch` came before it was stored |
+| `lease_lost` | A higher `lease_epoch` came, or the session's lease ended, before it was stored |
 | `session_closed` | The session was closed before it was stored |
 | `daemon_restarted` | The daemon stopped before it was stored |
 
@@ -1476,7 +1629,7 @@ key and removes it together with the snapshots; `removed` counts it too.
 | `snapshot_invalid` | 400 | An ID that awman cannot read, a `stored` of another key or with the highest number an ID can have, or a `key` or `lease_epoch` out of range |
 | `snapshot_not_found` | 404 | The session does not know the ID, or awman has removed the snapshot |
 | `snapshots_not_enabled` | 409 | The session was created without `snapshots` |
-| `lease_lost` | 409 | `lease_epoch` is lower than one that the session has seen, or than the one in a `from` with the same key |
+| `lease_lost` | 409 | `lease_epoch` is lower than one that the session has seen, or than the one in a `from` with the same key, or is not that of the session's live [lease](#session-leases) |
 | `snapshot_incomplete` | 409 | The snapshot would leave out files, see above. Nothing is taken |
 | `snapshot_empty_repository` | 409 | The repository has no commit yet |
 | `snapshot_workspace_changed` | 409 | Files changed while awman read them, twice in a row. Try again |
@@ -1731,13 +1884,14 @@ Returns immediately with a command ID — the command is **enqueued** and execut
 ```
 
 The optional `secrets` field supplies values for command overlays that request
-`env(NAME)`:
+`env(NAME)`. The request needs both: the overlay in `args` asks for the
+variable, and `secrets` gives its value.
 
 ```json
 {
   "session_id": "<session-id>",
   "subcommand": "exec prompt",
-  "args": ["hello"],
+  "args": ["--overlay", "env(DEPLOY_TOKEN)", "hello"],
   "secrets": { "DEPLOY_TOKEN": "<value>" }
 }
 ```
@@ -1764,6 +1918,13 @@ for registered secret values and common encoded forms. Redaction is not
 content scanning for files: `/awman/output` files and raw terminal bytes are
 not redacted and must not be used to store or display secrets.
 
+The optional field `on_restart` (`"rerun"` or `"end"`) says what happens to the
+command if awman stops while it runs; see
+[After a daemon restart](#after-a-daemon-restart). It is also accepted as
+`command.on_restart` by `POST /v1/worker/runs`, and the command's detail
+response repeats it. Any other value returns HTTP 400, and so does `"rerun"` for
+an [automation run](#automation-turns-and-terminals) or together with `lease_epoch`.
+
 The command begins executing as soon as a worker claims it from the queue. **At most one command per session runs at any given time** — commands within a session are processed sequentially in FIFO order. If a command is already running, subsequent commands are queued and wait their turn (they do not block the API request).
 
 **`flags_applied`** reports the API's flag defaults for the submitted command. It lists only flags the command accepts, so it is `{}` for commands that take none, such as `agents list`. For `chat` and `exec prompt` it also reports `automation`, always present: `"auto"`, `"require_full"`, or `null` when automation was not requested. Replaying an idempotent request returns the same body:
@@ -1782,11 +1943,56 @@ Error responses:
 | Session not found or closed | 404 | `session_not_found` |
 | Session is closing (graceful shutdown) | 409 | `session_closing` |
 | Session setup still running or failed | 409 | `session_not_ready` |
+| Containers of an earlier command could not be stopped | 409 | `session_cleanup_pending` |
+| The session has an [owner lease](#session-leases), and `lease_epoch` is missing | 409 | `lease_required` |
+| `lease_epoch` is not that of the session's live lease | 409 | `lease_lost` |
 | Unknown subcommand | 400 | `unknown_subcommand` |
 | Unknown flag | 400 | `unknown_flag` |
 | No session named in the body or the `x-awman-session` header, or the two disagree | 400 | `invalid_request` |
 
 See [Error responses](#error-responses) for the full list of codes.
+
+#### After a daemon restart
+
+A command that was running when awman stopped, for whatever reason, is ended or
+queued again when the daemon starts:
+
+| Command | Result |
+|---------|--------|
+| It had already recorded its end | That result is kept |
+| Its cancellation was requested | `cancelled` |
+| A run with `--automation` | `error`, `failure.code: "execution_lost"` |
+| It ran under a lease, for example one of a work server | `cancelled`, `failure.code: "daemon_restarted"` |
+| `exec prompt` or `chat` | `error`, `failure.code: "execution_lost"` |
+| Any other, such as `exec workflow` | Queued again with the next `attempt`; a workflow continues from its saved steps |
+
+`on_restart` changes the last two rows: `"rerun"` queues the command again,
+`"end"` ends it with `execution_lost`. A prompt that runs again starts from the
+beginning, on top of what its agent had already changed.
+
+awman also stops the containers that such a command left. Until the runtime has
+confirmed that they are gone, nothing else starts in the session, and the
+command's detail response has `"cleanup_status": "pending"`. The same applies
+to a command that ended in any other way and whose containers could not be
+stopped. If stopping them fails, new commands for the session are refused with HTTP 409
+`session_cleanup_pending`, a workflow's teardown waits, and awman keeps trying
+in the background. Other sessions are not affected, and no restart is needed
+once the containers are gone. `cleanups_pending` in `GET /v1/status` counts
+these commands.
+
+Only the Docker or Apple Containers endpoint that ran the command can confirm
+this. If you started awman with another one, for example with a different
+`DOCKER_HOST`, the session stays blocked until awman runs with the first one
+again. awman's log names both. If that endpoint no longer exists as it was, for
+example because Docker was reset between the crash and the restart, the session
+stays blocked; there is no command to release it yet, so create a new session.
+
+A workflow that is queued again continues in the [worktree](#existing-worktrees)
+it made itself and from its saved steps; steps that had finished are not run a
+second time. That holds whatever `--on-existing-worktree` the command was sent
+with, also for `recreate`. A worktree that the command did not make is treated as for any
+other command: without `--on-existing-worktree resume` the attempt ends with
+`worktree_exists`.
 
 #### Get command status
 
@@ -2042,7 +2248,7 @@ curl -sk https://localhost:9876/v1/worker/commands/<command-id>/events \
 - An unknown command ID returns HTTP 404. A queued command with no log yet stays connected while it waits for a worker.
 - The `Content-Type` response header is `text/event-stream`.
 - While a command waits for a worker, the server sends an id-less `status_message` event saying it is waiting, then an SSE comment (`: waiting for command progress`) every 15 seconds. A quiet live stream also gets an id-less `: keepalive` comment every 15 seconds. Comments do not advance the resume cursor. There is no server-side worker-wait deadline and no `event: timeout`; HTTP client timeouts are separate from command completion. With cURL, use `-N` to display frames as they arrive and `--max-time 0` to disable cURL's overall timeout for long-running commands.
-- `attempt` is the 1-based execution number for the command. After a restart, a command whose completion was recorded before the interruption is finalized without being dispatched again. A command interrupted before completion is re-queued; its next execution has a higher `attempt` number and sequence numbering starts again at 0. Its first persisted event is a `status_message` with phase `queue` and message `re-queued after restart (attempt N)`. If the server cannot read required recovery data, startup fails with the storage error rather than risking a duplicate side effect; fix or remove the damaged recovery file named by the error before restarting. `events.log` appends every attempt, preserving earlier events.
+- `attempt` is the 1-based execution number for the command. After a restart, a command whose completion was recorded before the interruption is finalized without being dispatched again. A command interrupted before completion is ended or queued again ([After a daemon restart](#after-a-daemon-restart)); if it is queued again, its next execution has a higher `attempt` number and sequence numbering starts again at 0. Its first persisted event is a `status_message` with phase `queue` and message `re-queued after restart (attempt N)`. A damaged recovery file does not keep the daemon from starting: awman sets it aside, logs it, and ends the command with `execution_lost` instead of risking a duplicate side effect. Only an unusable database stops the start. `events.log` appends every attempt, preserving earlier events.
 
 **Resume a stream:** pass the last persisted event ID as `Last-Event-ID` or as the `after` query parameter. The server replays persisted events strictly after that cursor; for a terminal command it also sends the terminal `done` frame so the client can observe completion. This terminal `done` is sent even when the supplied cursor equals or exceeds its ID, so clients should accept a repeated completion notification. If both resume inputs are provided, `?after=` takes precedence. Since earlier attempts remain in `events.log`, a cursor from an earlier attempt is valid and replay continues after it into later attempts. If the cursor's attempt is not present in the log, is 0, or is newer than the command's current attempt, replay restarts at the beginning of the current attempt with a comment such as `: resuming from the start of attempt 2`. A malformed effective cursor returns HTTP 400. A valid query cursor overrides even a malformed `Last-Event-ID` header.
 
@@ -2231,7 +2437,7 @@ A cancelled command has `status: "cancelled"` and `exit_code: 130`, unless its a
 - Teardown **skips the publishing steps**: `push_branch`, `create_pull_request` and `poll_ci`. For a session created with `push: true`, the automatic push of the session branch is skipped too.
 - A cancel that arrives during teardown or push-back still ends the command `cancelled`. Publishing steps that have not started are skipped; a push already in progress cannot be undone. A command that finished before the cancellation request keeps its result.
 
-After a daemon restart, a recorded cancellation stays cancelled. The daemon stops surviving command-owned agents and finishes interrupted cleanup before starting queue workers or deleting a one-shot run's clone. Completed cleanup entries are retained; a cleanup entry interrupted by the crash may run again, so cleanup commands should be idempotent. Setup, main steps and remediation are not relaunched during this recovery.
+After a daemon restart, a recorded cancellation stays cancelled. The daemon stops surviving agents of the command. Once the runtime confirms that they are gone, it finishes the interrupted teardown, and only then does it start another command in that session or delete a one-shot run's clone. Completed cleanup entries are retained; a cleanup entry interrupted by the crash may run again, so cleanup commands should be idempotent. Setup, main steps and remediation are not relaunched during this recovery.
 
 `exec prompt` (including ACP agents), `exec workflow` and dynamic workflows are all cancellable. Closing a session with `DELETE /v1/worker/sessions/:id` still lets a running command finish; use the cancel endpoint first if you want it stopped.
 
@@ -2403,6 +2609,9 @@ Match on `code`, not on the `error` text. Existing messages are preserved for co
 | `session_not_found` | 404 | The session does not exist, or is closed |
 | `session_closing` | 409 | The session is closing and rejects new commands |
 | `session_not_ready` | 409 | The session's setup has not finished or has failed |
+| `session_cleanup_pending` | 409 | Containers of an earlier command in the session could not be stopped; awman keeps trying. Try again later, or use another session |
+| `lease_required` | 409 | The session belongs to an owner with a [lease](#session-leases), and the request does not name its epoch |
+| `lease_lost` | 409 | The request's epoch does not own the session now: its lease has expired, was released or taken over, or the session has none |
 | `command_not_found` | 404 | No command with that ID exists |
 | `no_workflow` | 404 | The command did not run a workflow |
 | `workflow_not_started` | 404 | The workflow command has not produced a snapshot yet; retry |
@@ -2415,6 +2624,8 @@ Match on `code`, not on the `error` text. Existing messages are preserved for co
 | `merge_conflict` | 409 | Merging the workflow branch conflicted |
 | `merge_target_dirty` | 409 | The merge target has uncommitted changes |
 | `workflow_prerequisites_unresolved` | 409 | Workflow credential prerequisites could not be resolved |
+| `session_agents_invalid` | 400 | A session's [`agents`](#session-agents) list is empty, or has a malformed or repeated name |
+| `session_agent_unknown` | 400 | A session's [`agents`](#session-agents) list names an agent that is not defined |
 | `unknown_agent` | 404 | The requested agent is not defined |
 | `agent_untrusted` | 403 | The agent definition has not been trusted |
 | `agent_mode_unsupported` | 400 | The agent cannot honour the requested permission mode (stage `preflight`, exit code 2) |
@@ -2493,7 +2704,7 @@ The key is 1–255 visible ASCII characters; anything else returns HTTP 400. Key
 | While the original is still being handled | HTTP 409 `idempotency_in_flight` with `Retry-After: 1` (HTTP 422 `idempotency_conflict` if the body also differs) |
 | After the original returned a 5xx | Treated as a new request; nothing was stored |
 
-Responses below 500 are replayed, including 4xx errors. If the daemon restarts before the client received the response, a retry still gets the original `202` when the resource had already been created; otherwise it is processed as new. Use a fresh key for each distinct piece of work.
+Responses below 500 are replayed, including 4xx errors, except `lease_required`, `lease_lost` and `session_cleanup_pending`: those can pass, so the same key may be sent again. If the daemon restarts before the client received the response, a retry still gets the original `202` when the resource had already been created; otherwise it is processed as new. Use a fresh key for each distinct piece of work.
 
 ---
 
@@ -2777,7 +2988,7 @@ AUTH="Authorization: Bearer $KEY"
 # 1. Create a session and wait until its setup is ready
 SESSION=$(curl -sk -X POST "$SERVER/v1/worker/sessions" -H "$AUTH" \
   -H 'Content-Type: application/json' \
-  -d '{"workdir":"/home/user/my-project"}' | jq -r .session_id)
+  -d '{"workdir":"/home/user/my-project"}' | jq -r .id)
 until [ "$(curl -sk "$SERVER/v1/worker/sessions/$SESSION" -H "$AUTH" | jq -r .setup_status)" = ready ]; do
   sleep 2
 done
@@ -3008,7 +3219,10 @@ exits, the command is cancelled, or the owner sends `close_execution`. Reconnect
 shows the current screen and `automation_state`; it never replays earlier turns,
 resubmits a task or takes input control. A daemon restart does not resume the execution:
 it is recorded as `execution_lost` (or `delivery_unknown` if a task was reserved but its
-delivery was never observed) and is never re-queued.
+delivery was never observed) and is never re-queued. `result.automation.native_session_id`
+is the agent's conversation if it was seen before the restart, and `null` otherwise.
+Resume it with `--agent-session` in a new command, with the same `secrets` if the lost
+command had any; see [Resuming after a crash](03-agent-sessions.md#resuming-after-a-crash).
 
 **Terminal protocol.** Terminal WebSockets use the single `awman.terminal.v1`
 subprotocol; there is no negotiation and no second codec. In addition to the frames
@@ -3062,11 +3276,14 @@ conversation ID and snapshot, and `GET /v1/worker/commands/{id}/turns` pages the
 records (ascending command-wide ordinal, `limit` default 50, max 200, opaque `cursor`).
 Failure codes you may see in `result.failure` or a frame: `agent_mode_conflict`,
 `agent_mode_unsupported`,
-`native_capability_unavailable`, `native_session_not_found`, `settings_profile_busy`,
+`native_capability_unavailable`, `native_session_not_found`, `credentials_changed`,
+`settings_profile_busy`,
 `agent_not_ready`, `stale_execution`, `stale_revision`, `startup_timeout`,
 `status_support_insufficient`, `delivery_unknown`, `agent_turn_failed`,
 `agent_protocol_error`, `runtime_wait_failed`, `output_incomplete`, `cleanup_timeout` and
-`execution_lost`.
+`execution_lost`. `credentials_changed` (`error_status` 409) means that the conversation
+exists but can't be resumed: a credential of its interrupted run changed, or its secrets
+were not sent again ([Resuming after a crash](03-agent-sessions.md#resuming-after-a-crash)).
 
 **Cancellation and deadlines.** Cancelling the command stops the owned agent within
 `agents.automation.cancelTimeout` — an interrupt first, then a forced stop of only that

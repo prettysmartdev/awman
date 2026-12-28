@@ -5,6 +5,7 @@ pub mod contexts;
 pub mod core;
 // WI 0142: typed `/v1/engine/*` operations (filled by engine-api-routes).
 pub mod engine;
+pub mod host_access;
 pub mod keys;
 pub mod operations;
 // WI 0045: `/v1/projects` typed operations.
@@ -37,6 +38,8 @@ pub struct DaemonApi {
     /// pull routes answer from config and the lease store and refuse
     /// queue/claim/release with `503 pull_disabled`.
     pub pull: Option<Arc<dyn worker_pull::PullHandle>>,
+    /// The address `GET /v1/status` reports to the local owner.
+    pub host_access: host_access::HostAccessProbe,
 }
 impl DaemonApi {
     pub fn new(runtime: Arc<DaemonRuntime>) -> Self {
@@ -47,6 +50,7 @@ impl DaemonApi {
             engines: runtime.engines().clone(),
             terminals: runtime.terminals(),
             pull: runtime.pull_handle(),
+            host_access: Default::default(),
             runtime,
         }
     }

@@ -99,6 +99,7 @@ fn docker_and_apple_background_translate_every_project_mount_and_cwd() {
             ContainerRuntime::apple_in(crate::support::env_snapshot(&s))
         };
         let request = BackgroundLaunchRequest {
+            host_access: false,
             private_git: None,
             labels: &[],
             secret_env: &[],
@@ -176,6 +177,7 @@ fn final_union_rejects_hidden_mounts_writable_aliases_and_changed_cwd() {
     assert!(ResolvedContainerOptions::resolve_in(opts, &env).is_err());
     let env_vars = HashMap::new();
     let spec = PhaseStepContainerSpec {
+        host_access: false,
         private_git: None,
         image: "fixture",
         workdir: Path::new("/workspace"),
@@ -305,6 +307,7 @@ fn teardown_publication_grants_reach_phase_containers_as_literals() {
             ("STEP".to_string(), "kept".to_string()),
         ]);
         let resolved = PhaseStepContainerSpec {
+            host_access: false,
             private_git: grant.transport.as_ref(),
             image: "fixture",
             workdir: v.cwd(),
@@ -362,6 +365,7 @@ fn teardown_publication_grants_reach_phase_containers_as_literals() {
                 ContainerRuntime::apple_in(crate::support::env_snapshot(&s))
             };
             let request = BackgroundLaunchRequest {
+                host_access: false,
                 private_git: grant.transport.as_ref(),
                 labels: &[],
                 secret_env: &grant.secret_env,

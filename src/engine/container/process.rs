@@ -67,6 +67,7 @@ pub(super) fn output_tail_for(
         .map(Arc::new)
         .map_err(|e| EngineError::io(home.join("spool/transcripts"), e))
 }
+use crate::engine::agent_runtime::{StopOutcome, StopRequest};
 use crate::engine::container::host_cli_backend::cli_stop_and_remove;
 use crate::engine::error::EngineError;
 
@@ -108,12 +109,13 @@ pub(super) struct ContainerCli {
     /// Environment set on every `build`, over the inherited environment.
     /// See [`Self::build_command`].
     pub build_env: &'static [(&'static str, &'static str)],
-    /// How long a stop waits after SIGTERM before it kills: the CLI's own
-    /// default, passed explicitly so awman's deadline can be set beyond it.
+    /// How long a stop waits after SIGTERM before it kills, unless the caller
+    /// says otherwise: the CLI's own default, passed explicitly so awman's
+    /// deadline can be set beyond it.
     pub stop_grace: Duration,
-    /// Whether a container with this id or name exists in any state. An
-    /// error means the runtime could not be asked.
-    pub exists: fn(&ContainerCli, &str) -> Result<bool, EngineError>,
+    /// Whether a container with this id or name exists in any state, asked
+    /// within the given timeout. An error means the runtime gave no answer.
+    pub exists: fn(&ContainerCli, &str, Duration) -> Result<bool, EngineError>,
 }
 
 impl std::fmt::Debug for ContainerCli {
@@ -136,6 +138,9 @@ impl ContainerCli {
             Some(env) => std::borrow::Cow::Borrowed(env),
             None => std::borrow::Cow::Owned(crate::engine::host_cli::process_env()),
         }
+    }
+    pub(super) fn program(&self) -> std::path::PathBuf {
+        crate::engine::host_cli::program(&self.snapshot(), self.bin)
     }
     pub(super) fn command(&self) -> Command {
         crate::engine::host_cli::command(&self.snapshot(), self.bin)
@@ -219,8 +224,8 @@ pub(super) fn bridge_config_for(
     let container_name = name.0.clone();
     let cancel_cli = cli.clone();
     let cancel: CancelFn = Arc::new(move || {
-        if let Err(error) = cli_stop_and_remove(&cancel_cli, &container_name, cancel_cli.stop_grace)
-        {
+        let stop = cli_stop_and_remove(&cancel_cli, &container_name, &StopRequest::graceful());
+        if let Err(error) = stop.and_then(StopOutcome::into_result) {
             tracing::warn!(container = %container_name, %error, "stopping a silent agent failed");
         }
     });
@@ -781,13 +786,20 @@ impl RunProcess {
 /// container may not exist yet, or be created and not started, and the
 /// runtime then answers a stop as if nothing were left to stop. So the stop
 /// is repeated until that process ends, and a launch that outlives the
-/// deadline is reported as possibly still running.
-fn stop_launch(cli: &ContainerCli, name: &str, run_exited: &AtomicBool) -> Result<(), EngineError> {
-    let deadline = Instant::now() + cli.stop_grace + crate::engine::host_cli::CLI_TIMEOUT;
+/// request's deadline, which all the repeated stops share, is reported as
+/// possibly still running.
+fn stop_launch(
+    cli: &ContainerCli,
+    name: &str,
+    run_exited: &AtomicBool,
+    request: &StopRequest,
+) -> Result<(), EngineError> {
+    let deadline = request.begin(cli.stop_grace).deadline();
+    let request = request.clone().until(deadline);
     loop {
-        let stop = cli_stop_and_remove(cli, name, cli.stop_grace);
+        let stop = cli_stop_and_remove(cli, name, &request).and_then(StopOutcome::into_result);
         // The `run` process ends a moment after its container does.
-        let retry = Instant::now() + Duration::from_secs(1);
+        let retry = deadline.min(Instant::now() + Duration::from_secs(1));
         while !run_exited.load(Ordering::SeqCst) && Instant::now() < retry {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -917,15 +929,20 @@ impl ExecutionBackend for ContainerExecution {
     }
 
     fn cancel(&self) -> Result<(), EngineError> {
-        stop_launch(&self.cli, &self.container_name, &self.run.exited)
+        stop_launch(
+            &self.cli,
+            &self.container_name,
+            &self.run.exited,
+            &StopRequest::graceful(),
+        )
     }
 
     fn cancel_handle(&self) -> crate::engine::agent_runtime::execution::CancelHandle {
         let cli = self.cli.clone();
         let name = self.container_name.clone();
         let run_exited = self.run.exited.clone();
-        crate::engine::agent_runtime::execution::CancelHandle::stopping(move || {
-            stop_launch(&cli, &name, &run_exited)
+        crate::engine::agent_runtime::execution::CancelHandle::stopping(move |request| {
+            stop_launch(&cli, &name, &run_exited, request)
         })
     }
 

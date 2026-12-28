@@ -24,6 +24,7 @@ use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::data::message::{MessageLevel, UserMessage};
+use crate::data::settings_profile::NativeSessionId;
 use crate::engine::agent_runtime::session::{session_exit_code, stop_cancelled_agent};
 use crate::engine::agent_runtime::AgentExitInfo;
 use crate::engine::container::options::{AutoMode, YoloMode};
@@ -54,6 +55,7 @@ pub(crate) async fn run(
             .await?,
         ..started
     };
+    tail.launch_attempted()?;
     let route = Route {
         engines,
         intent,
@@ -154,6 +156,27 @@ fn start_request<'a>(
     })
 }
 
+/// Drive `run` to its end, and `record` the native session identity the
+/// moment it is seen. A failed record is logged here: the tail records the
+/// identity again when the run ends, and reports the failure then.
+async fn recording_identity<T>(
+    run: impl Future<Output = T>,
+    identified: impl Future<Output = NativeSessionId>,
+    record: impl FnOnce(&NativeSessionId) -> Result<(), CommandError>,
+) -> T {
+    tokio::pin!(run);
+    tokio::select! {
+        biased;
+        id = identified => {
+            if let Err(error) = record(&id) {
+                tracing::warn!(%error, "the native session identity is not stored yet");
+            }
+        }
+        ended = &mut run => return ended,
+    }
+    run.await
+}
+
 /// The ordinary stdio session: the shared runner owns launch, wait,
 /// cancellation (stop and reap) and the I/O release.
 async fn stdio(
@@ -172,7 +195,13 @@ async fn stdio(
     let io = tail.observe_native_output(io, &started.run_opts, &admitted.definition);
     let mismatch = tail.native_stream.mismatch.clone();
     let launched = tail.launch_marker();
-    let outcome = crate::engine::agent_runtime::session::run(
+    let label = intent.label();
+    let mut presenter = crate::command::commands::agent_setup::LaunchSessionFrontend {
+        frontend,
+        label: &label,
+        on_started: || launched.mark(),
+    };
+    let session = crate::engine::agent_runtime::session::run(
         started.instance,
         engines.runtime.clone(),
         io,
@@ -182,13 +211,10 @@ async fn stdio(
                 _ = mismatch.cancelled() => {},
             }
         },
-        &mut crate::command::commands::agent_setup::LaunchSessionFrontend {
-            frontend,
-            label: &intent.label(),
-            on_started: || launched.mark(),
-        },
-    )
-    .await?;
+        &mut presenter,
+    );
+    let identified = tail.native_stream.identified();
+    let outcome = recording_identity(session, identified, |id| tail.observe_identity(id)).await?;
     Ok(Ran {
         exit: outcome.exit,
         cancelled: outcome.cancelled,
@@ -305,7 +331,8 @@ async fn interactive_automation(
     )?)?;
     let io = frontend.begin_agent_session();
     let launched = tail.launch_marker();
-    let end = crate::command::automation::launch::run_interactive(
+    let identified = run.owned.identified();
+    let interactive = crate::command::automation::launch::run_interactive(
         run,
         started.instance,
         io,
@@ -316,8 +343,8 @@ async fn interactive_automation(
             launched.mark();
             frontend.set_stuck_sender(execution.stuck_sender());
         },
-    )
-    .await;
+    );
+    let end = recording_identity(interactive, identified, |id| tail.observe_identity(id)).await;
     let label = route.intent.label();
     if end.finished.cancelled {
         frontend.write_message(cancelled_message(&label));
@@ -380,7 +407,7 @@ async fn headless_automation(
         }
     };
     tail.launch_marker().mark();
-    let running_error = run.running().err();
+    let mut running_error = run.running().err();
     frontend.set_stuck_sender(execution.stuck_sender());
     let handle = execution.handle().clone();
     let mut cancel_handle = execution.cancel_handle();
@@ -397,14 +424,28 @@ async fn headless_automation(
         Startup,
         Storage,
     }
-    let first = if running_error.is_some() {
-        Err(Interrupt::Storage)
-    } else {
+    tokio::pin!(startup_expiry);
+    let identified = tail.native_stream.identified();
+    tokio::pin!(identified);
+    let mut identity_stored = false;
+    let first = loop {
+        if running_error.is_some() {
+            break Err(Interrupt::Storage);
+        }
         tokio::select! {
             biased;
-            result = &mut wait_rx => Ok(result.unwrap_or_else(|_| wait_dropped())),
-            _ = async { tokio::select! { _ = cancel.cancelled() => {}, _ = mismatch.cancelled() => {} } } => Err(Interrupt::Cancel),
-            _ = startup_expiry => Err(Interrupt::Startup),
+            // Stored and announced while the provider runs: a crash after
+            // this point still ends with the conversation it can resume.
+            id = &mut identified, if !identity_stored => {
+                identity_stored = true;
+                running_error = tail
+                    .observe_identity(&id)
+                    .and_then(|()| Ok(run.observe_identity(&id)?))
+                    .err();
+            }
+            result = &mut wait_rx => break Ok(result.unwrap_or_else(|_| wait_dropped())),
+            _ = async { tokio::select! { _ = cancel.cancelled() => {}, _ = mismatch.cancelled() => {} } } => break Err(Interrupt::Cancel),
+            _ = &mut startup_expiry => break Err(Interrupt::Startup),
         }
     };
     let mut cancelled = false;

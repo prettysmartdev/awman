@@ -671,6 +671,7 @@ mod backend_tests {
         );
         let env = Default::default();
         let request = crate::engine::container::background::BackgroundLaunchRequest {
+            host_access: false,
             private_git: None,
             labels: &[],
             secret_env: &[],

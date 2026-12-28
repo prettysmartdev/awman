@@ -33,6 +33,8 @@ pub struct EphemeralSecrets {
     helper_program: Arc<Mutex<Option<HelperProgram>>>,
     // A scoped engine bundle carries the invocation, never mutates a Session.
     current: Option<Arc<CommandSecrets>>,
+    /// Set for the invocation of a command of the daemon's worker.
+    for_worker_command: bool,
     /// The running command's container credential listener (teardown/setup
     /// `push_branch` / `pull_branch` of a `git_auth` session).
     current_git_socket: Option<Arc<CacheSocketListener>>,
@@ -69,14 +71,21 @@ impl EphemeralSecrets {
             .expect("command secrets lock")
             .remove(id);
     }
+    /// The bundle for one command of the daemon's worker.
     pub fn scoped(&self, secrets: Option<Arc<CommandSecrets>>) -> Self {
         Self {
             current: secrets,
+            for_worker_command: true,
             ..self.clone()
         }
     }
     pub fn current(&self) -> Option<Arc<CommandSecrets>> {
         self.current.clone()
+    }
+    /// Whether this is the bundle of a command of the daemon's worker, which
+    /// runs with the daemon's own environment.
+    pub fn for_worker_command(&self) -> bool {
+        self.for_worker_command
     }
 
     // ── Session Git credentials ──────────────────────────────────────────

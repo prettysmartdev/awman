@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::data::fs::hash::sha256_hex;
 
-const GIT_REFS: &str = "git-refs";
-const GIT_REFS_VERSION: &str = "1";
+/// How the IDs of `git-refs` begin.
+pub const GIT_REFS: &str = "git-refs.1";
 const REF_ROOT: &str = "refs/awman/snapshots";
 
 /// `daemon.features.worker.snapshotMethod`: how new snapshots are stored. An ID
@@ -21,15 +21,19 @@ pub enum SnapshotMethodName {
 }
 
 impl SnapshotMethodName {
-    /// The methods whose IDs this awman can use.
-    pub const READABLE: &[Self] = &[Self::GitRefs];
+    /// What the IDs of its snapshots begin with: the method and its version.
+    pub fn id_prefix(self) -> &'static str {
+        match self {
+            Self::GitRefs => GIT_REFS,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SnapshotIdError {
     #[error("the snapshot ID is not valid")]
     Invalid,
-    /// A well-formed ID of a method, or a version of one, unknown to this awman.
+    /// An ID of a method, or a version of one, that this awman doesn't have.
     #[error("snapshot method '{method}' is not available in this awman")]
     UnknownMethod { method: String },
 }
@@ -48,10 +52,12 @@ impl SnapshotKey {
     }
 }
 
-/// `git-refs.1.<hash of key>.<epoch>-<number>-<commit>`: all that another
-/// machine needs to find the snapshot and to verify it.
+/// `<method>.<version>.<hash of key>.<epoch>-<number>-<commit>`: all that
+/// another machine needs to find the snapshot and to verify it. Whether this
+/// awman has the method is for the owner of the methods to say.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SnapshotId {
+    method: String,
     key: SnapshotKey,
     epoch: u64,
     number: u64,
@@ -59,6 +65,7 @@ pub struct SnapshotId {
 }
 
 impl SnapshotId {
+    /// An ID of `git-refs`.
     pub fn new(
         key: SnapshotKey,
         epoch: u64,
@@ -69,6 +76,7 @@ impl SnapshotId {
             return Err(SnapshotIdError::Invalid);
         }
         Ok(Self {
+            method: GIT_REFS.into(),
             key,
             epoch,
             number,
@@ -94,6 +102,12 @@ impl SnapshotId {
         Ok(id)
     }
 
+    /// The same snapshot, as `method` names it: `<method>.<version>`.
+    pub fn of_method(self, method: &str) -> Self {
+        let method = method.into();
+        Self { method, ..self }
+    }
+
     /// The snapshot that a ref of the remote holds, if awman named that ref.
     pub fn from_ref(reference: &str) -> Option<Self> {
         let (key, name) = reference
@@ -111,6 +125,10 @@ impl SnapshotId {
         format!("{}-{}-{}", self.epoch, self.number, self.commit)
     }
 
+    /// The method that made it, with its version.
+    pub fn method(&self) -> &str {
+        &self.method
+    }
     pub fn key(&self) -> &SnapshotKey {
         &self.key
     }
@@ -134,12 +152,7 @@ impl SnapshotId {
 
 impl fmt::Display for SnapshotId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{GIT_REFS}.{GIT_REFS_VERSION}.{}.{}",
-            self.key.0,
-            self.name()
-        )
+        write!(f, "{}.{}.{}", self.method, self.key.0, self.name())
     }
 }
 
@@ -160,13 +173,17 @@ impl FromStr for SnapshotId {
         if !named || !versioned || rest.is_empty() {
             return Err(SnapshotIdError::Invalid);
         }
-        if (method, version) != (GIT_REFS, GIT_REFS_VERSION) {
-            return Err(SnapshotIdError::UnknownMethod {
-                method: format!("{method}.{version}"),
-            });
+        let method = format!("{method}.{version}");
+        let id = rest
+            .split_once('.')
+            .ok_or(SnapshotIdError::Invalid)
+            .and_then(|(key, name)| Self::from_parts(key, name));
+        match id {
+            Ok(id) => Ok(id.of_method(&method)),
+            Err(error) if method == GIT_REFS => Err(error),
+            // Its IDs may look different.
+            Err(_) => Err(SnapshotIdError::UnknownMethod { method }),
         }
-        let (key, name) = rest.split_once('.').ok_or(SnapshotIdError::Invalid)?;
-        Self::from_parts(key, name)
     }
 }
 
@@ -290,6 +307,17 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// Also one that this awman doesn't have: its sessions may name it.
+    #[test]
+    fn an_id_keeps_the_method_that_made_it() {
+        let made = id(12, 3).of_method("s3.1");
+        let text = id(12, 3).to_string().replace("git-refs.1", "s3.1");
+        assert_eq!((made.to_string(), text.parse()), (text, Ok(made.clone())));
+        assert_eq!(made.method(), "s3.1");
+        assert_ne!(made, id(12, 3));
+        assert!(id(12, 2).may_remove(12, Some(&made)));
     }
 
     #[test]

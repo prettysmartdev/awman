@@ -93,11 +93,21 @@ impl AgentRuntimeEngine for ChangedImage {
     fn list_running_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError> {
         self.inner.list_running_with_name_prefix(prefix)
     }
+    fn list_all_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        self.inner.list_all_with_name_prefix(prefix)
+    }
+    fn list_all_with_label(&self, key: &str, value: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        self.inner.list_all_with_label(key, value)
+    }
     fn stats(&self, handle: &AgentHandle) -> Result<AgentStats, EngineError> {
         self.inner.stats(handle)
     }
-    fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
-        self.inner.stop(handle)
+    fn stop(
+        &self,
+        handle: &AgentHandle,
+        request: &awman::engine::agent_runtime::StopRequest,
+    ) -> Result<awman::engine::agent_runtime::StopOutcome, EngineError> {
+        self.inner.stop(handle, request)
     }
     fn attach(&self, handle: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
         self.inner.attach(handle)

@@ -13,9 +13,34 @@ use super::credential::SecretString;
 /// A live stream's held-back bytes, as registered with its set.
 type StreamBuffer = Weak<Mutex<Vec<u8>>>;
 
+/// What must outlive this process about a run's set: a durable record of
+/// which values it holds, without the values (see
+/// [`redaction_proof`](super::redaction_proof)).
+pub trait RedactionLedger: Send + Sync {
+    /// Record `values` durably before the set protects any output with them.
+    /// A ledger that cannot do so voids itself, so that nothing can be proven
+    /// from it. `Err` means that it could do neither.
+    fn record(&self, values: &[SecretString]) -> Result<(), LedgerLost>;
+    /// The set no longer holds its values: nothing may be proven from now on.
+    fn void(&self) -> Result<(), LedgerLost>;
+}
+
+/// The ledger on disk may still claim to be complete although it is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerLost;
+
+/// The values as they were registered, without their encoded forms.
+#[derive(Default)]
+struct Originals {
+    values: Vec<SecretString>,
+    ledger: Option<Arc<dyn RedactionLedger>>,
+}
+
 #[derive(Clone, Default)]
 pub struct RedactionSet {
     inner: Arc<RwLock<Vec<SecretString>>>,
+    /// Locked after `inner` where both are needed, never the other way round.
+    originals: Arc<Mutex<Originals>>,
     retired: Arc<std::sync::atomic::AtomicBool>,
     /// Held-back plaintext of every live [`RedactionStream`] on this set, so
     /// retirement scrubs it at once rather than on the stream's next use.
@@ -37,9 +62,18 @@ impl RedactionSet {
     /// are ignored. Kept sorted longest-first so a secret that contains
     /// another is replaced whole.
     pub fn add(&self, secret: SecretString) {
-        if secret.expose().chars().count() < Self::MIN_LEN {
+        if secret.expose().chars().count() < Self::MIN_LEN || self.is_retired() {
             return;
         }
+        if self.enroll(std::slice::from_ref(&secret)).is_err() {
+            self.clear();
+            return;
+        }
+        self.protect(secret);
+    }
+
+    /// Protect output with `secret` and its encoded forms.
+    fn protect(&self, secret: SecretString) {
         // Output events are line-oriented. Also protect complete lines of a
         // multiline value; arbitrary fragments across separate events are not
         // buffered, since doing so would delay publication indefinitely.
@@ -94,6 +128,7 @@ impl RedactionSet {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             secrets.clear();
             drop(secrets);
+            self.forget_originals();
             self.scrub_streams();
             return;
         }
@@ -107,9 +142,13 @@ impl RedactionSet {
         &self,
         values: impl IntoIterator<Item = SecretString>,
     ) -> Result<(), &'static str> {
+        let values: Vec<SecretString> = values
+            .into_iter()
+            .filter(|value| value.expose().chars().count() >= Self::MIN_LEN)
+            .collect();
         let incoming = Self::new();
-        for value in values {
-            incoming.add(value);
+        for value in &values {
+            incoming.add(value.clone());
         }
         if incoming.is_retired() || self.is_retired() {
             return Err("output_incomplete");
@@ -130,6 +169,11 @@ impl RedactionSet {
             .map(|s| s.expose().len())
             .sum::<usize>();
         if size > Self::MAX_BYTES {
+            return Err("output_incomplete");
+        }
+        if self.enroll(&values).is_err() {
+            drop(retained);
+            self.clear();
             return Err("output_incomplete");
         }
         retained.extend(additions);
@@ -222,11 +266,72 @@ impl RedactionSet {
             .inner
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|s| SecretString::new(s.expose().to_owned()))
-            .collect();
-        for value in values {
+            .clone();
+        let originals = other.originals().values.clone();
+        for value in originals {
             self.add(value);
+        }
+        for value in values {
+            if !self.is_retired() {
+                self.protect(value);
+            }
+        }
+    }
+
+    fn originals(&self) -> std::sync::MutexGuard<'_, Originals> {
+        self.originals.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Remember `values` as registered, in the ledger first. A value that is
+    /// already protected as another one's encoded form is still recorded:
+    /// what is proven must not depend on the order of registration.
+    fn enroll(&self, values: &[SecretString]) -> Result<(), LedgerLost> {
+        let mut originals = self.originals();
+        let mut new: Vec<SecretString> = Vec::new();
+        for value in values {
+            let known = |held: &SecretString| held.expose() == value.expose();
+            if !originals.values.iter().any(known) && !new.iter().any(known) {
+                new.push(value.clone());
+            }
+        }
+        if new.is_empty() {
+            return Ok(());
+        }
+        if let Some(ledger) = &originals.ledger {
+            ledger.record(&new)?;
+        }
+        originals.values.extend(new);
+        Ok(())
+    }
+
+    /// Record every value this set holds, and from now on every value it is
+    /// given before it takes effect. Replaces an earlier ledger.
+    pub fn track(&self, ledger: Arc<dyn RedactionLedger>) -> Result<(), LedgerLost> {
+        let mut originals = self.originals();
+        if self.is_retired() {
+            return ledger.void();
+        }
+        ledger.record(&originals.values)?;
+        originals.ledger = Some(ledger);
+        Ok(())
+    }
+
+    /// Digest every value as it was registered. The values stay in the set.
+    pub(super) fn digests(&self, digest: impl Fn(&[u8]) -> String) -> Vec<(SecretString, String)> {
+        self.originals()
+            .values
+            .iter()
+            .map(|value| (value.clone(), digest(value.expose().as_bytes())))
+            .collect()
+    }
+
+    fn forget_originals(&self) {
+        let mut originals = self.originals();
+        originals.values.clear();
+        if let Some(ledger) = originals.ledger.take() {
+            if ledger.void().is_err() {
+                tracing::error!("the record of a retired redaction set could not be removed");
+            }
         }
     }
 
@@ -238,6 +343,7 @@ impl RedactionSet {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.forget_originals();
         self.scrub_streams();
     }
 

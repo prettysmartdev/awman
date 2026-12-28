@@ -99,10 +99,11 @@ async fn until(host: &Host, path: &str, field: &str, wanted: &str) -> Value {
     .await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_next_start_runs_the_teardown_a_cancel_skipped_beside_a_live_agent() {
-    let mut host = Host::start(
-        "daemon::cancel_cleanup::the_next_start_runs_the_teardown_a_cancel_skipped_beside_a_live_agent",
+/// A workflow cancelled beside an agent that can't be stopped, its session
+/// asked to close. Returns the session's path.
+async fn cancelled_beside_a_live_agent(id: &'static str) -> (Host, String) {
+    let host = Host::start(
+        id,
         Options {
             pull: false,
             push_sessions: true,
@@ -133,7 +134,8 @@ async fn the_next_start_runs_the_teardown_a_cancel_skipped_beside_a_live_agent()
 
     refuse_stops(&host.docker);
     post(&host, &format!("{command}/cancel"), json!({})).await;
-    until(&host, &command, "status", "cancelled").await;
+    let cancelled = until(&host, &command, "status", "cancelled").await;
+    assert_eq!(cancelled["cleanup_status"], "pending", "{cancelled}");
     assert_eq!(teardowns(&host.docker), 0, "teardown ran beside the agent");
     assert_eq!(recipes(host.s.root()).len(), 1);
     // The session stays until the kept teardown has used its workspace.
@@ -142,13 +144,81 @@ async fn the_next_start_runs_the_teardown_a_cancel_skipped_beside_a_live_agent()
         .request("DELETE", &session_path, Some(&host.key), None, None)
         .await;
     assert_eq!(closing["status"], "closing", "{closing}");
+    (host, session_path)
+}
 
-    recover(&host.docker);
-    restart(&mut host).await;
-    until(&host, &session_path, "status", "closed").await;
+async fn teardown_ran_and_the_session_closed(host: Host, session_path: &str) {
+    until(&host, session_path, "status", "closed").await;
     assert_eq!(teardowns(&host.docker), 1);
     assert_eq!(recipes(host.s.root()), Vec::<PathBuf>::new());
     host.finish(|_, _| {}).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_teardown_a_cancel_skipped_runs_once_its_agent_is_gone() {
+    let (host, session_path) = cancelled_beside_a_live_agent(
+        "daemon::cancel_cleanup::the_teardown_a_cancel_skipped_runs_once_its_agent_is_gone",
+    )
+    .await;
+    recover(&host.docker);
+    teardown_ran_and_the_session_closed(host, &session_path).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_start_runs_the_teardown_a_cancel_skipped_beside_a_live_agent() {
+    let (mut host, session_path) = cancelled_beside_a_live_agent(
+        "daemon::cancel_cleanup::the_next_start_runs_the_teardown_a_cancel_skipped_beside_a_live_agent",
+    )
+    .await;
+    restart(&mut host).await;
+    assert_eq!(teardowns(&host.docker), 0, "teardown ran beside the agent");
+    recover(&host.docker);
+    teardown_ran_and_the_session_closed(host, &session_path).await;
+}
+
+/// Turn the worker feature off or on in the running daemon.
+async fn switch_worker(host: &Host, enabled: bool) {
+    let env = crate::support::env_snapshot(&host.s);
+    let file = awman::data::config::file::global_config_path(&env).unwrap();
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    config["daemon"]["features"]["worker"]["enabled"] = json!(enabled);
+    std::fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+    let owner = host.api().serve_owner_on_private_address(&host.s).await;
+    let (code, body) = host
+        .api()
+        .request_at(
+            &owner.base,
+            "POST",
+            "/v1/config/reload",
+            None,
+            None,
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    let wanted = if enabled { "on" } else { "off" };
+    wait_for_async("the worker switched", Duration::from_secs(20), || async {
+        let (_, status) = host
+            .api()
+            .request_at(&owner.base, "GET", "/v1/status", None, None, None)
+            .await;
+        (status["features"]["worker"]["state"] == wanted).then_some(())
+    })
+    .await;
+    owner.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_of_the_worker_keeps_the_skipped_teardown_waiting() {
+    let (host, session_path) = cancelled_beside_a_live_agent(
+        "daemon::cancel_cleanup::a_restart_of_the_worker_keeps_the_skipped_teardown_waiting",
+    )
+    .await;
+    switch_worker(&host, false).await;
+    switch_worker(&host, true).await;
+    assert_eq!(teardowns(&host.docker), 0, "teardown ran beside the agent");
+    recover(&host.docker);
+    teardown_ran_and_the_session_closed(host, &session_path).await;
 }
 
 /// Claim a lease and cancel it while its agent runs, as its owner through the

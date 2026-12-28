@@ -22,6 +22,9 @@ impl Command for ExecWorkflowCommand {
         if let Some(answers) = &self.preset_answers {
             frontend.configure_preset_answers(answers)?;
         }
+        if frontend.continues_own_worktree() {
+            self.flags.on_existing_worktree = None;
+        }
         let collected = self.session.collected_overlays_from(
             LaunchPolicy::parse_overlay_flags(&self.flags.overlay)?,
             self.flags.overlay_source,

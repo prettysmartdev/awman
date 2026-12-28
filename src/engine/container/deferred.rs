@@ -6,7 +6,9 @@ use crate::data::oci_identity::ImageIdentity;
 use crate::data::session::{AgentHandle, Session};
 use crate::engine::agent_runtime::background::ExecOutput;
 use crate::engine::agent_runtime::execution::{AgentDetail, AgentInstance, AgentStats};
-use crate::engine::agent_runtime::{Capabilities, ImageImportRequest, ImportedImage};
+use crate::engine::agent_runtime::{
+    Capabilities, ImageImportRequest, ImportedImage, StopOutcome, StopRequest,
+};
 use crate::engine::container::options::ResolvedContainerOptions;
 use crate::engine::container::runtime::ContainerImageInfo;
 use crate::engine::error::EngineError;
@@ -55,6 +57,9 @@ impl ContainerBackend for DeferredBackend {
     }
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
         self.get()?.project_runtime_endpoint()
+    }
+    fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError> {
+        self.get()?.host_access_address()
     }
     fn inspect_image(
         &self,
@@ -119,6 +124,12 @@ impl ContainerBackend for DeferredBackend {
     fn list_running_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError> {
         self.get()?.list_running_with_name_prefix(prefix)
     }
+    fn list_all_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        self.get()?.list_all_with_name_prefix(prefix)
+    }
+    fn list_all_with_label(&self, key: &str, value: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        self.get()?.list_all_with_label(key, value)
+    }
     fn list_stopped(&self) -> Result<Vec<AgentHandle>, EngineError> {
         self.get()?.list_stopped()
     }
@@ -135,8 +146,12 @@ impl ContainerBackend for DeferredBackend {
     ) -> Result<Option<String>, EngineError> {
         self.get()?.resource_label(handle, key)
     }
-    fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
-        self.get()?.stop(handle)
+    fn stop(
+        &self,
+        handle: &AgentHandle,
+        request: &StopRequest,
+    ) -> Result<StopOutcome, EngineError> {
+        self.get()?.stop(handle, request)
     }
     fn remove_agent_checked(
         &self,

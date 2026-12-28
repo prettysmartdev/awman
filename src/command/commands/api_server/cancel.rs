@@ -17,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::command::error::CommandError;
 use crate::data::api_lifecycle_store::CommandLifecycleStore;
-use crate::data::command_status::CommandStatus;
+use crate::data::command_cleanups::{CleanupReason, CommandCleanupStore};
+use crate::data::command_status::{CancelReason, CancelRequest, CommandStatus};
 use crate::data::fs::api_db::{CommandRecord, SqliteSessionStore};
 
 /// In-process map from an id (command id, or session id for setups) to the
@@ -26,6 +27,27 @@ use crate::data::fs::api_db::{CommandRecord, SqliteSessionStore};
 #[derive(Default)]
 pub struct TokenRegistry {
     tokens: Mutex<HashMap<String, CancellationToken>>,
+    /// Commands whose own code runs in this process, even if the task that
+    /// waited for it is gone: it can still launch a container.
+    running: Mutex<HashMap<String, usize>>,
+}
+
+/// Held by a command's code while it runs.
+pub struct RunningCommand {
+    registry: Arc<TokenRegistry>,
+    id: String,
+}
+
+impl Drop for RunningCommand {
+    fn drop(&mut self) {
+        let mut running = self.registry.lock_running();
+        if let Some(count) = running.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                running.remove(&self.id);
+            }
+        }
+    }
 }
 
 impl TokenRegistry {
@@ -35,6 +57,24 @@ impl TokenRegistry {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, CancellationToken>> {
         self.tokens.lock().expect("token registry lock poisoned")
+    }
+
+    fn lock_running(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.running.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Note that the code of command `id` runs until the value is dropped.
+    pub fn enter(self: &Arc<Self>, id: &str) -> RunningCommand {
+        *self.lock_running().entry(id.to_string()).or_default() += 1;
+        RunningCommand {
+            registry: self.clone(),
+            id: id.to_string(),
+        }
+    }
+
+    /// Whether something in this process owns command `id` or still runs it.
+    pub fn is_owned(&self, id: &str) -> bool {
+        self.is_registered(id) || self.lock_running().contains_key(id)
     }
 
     /// Create (or return the existing) token for `id`.
@@ -218,20 +258,23 @@ impl CommandCanceller {
                 .expect("validated persisted resource id"),
             &now,
         )?;
-        let requested_at = self
+        let request = self
             .lifecycle
-            .cancel_requested_at(
+            .cancel_request(
                 &crate::data::ids::CommandId::parse(command_id)
                     .expect("validated persisted resource id"),
             )?
-            .unwrap_or(now.clone());
+            .unwrap_or(CancelRequest {
+                requested_at: now.clone(),
+                reason: CancelReason::Requested,
+            });
         let owned = self.commands.cancel_or(command_id, || {
+            let id = crate::data::ids::CommandId::parse(command_id).expect("validated command id");
+            // Nobody stopped its containers, and once it has ended no
+            // recovery looks for them.
+            CommandCleanupStore::new(self.store.clone()).insert(&id, CleanupReason::Restart)?;
             if !self.finalize_from_sidecar(command_id)? {
-                self.lifecycle.cancel_if_running(
-                    &crate::data::ids::CommandId::parse(command_id).expect("validated command id"),
-                    &now,
-                    &requested_at,
-                )?;
+                self.lifecycle.cancel_if_running(&id, &now, &request)?;
             }
             Ok::<(), CommandError>(())
         })?;
@@ -251,7 +294,7 @@ impl CommandCanceller {
         Ok(CancelOutcome::Stopping {
             command_id: record.id,
             session_id: record.session_id,
-            requested_at,
+            requested_at: request.requested_at,
         })
     }
 

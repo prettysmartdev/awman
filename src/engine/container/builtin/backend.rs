@@ -22,7 +22,8 @@ use crate::{
         agent_runtime::{
             background::ExecOutput,
             execution::{default_detail, AgentDetail, AgentInstance, AgentOwner, AgentStats},
-            Capabilities, ImageAcquisition, ImageImportRequest, ImportedImage,
+            Capabilities, ImageAcquisition, ImageImportRequest, ImportedImage, StopOutcome,
+            StopRequest,
         },
         container::{
             agent_argv::AgentArgv,
@@ -45,6 +46,9 @@ static CAPABILITIES: Capabilities = Capabilities {
     image_acquisition: ImageAcquisition::Import,
     per_launch_vm_settings: true,
 };
+/// How long an explicitly stopped guest gets to shut down before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
 pub struct BuiltinBackend {
     pub driver: Arc<dyn SandboxDriver>,
     pub paths: BuiltinPaths,
@@ -456,6 +460,49 @@ impl BuiltinBackend {
         Ok(())
     }
 }
+/// Stop the sandbox `handle` names and delete it. `NotConfirmed` when the
+/// runtime failed to; an error when it is not that agent any more.
+fn stop_and_remove(
+    driver: &dyn SandboxDriver,
+    paths: &BuiltinPaths,
+    handle: &AgentHandle,
+    grace: Duration,
+) -> Result<StopOutcome, EngineError> {
+    // An explicit, user-initiated stop may target an agent launched by any
+    // awman process (as `docker stop` can). The protocol label and the
+    // handle generation (creation time + name) protect against stopping a
+    // replacement that reused the name; the launch-scoped owner token is
+    // only required for automatic cleanup paths (cancel, finish, stuck).
+    let current = match driver.get(&handle.id) {
+        Ok(current) => current,
+        Err(EngineError::AgentNotFound { .. }) => return Ok(StopOutcome::Gone),
+        Err(error) => {
+            return Ok(StopOutcome::NotConfirmed {
+                reason: error.to_string(),
+            })
+        }
+    };
+    naming::check_protocol(&current.labels)?;
+    if current.handle.started_at != handle.started_at || current.handle.name != handle.name {
+        return Err(EngineError::BuiltinAgentReplaced {
+            name: handle.name.clone(),
+        });
+    }
+    let owner = current
+        .labels
+        .get(naming::LABEL_OWNER)
+        .ok_or_else(|| EngineError::Other("builtin sandbox has no owner label".into()))?;
+    Ok(match driver.finish_owned(&handle.id, owner, grace, true) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(paths.attach(&handle.id, owner));
+            StopOutcome::Gone
+        }
+        Err(error) => StopOutcome::NotConfirmed {
+            reason: error.to_string(),
+        },
+    })
+}
+
 impl ContainerBackend for BuiltinBackend {
     fn project_resources_present(
         &self,
@@ -471,6 +518,11 @@ impl ContainerBackend for BuiltinBackend {
             .any(|sandbox| sandbox.labels.get("awman.project") == Some(&project)))
     }
 
+    /// The host-side network stack connects a guest's flow to the host alias
+    /// to the host's own loopback.
+    fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError> {
+        Ok(Some(std::net::Ipv4Addr::LOCALHOST.into()))
+    }
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
         use std::os::unix::fs::MetadataExt;
         let root = self
@@ -650,6 +702,16 @@ impl ContainerBackend for BuiltinBackend {
             .map(|s| s.handle)
             .collect())
     }
+    fn list_all_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        let mut all = self.driver.list()?;
+        all.retain(|s| s.handle.name.starts_with(prefix));
+        Ok(all.into_iter().map(|s| s.handle).collect())
+    }
+    fn list_all_with_label(&self, key: &str, value: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        let mut all = self.driver.list()?;
+        all.retain(|s| s.labels.get(key).is_some_and(|label| label == value));
+        Ok(all.into_iter().map(|s| s.handle).collect())
+    }
     fn list_stopped(&self) -> Result<Vec<AgentHandle>, EngineError> {
         Ok(self
             .driver
@@ -711,29 +773,36 @@ impl ContainerBackend for BuiltinBackend {
         .collect();
         Ok(detail)
     }
-    fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
-        // An explicit, user-initiated stop may target an agent launched by any
-        // awman process (as `docker stop` can). The protocol label and the
-        // handle generation (creation time + name) protect against stopping a
-        // replacement that reused the name; the launch-scoped owner token is
-        // only required for automatic cleanup paths (cancel, finish, stuck).
-        let current = match self.driver.get(&handle.id) {
-            Ok(current) => current,
-            Err(EngineError::AgentNotFound { .. }) => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        naming::check_protocol(&current.labels)?;
-        if current.handle.started_at != handle.started_at || current.handle.name != handle.name {
-            return Err(EngineError::BuiltinAgentReplaced {
-                name: handle.name.clone(),
+    fn stop(
+        &self,
+        handle: &AgentHandle,
+        request: &StopRequest,
+    ) -> Result<StopOutcome, EngineError> {
+        // The driver's calls have no deadline of their own, so they run on a
+        // thread that is left behind, still stopping, when the request ends.
+        let window = request.begin(STOP_GRACE);
+        let (driver, paths, handle) = (self.driver.clone(), self.paths.clone(), handle.clone());
+        super::blocking::BlockingOperation::run(move || {
+            let Some(limit) = window.limit(Duration::MAX) else {
+                return Ok(StopOutcome::NotConfirmed {
+                    reason: "the stop's deadline was reached".into(),
+                });
+            };
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let _ = tx.send(stop_and_remove(
+                    driver.as_ref(),
+                    &paths,
+                    &handle,
+                    window.grace(),
+                ));
             });
-        }
-        let owner = current
-            .labels
-            .get(naming::LABEL_OWNER)
-            .ok_or_else(|| EngineError::Other("builtin sandbox has no owner label".into()))?;
-        self.driver
-            .stop_owned(&handle.id, owner, Duration::from_secs(2))
+            rx.recv_timeout(limit).unwrap_or_else(|_| {
+                Ok(StopOutcome::NotConfirmed {
+                    reason: "the builtin runtime did not finish the stop in time".into(),
+                })
+            })
+        })
     }
     fn remove_agent_checked(
         &self,
@@ -1169,7 +1238,16 @@ impl ContainerBackend for BuiltinBackend {
         })
     }
     fn stop_and_remove(&self, id: &str) -> Result<(), EngineError> {
-        let current = self.owned(id)?;
+        let current = match self.owned(id) {
+            // An explicit stop may have removed it already.
+            Err(EngineError::AgentNotFound { .. }) => {
+                if let Ok(mut env) = self.background_env.lock() {
+                    env.remove(id);
+                }
+                return Ok(());
+            }
+            current => current?,
+        };
         self.driver.finish_owned(
             id,
             &current.labels[naming::LABEL_OWNER],

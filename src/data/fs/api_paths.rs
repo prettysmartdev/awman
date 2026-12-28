@@ -408,6 +408,19 @@ impl ApiPaths {
         }
     }
 
+    /// Rename a terminal sidecar that is of no use, so that no later start
+    /// reads it, and return its new path.
+    pub fn set_command_completion_aside(
+        &self,
+        session_id: &str,
+        command_id: &str,
+    ) -> Result<PathBuf, DataError> {
+        let path = self.command_completion_path(session_id, command_id);
+        let aside = path.with_extension("json.unreadable");
+        std::fs::rename(&path, &aside).map_err(|e| DataError::io(&path, e))?;
+        Ok(aside)
+    }
+
     /// Remove a command's terminal sidecar; absent is success.
     pub fn remove_command_completion(
         &self,

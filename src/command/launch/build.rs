@@ -197,6 +197,11 @@ pub(crate) async fn build_workflow_agent(
             crate::engine::auth::CredentialDelivery::File(_)
         )
         && !credentials::provider_env(&request.session, &agent, &request.run_opts);
+    if let Some(monitor) = &engines.credential_monitor {
+        // The launch options only name guest paths, and the host ping refuses
+        // to run when none of the checkouts it must avoid exists.
+        monitor.add_checkout_roots(credentials::ping_excluded_roots(&request.session, None));
+    }
     let staged = Arc::new(std::sync::OnceLock::new());
     let capture = staged.clone();
     let (instance, facts) = build_unreported::<EngineError, _>(

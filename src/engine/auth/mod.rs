@@ -22,6 +22,7 @@ pub mod github_token;
 pub mod host_secret_command;
 pub mod keychain;
 pub mod redaction;
+pub mod redaction_proof;
 pub mod tls;
 
 pub use api_keys::{ApiKeyStore, KeyVerdict};
@@ -382,6 +383,26 @@ impl AuthEngine {
         let definition =
             crate::engine::agent::registry::AgentRegistry::resolve_for_session(session, agent)?;
         self.resolve_agent_auth_for(session, agent, &definition)
+    }
+
+    /// The secret values that a launch of `agent` would deliver now, in
+    /// whichever way it delivers them. For proving which values an earlier
+    /// run was given, never for a launch.
+    pub(crate) fn credential_values(
+        &self,
+        session: &Session,
+        agent: &AgentName,
+        definition: &crate::engine::agent::ResolvedAgent,
+    ) -> Result<Vec<credential::SecretString>, EngineError> {
+        let mut credentials = self.resolve_agent_auth_for(session, agent, definition)?;
+        if matches!(credentials.delivery, CredentialDelivery::File(_)) {
+            credentials = self.refreshable_env_credentials(agent)?;
+        }
+        Ok(credentials
+            .env_vars
+            .into_iter()
+            .map(|(_, value)| credential::SecretString::new(value))
+            .collect())
     }
 
     /// Resolve credentials for the definition the launch admitted.

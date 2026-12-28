@@ -31,6 +31,7 @@ pub mod overlay_paths;
 pub mod panic_log;
 pub mod path_guard;
 pub mod private_files;
+pub mod redaction_key;
 pub mod remote_slug;
 pub mod repo_file;
 pub mod repo_tree;
