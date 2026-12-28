@@ -26,7 +26,7 @@ const JOURNEY: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../tests/fixtures/aw/journey"
 );
-const COMPONENTS: [&str; 12] = [
+const COMPONENTS: [&str; 13] = [
     "driver-default",
     "input-stdin",
     "context-basic",
@@ -39,6 +39,7 @@ const COMPONENTS: [&str; 12] = [
     "tools-manifest",
     "tools-shell",
     "skills",
+    "journal",
 ];
 /// The first turn compiles nothing (the image's cache is warm) but may boot.
 const TURN: Duration = Duration::from_secs(60);

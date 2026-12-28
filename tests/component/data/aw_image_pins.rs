@@ -7,7 +7,7 @@ use crate::support;
 use awman::data::templates::agent_dockerfile_for;
 use awman_test_support::TestSandbox;
 
-const COMPONENTS: [&str; 12] = [
+const COMPONENTS: [&str; 13] = [
     "driver_default",
     "input_stdin",
     "context_basic",
@@ -20,6 +20,7 @@ const COMPONENTS: [&str; 12] = [
     "tools_manifest",
     "tools_shell",
     "skills",
+    "journal",
 ];
 
 fn template() -> &'static str {
