@@ -164,7 +164,7 @@ async fn a_container_that_ignores_sigterm_is_gone_two_seconds_after_its_lease() 
         assert_eq!(done.unwrap(), 1, "{text}");
     };
     // The real workers leave a command of a session that is not ready alone.
-    sql("UPDATE sessions SET setup_status = 'pending'");
+    sql("UPDATE sessions SET setup_status = 'cloning_repository'");
     let lease = |ttl_ms: u64| LeaseRequest {
         owner: "owner".into(),
         epoch: 1.into(),
