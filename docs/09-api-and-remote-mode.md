@@ -1115,7 +1115,7 @@ Setup (cloning, for a remote session, then the same checks and image preparation
 { "session_type": "local", "workdir": "/home/user/my-project", "agents": ["codex", "opencode"] }
 ```
 
-Setup then prepares exactly these agents, and does not look at the default agent's image. If the image of any of them can't be prepared, setup fails. The field works for both session types and in the `session` part of [`POST /v1/worker/runs`](#one-shot-runs), and the session's record shows it as it was sent. It doesn't choose the agent of a command: use `--agent` for that.
+Setup then prepares exactly these agents, and does not look at the default agent's image. `agents` has no capability name: a daemon that predates it ignores the field and prepares the default agent's image. If the image of any of them can't be prepared, setup fails. The field works for both session types and in the `session` part of [`POST /v1/worker/runs`](#one-shot-runs), and the session's record shows it as it was sent. It doesn't choose the agent of a command: use `--agent` for that.
 
 | Request | Answer |
 |---------|--------|
@@ -1983,7 +1983,9 @@ these commands.
 Only the Docker or Apple Containers endpoint that ran the command can confirm
 this. If you started awman with another one, for example with a different
 `DOCKER_HOST`, the session stays blocked until awman runs with the first one
-again. awman's log names both.
+again. awman's log names both. If that endpoint no longer exists as it was, for
+example because Docker was reset between the crash and the restart, the session
+stays blocked; there is no command to release it yet, so create a new session.
 
 A workflow that is queued again continues in the [worktree](#existing-worktrees)
 it made itself and from its saved steps; steps that had finished are not run a

@@ -1286,8 +1286,9 @@ by itself once the container is gone, unless a cancelled run may still create it
 container. A profile
 used by a live command is never taken over by `close` — cancel that command instead.
 `awman agents profile delete NAME --agent AGENT --yes` removes an inactive profile and
-its history; two simultaneous commands on one profile name get `settings_profile_busy`
-(HTTP 409) rather than sharing it.
+its history. Two commands never share one profile name: the second waits up to a
+second for a command that only looks at the profile, and otherwise gets
+`settings_profile_busy` (HTTP 409).
 
 
 ### Control credential refresh (`agents.auth.refresh.*`)

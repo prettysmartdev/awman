@@ -1712,7 +1712,8 @@ value from the start can no longer be resolved after a crash, and that conversat
 refused with `credentials_changed`. A run that ends normally is not affected.
 
 The wait for command secrets ends after 24 hours, when a command resumes the
-conversation with different secrets, or with `agents profile close`. The waiting history
+conversation with different secrets, when the agent's login on the host has been
+renewed in the meantime, or with `agents profile close`. The waiting history
 is then deleted, and the conversation is refused with `credentials_changed`. A resume
 without any secret is refused with the same code, but the history keeps waiting. Until
 then other commands can use the profile for other conversations. At most 16 histories
