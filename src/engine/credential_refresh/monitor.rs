@@ -229,10 +229,30 @@ impl CredentialRefreshMonitor {
         agent: &AgentName,
         timeout: Duration,
     ) -> RefreshOutcome {
+        self.refresh_bounded(agent, timeout, None).await
+    }
+
+    /// Trigger (d) only. A rejected token can have a future expiry. If a
+    /// concurrent session already replaced it, just reconcile that change.
+    pub(crate) async fn recover_rejected(
+        self: &Arc<Self>,
+        agent: &AgentName,
+        timeout: Duration,
+        rejected: CredentialFingerprint,
+    ) -> RefreshOutcome {
+        self.refresh_bounded(agent, timeout, Some(rejected)).await
+    }
+
+    async fn refresh_bounded(
+        self: &Arc<Self>,
+        agent: &AgentName,
+        timeout: Duration,
+        rejected: Option<CredentialFingerprint>,
+    ) -> RefreshOutcome {
         let authority = self.ensure_authority(agent, self.binding.clone());
         match tokio::time::timeout(
             timeout,
-            self.refresh_authority(authority, agent, &self.binding),
+            self.refresh_authority(authority, agent, &self.binding, rejected),
         )
         .await
         {
@@ -278,6 +298,28 @@ impl CredentialRefreshMonitor {
         self.registry.len()
     }
 
+    /// Read-only check against the monitor's own source, without a lease
+    /// or a ping. Call on the blocking pool (may consult the keychain).
+    pub(crate) fn credential_state(
+        &self,
+        agent: &AgentName,
+    ) -> Result<(CredentialFingerprint, Option<SystemTime>), CredentialReadError> {
+        let spec = refreshable_spec_for(agent).ok_or(CredentialReadError::Unsupported)?;
+        let snapshot = (spec.read)(&self.binding.source_for(spec))?;
+        Ok((
+            CredentialFingerprint::of(&snapshot),
+            (spec.expiry)(&snapshot),
+        ))
+    }
+
+    /// Observe an existing lease only. Never start a tick or bypass backoff.
+    /// The caller must verify the staged file even after a completed tick.
+    pub(crate) async fn wait_for_first_tick(&self, path: &std::path::Path, timeout: Duration) {
+        if let Some(mut checked) = self.registry.first_tick(path) {
+            let _ = tokio::time::timeout(timeout, checked.wait_for(|done| *done)).await;
+        }
+    }
+
     // ── internals ───────────────────────────────────────────────────────────
 
     fn seed_state(&self, authority: uuid::Uuid, delivery: &RefreshableCredentialDelivery) {
@@ -308,26 +350,24 @@ impl CredentialRefreshMonitor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|generation, _| self.registry.is_live(*generation));
-        let mut sources = Vec::new();
+        let mut sources = HashMap::<_, Vec<_>>::new();
         for lease in self.registry.snapshot() {
-            if !sources.contains(&lease.authority) {
-                sources.push(lease.authority);
-            }
+            sources
+                .entry(lease.authority)
+                .or_default()
+                .push(lease.generation);
         }
-        for authority in sources {
-            if self.in_backoff(authority) {
-                continue;
-            }
+        for (authority, generations) in sources {
             let source = self
                 .sources
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .get(&authority)
                 .cloned();
-            if let Some((agent, binding)) = source {
+            if let Some((agent, binding)) = source.filter(|_| !self.in_backoff(authority)) {
                 if tokio::time::timeout(
                     self.config.tick_interval,
-                    self.refresh_authority(authority, &agent, &binding),
+                    self.refresh_authority(authority, &agent, &binding, None),
                 )
                 .await
                 .is_err()
@@ -342,6 +382,9 @@ impl CredentialRefreshMonitor {
                     );
                 }
             }
+            for generation in generations {
+                self.registry.checked(generation);
+            }
         }
     }
 
@@ -353,6 +396,7 @@ impl CredentialRefreshMonitor {
         authority: uuid::Uuid,
         agent: &AgentName,
         binding: &CredentialBinding,
+        rejected: Option<CredentialFingerprint>,
     ) -> RefreshOutcome {
         // Serialize host-refresh so parallel containers never race the
         // single-use refresh token, and the tick loop never collides with a
@@ -434,11 +478,13 @@ impl CredentialRefreshMonitor {
             None => false,
         };
 
-        // If near expiry, ask the host to rotate and re-read. A host that
+        // If near expiry or rejected by a workflow step, ask the host to rotate and re-read. A host that
         // cannot rotate (asleep, keychain locked, offline, logged out) keeps
         // its last-known-good file — loudly, never silently.
         let mut stale_remediation: Option<String> = None;
-        let snapshot = if near_expiry {
+        let rotate =
+            near_expiry || rejected.is_some_and(|old| old == CredentialFingerprint::of(&snapshot));
+        let snapshot = if rotate {
             let roots = self
                 .checkout_roots
                 .lock()
@@ -519,6 +565,11 @@ impl CredentialRefreshMonitor {
             self.set_last_materialized(authority, fingerprint);
         }
 
+        // A racing host write can supersede a successful ping before our
+        // final read. Never relaunch a rejected or already expired snapshot.
+        if rejected == Some(fingerprint) || expiry_now.is_some_and(|e| e <= SystemTime::now()) {
+            stale_remediation.get_or_insert_with(|| REMEDIATION.into());
+        }
         // A stale host is a failure (drives backoff) but never fatal.
         if let Some(remediation) = stale_remediation {
             let outcome = RefreshOutcome::Stale { remediation };
@@ -537,7 +588,7 @@ impl CredentialRefreshMonitor {
             return outcome;
         }
 
-        let outcome = if leases_written > 0 {
+        let outcome = if leases_written > 0 || rotate || rejected.is_some() {
             RefreshOutcome::Refreshed { leases_written }
         } else {
             let expires_in = expiry_now
@@ -610,7 +661,10 @@ impl CredentialRefreshMonitor {
             // a file a live lease's container may have deleted; that is treated
             // as a dropped-lease race, not repaired (INV-7 defense 3).
             match std::fs::read(&lease.staged_path) {
-                Ok(existing) if existing == file.contents => continue,
+                Ok(existing) if existing == file.contents => {
+                    self.registry.checked(lease.generation);
+                    continue;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     tracing::debug!(
                         container = %lease.container,
@@ -630,7 +684,12 @@ impl CredentialRefreshMonitor {
                 continue;
             }
             match crate::engine::overlay::write_credential_file_atomic(&lease.staged_root, file) {
-                Ok(true) => written += 1,
+                Ok(true) => {
+                    // A concurrent launch may have joined this source after
+                    // the tick's initial snapshot, while the ping was running.
+                    self.registry.checked(lease.generation);
+                    written += 1;
+                }
                 Ok(false) => {
                     tracing::debug!(
                         container = %lease.container,
@@ -719,9 +778,9 @@ fn run_monitor_loop(weak: Weak<CredentialRefreshMonitor>, shared: Arc<RegistrySh
     };
     loop {
         // Park (zero CPU) until at least one lease is live, or shutdown.
-        if !shared.wait_until_active() {
+        let Some(period) = shared.wait_until_active() else {
             break;
-        }
+        };
         let Some(monitor) = weak.upgrade() else {
             break;
         };
@@ -737,7 +796,7 @@ fn run_monitor_loop(weak: Weak<CredentialRefreshMonitor>, shared: Arc<RegistrySh
             tracing::error!("credential refresh: tick panicked; continuing next tick");
         }
         drop(monitor);
-        if shared.sleep_or_shutdown(tick_interval) {
+        if shared.sleep_or_shutdown(tick_interval, period) {
             break;
         }
     }
@@ -821,11 +880,14 @@ impl CredentialRefreshMonitor {
         timeout: Duration,
     ) -> RefreshOutcome {
         let authority = self.ensure_authority(agent, binding.clone());
-        tokio::time::timeout(timeout, self.refresh_authority(authority, agent, &binding))
-            .await
-            .unwrap_or_else(|_| RefreshOutcome::Stale {
-                remediation: REMEDIATION.into(),
-            })
+        tokio::time::timeout(
+            timeout,
+            self.refresh_authority(authority, agent, &binding, None),
+        )
+        .await
+        .unwrap_or_else(|_| RefreshOutcome::Stale {
+            remediation: REMEDIATION.into(),
+        })
     }
 }
 

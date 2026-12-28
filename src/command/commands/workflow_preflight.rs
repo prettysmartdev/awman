@@ -496,6 +496,25 @@ pub(crate) struct OfferedAgents {
     pub section: String,
     pub agents: Vec<String>,
     pub warnings: Vec<String>,
+    models: Option<std::collections::HashMap<String, Vec<String>>>,
+}
+
+impl OfferedAgents {
+    pub(crate) fn exclude(&mut self, agent: &str) {
+        self.agents.retain(|name| !name.eq_ignore_ascii_case(agent));
+        self.section = if self.agents.is_empty() {
+            "(no authenticated agents available for workflow steps)".into()
+        } else if let Some(models) = &mut self.models {
+            models.remove(&agent.to_ascii_lowercase());
+            format_agents_with_models(models)
+        } else {
+            self.agents
+                .iter()
+                .map(|name| format!("  - {name}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+    }
 }
 
 /// The agents offered to a leader, from a configured agent→models map
@@ -512,6 +531,7 @@ pub(crate) fn offered_agents(
 ) -> Result<OfferedAgents, CommandError> {
     let mut warnings = Vec::new();
     let discovery = |warnings| OfferedAgents {
+        models: None,
         section: format_available_agents(available_agents),
         agents: available_agents
             .iter()
@@ -535,6 +555,7 @@ pub(crate) fn offered_agents(
     agents.sort();
     Ok(OfferedAgents {
         section: format_agents_with_models(&effective),
+        models: Some(effective),
         agents,
         warnings,
     })

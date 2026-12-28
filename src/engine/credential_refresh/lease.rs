@@ -47,6 +47,7 @@ impl std::fmt::Debug for SourceSink {
 /// Registry-side record of one live lease. Carries no secret.
 #[derive(Debug, Clone)]
 struct LeaseRecord {
+    first_tick: tokio::sync::watch::Sender<bool>,
     authority: uuid::Uuid,
     sink: Option<SourceSink>,
     redaction: Option<crate::engine::auth::redaction::RedactionSet>,
@@ -61,6 +62,7 @@ struct LeaseRecord {
 struct RegistryInner {
     entries: HashMap<LeaseGeneration, LeaseRecord>,
     next_gen: u64,
+    active_period: u64,
     shutdown: bool,
 }
 
@@ -84,22 +86,22 @@ impl RegistryShared {
     }
 
     /// Block until at least one lease is registered or shutdown is requested.
-    /// Returns `true` while there is work to do, `false` once shutdown.
-    pub(super) fn wait_until_active(&self) -> bool {
+    /// Returns the current active period, or None at shutdown.
+    pub(super) fn wait_until_active(&self) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap();
         while inner.entries.is_empty() && !inner.shutdown {
             inner = self.wake.wait(inner).unwrap();
         }
-        !inner.shutdown
+        (!inner.shutdown).then_some(inner.active_period)
     }
 
-    /// Sleep up to `dur`, returning early if shutdown is requested. Returns
-    /// `true` when shutdown was requested.
-    pub(super) fn sleep_or_shutdown(&self, dur: Duration) -> bool {
+    /// A new active period gets its own first tick even if the previous
+    /// session ended during this sleep. Joining a live group does not poll.
+    pub(super) fn sleep_or_shutdown(&self, dur: Duration, period: u64) -> bool {
         let inner = self.inner.lock().unwrap();
         let (inner, _timed_out) = self
             .wake
-            .wait_timeout_while(inner, dur, |st| !st.shutdown)
+            .wait_timeout_while(inner, dur, |st| !st.shutdown && st.active_period == period)
             .unwrap();
         inner.shutdown
     }
@@ -243,6 +245,7 @@ impl LeaseRegistry {
         inner.entries.insert(
             generation,
             LeaseRecord {
+                first_tick: tokio::sync::watch::channel(false).0,
                 authority,
                 sink,
                 redaction,
@@ -254,6 +257,7 @@ impl LeaseRegistry {
             },
         );
         if was_empty {
+            inner.active_period = generation.as_u64();
             // Wake the parked monitor loop on the empty→non-empty transition.
             self.shared.wake.notify_all();
         }
@@ -264,6 +268,23 @@ impl LeaseRegistry {
             agent: delivery.agent.clone(),
             staged_path: delivery.staged_path.clone(),
             container: container.to_string(),
+        }
+    }
+
+    pub(super) fn first_tick(&self, path: &Path) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let inner = self.shared.inner.lock().unwrap();
+        inner
+            .entries
+            .values()
+            .find(|entry| entry.staged_path == path)
+            .map(|entry| entry.first_tick.subscribe())
+    }
+
+    pub(super) fn checked(&self, generation: LeaseGeneration) {
+        if let Some(entry) = self.shared.inner.lock().unwrap().entries.get(&generation) {
+            entry
+                .first_tick
+                .send_if_modified(|done| !std::mem::replace(done, true));
         }
     }
 

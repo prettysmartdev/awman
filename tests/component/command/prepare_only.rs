@@ -676,6 +676,12 @@ async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
         ping,
         docker,
     } = expired_credential_world(&s, repo.path());
+    ping.on(&[]).hold_until_released().stdout("hello\n");
+    docker
+        .on(&["run"])
+        .hold_until_released()
+        .stderr("Not logged in · Please run /login\n")
+        .exit(1);
     let args = vec![
         "--headless".into(),
         "--auto".into(),
@@ -699,6 +705,33 @@ async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
     // another immediate recovery, then cancel instead of waiting for an
     // unrelated automatic workflow retry.
     let observe = async {
+        // A launch must see an actual rotation. Reject the new token well
+        // before expiry to exercise the independent recovery trigger.
+        for (index, expiry) in [4102444800000_u64, 4102448400000].into_iter().enumerate() {
+            awman_test_support::wait::wait_for_async(
+                "host ping",
+                Duration::from_secs(5),
+                || async {
+                    (ping.calls().iter().filter(|call| call.held).count() == index + 1)
+                        .then_some(())
+                },
+            )
+            .await;
+            std::fs::write(s.home().join(".claude/.credentials.json"), json!({
+                "claudeAiOauth": {"accessToken": format!("owned-rotated-{index}"), "expiresAt": expiry}
+            }).to_string()).unwrap();
+            ping.release();
+            if index == 0 {
+                awman_test_support::wait::wait_for_async(
+                    "first agent launch",
+                    Duration::from_secs(5),
+                    || async { docker.calls().into_iter().find(|call| call.held) },
+                )
+                .await;
+                std::fs::remove_file(ping.dir().join("release")).unwrap();
+                docker.release();
+            }
+        }
         awman_test_support::wait::wait_for_async(
             "ordinary failure countdown after the single auth recovery",
             Duration::from_secs(8),
@@ -732,8 +765,8 @@ async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
     );
     assert_eq!(
         ping.calls().len(),
-        3,
-        "pre-step, post-exit recovery, retry pre-step; result={result:?}"
+        2,
+        "pre-step and post-exit recovery only, retry used the replacement; result={result:?}"
     );
     assert_eq!(monitor.live_lease_count(), 0);
     for call in ping.calls() {
