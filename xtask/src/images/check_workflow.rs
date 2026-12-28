@@ -61,6 +61,13 @@ pub fn render(images_yml: &str) -> Result<String> {
             "the build half of images.yml contains {forbidden:?}"
         );
     }
+    // A pull request has no inputs. `github.event.inputs` reads as empty
+    // there, where `inputs` is an undeclared name that actionlint refuses.
+    let body = body.replace("${{ inputs.", "${{ github.event.inputs.");
+    ensure!(
+        !body.replace("github.event.inputs.", "").contains("inputs."),
+        "the build half of images.yml uses an input in a form the check workflow cannot rewrite"
+    );
     Ok(format!("{HEADER}{}", body.trim_end().to_owned() + "\n"))
 }
 

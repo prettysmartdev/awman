@@ -29,7 +29,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  MODE: ${{ inputs.mode || 'nightly' }}
+  MODE: ${{ github.event.inputs.mode || 'nightly' }}
   # BuildKit, pinned: v0.35.2
   BUILDKIT_IMAGE: moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
@@ -51,8 +51,8 @@ jobs:
       - name: The dispatched ref must be the release commit
         if: ${{ env.MODE != 'nightly' }}
         env:
-          COMMIT: ${{ inputs.commit }}
-          RELEASE_VERSION: ${{ inputs.version }}
+          COMMIT: ${{ github.event.inputs.commit }}
+          RELEASE_VERSION: ${{ github.event.inputs.version }}
         run: |
           [ "$GITHUB_SHA" = "$COMMIT" ] || { echo "dispatched at $GITHUB_SHA, not $COMMIT" >&2; exit 1; }
           [[ "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be vX.Y.Z" >&2; exit 1; }
@@ -64,8 +64,10 @@ jobs:
           REF: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          [ -n "$DEFAULT_BRANCH" ] && [ "$REF" = "refs/heads/$DEFAULT_BRANCH" ] \
-            || { echo "a nightly runs on the default branch, not on $REF" >&2; exit 1; }
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "a nightly runs on the default branch, not on $REF" >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -75,7 +77,7 @@ jobs:
       - name: Which images, and one version and build date for all of them
         id: plan
         env:
-          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_VERSION: ${{ github.event.inputs.version }}
         run: |
           plan=$(cargo run --locked --quiet -p xtask -- images plan)
           echo "agents=$(jq -c .agents <<<"$plan")" >> "$GITHUB_OUTPUT"
