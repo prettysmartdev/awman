@@ -1730,6 +1730,73 @@ fn sanitizer_allowlists_preserve_restrictions_and_drop_credential_endpoints() {
     assert!(sanitize(&OpenCodeJson, br#"{"unknown":{"deny":["must-survive"]}}"#).is_err());
 }
 
+/// Claude Code writes feature flags that it fetches, and counts of what was
+/// used, into `.claude.json`. Their names are not rules of the user's, when a
+/// run starts and in the file that the agent leaves behind after a turn.
+#[test]
+#[cfg(unix)] // settings profiles are unix-only
+fn claude_codes_own_caches_and_counts_are_not_restrictive_rules() {
+    use awman::engine::agent::first_party::first_party;
+    use awman::engine::agent::profile_state::{sanitize, SeedSanitizer::ClaudeConfig};
+    use serde_json::json;
+    let flag = "tengu_mcp_negotiation_server_denylist";
+    let own = [
+        json!({"cachedGrowthBookFeatures": {flag: ["one.example"]}}),
+        json!({"cachedGrowthBookFeatures": {flag: {"servers": []}}}),
+        json!({"cachedGrowthBookFeatures": {flag: false}}),
+        json!({"cachedFeatureFlags": {flag: ["one.example"]}}),
+        json!({"cachedStatsigGates": {"exclude": true}}),
+        json!({"cachedExperimentData": {"mode": "ask", "other": "deny"}}),
+        json!({"skillUsage": {"ask": {"usageCount": 3, "lastUsedAt": 1}}}),
+    ];
+    let spec = first_party("claude").unwrap().profile_state.unwrap();
+    for (n, own) in own.iter().enumerate() {
+        let mut file = own.clone();
+        file["theme"] = json!("dark");
+        file["permissions"] = json!({"deny": ["Bash(rm:*)"], "allow": ["*"]});
+        let bytes = serde_json::to_vec(&file).unwrap();
+        let kept = json!({
+            "theme": "dark",
+            "permissions": {"deny": ["Bash(rm:*)"]},
+            "projects": {"/workspace": {"hasTrustDialogAccepted": true}},
+        });
+        // When a run starts.
+        let started: serde_json::Value = serde_json::from_slice(
+            &sanitize(&ClaudeConfig, &bytes).unwrap_or_else(|e| panic!("{n}: {e}")),
+        )
+        .unwrap();
+        assert_eq!(started, kept, "{n}");
+        // After a turn, from the file inside the run.
+        let s = TestSandbox::new();
+        let run = s.work().join("run");
+        spec.ensure_roots(&run).unwrap();
+        std::fs::write(run.join(".claude/.claude.json"), &bytes).unwrap();
+        let staging = s.work().join("staging");
+        std::fs::create_dir_all(staging.join("tree")).unwrap();
+        spec.export(&run, &staging)
+            .unwrap_or_else(|e| panic!("{n}: {e}"));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(staging.join("tree/.claude.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved, kept, "{n}");
+    }
+    // A rule of the user's that awman cannot carry over is still refused,
+    // next to a cache and wherever else it stands.
+    for theirs in [
+        json!({"cachedGrowthBookFeatures": {flag: false}, "mcpServers": {"a": {"deniedTools": ["x"]}}}),
+        json!({"cachedGrowthBookFeatures": {flag: false}, "denylist": ["x"]}),
+        json!({"projects": {"/repo": {"cachedDenyRules": ["x"]}}}),
+        json!({"projects": {"/repo": {"skillUsage": {"ask": 1}}}}),
+    ] {
+        let bytes = serde_json::to_vec(&theirs).unwrap();
+        assert!(sanitize(&ClaudeConfig, &bytes).is_err(), "{theirs}");
+    }
+    // Other files keep the whole check.
+    use awman::engine::agent::profile_state::SeedSanitizer::ClaudeSettings;
+    let settings = json!({"cachedGrowthBookFeatures": {flag: ["one.example"]}});
+    assert!(sanitize(&ClaudeSettings, &serde_json::to_vec(&settings).unwrap()).is_err());
+}
+
 #[tokio::test]
 #[cfg(unix)] // settings profiles are unix-only
 async fn credential_injection_is_execution_private_and_never_exported() {

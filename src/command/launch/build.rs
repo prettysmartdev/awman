@@ -170,6 +170,80 @@ pub(crate) async fn build_agent_gated(
     build_agent_checked(engines, request, |_, _| Ok(()), cancel, frontend).await
 }
 
+/// Workflow leaders and steps share delivery verification. Only the step
+/// factory has a pre-step ping. Leaders can wait for their live lease's
+/// normal tick after build, before any prompt reaches the process.
+pub(crate) async fn build_workflow_agent(
+    engines: &Engines,
+    request: BuildRequest,
+    unattended: bool,
+    cancel: &CancellationToken,
+    frontend: &mut dyn LaunchReports,
+) -> Result<
+    (
+        StartGate,
+        Option<crate::engine::auth::credential::CredentialFingerprint>,
+    ),
+    EngineError,
+> {
+    use super::credentials;
+    let leader = request.step.is_none();
+    let threshold = request.session.effective_config().auth_refresh().threshold;
+    let agent = request.agent.clone();
+    let required = unattended
+        && engines.credential_monitor.is_some()
+        && matches!(
+            request.credentials.delivery,
+            crate::engine::auth::CredentialDelivery::File(_)
+        )
+        && !credentials::provider_env(&request.session, &agent, &request.run_opts);
+    let staged = Arc::new(std::sync::OnceLock::new());
+    let capture = staged.clone();
+    let (instance, facts) = build_unreported::<EngineError, _>(
+        engines,
+        request,
+        move |_, options| {
+            if let Some(file) = options
+                .refreshable_credentials
+                .iter()
+                .find(|file| file.agent == agent)
+            {
+                let _ = capture.set(file.clone());
+            } else if required {
+                return Err(credentials::auth_error(
+                    &agent,
+                    "no readable host OAuth credential",
+                ));
+            }
+            Ok(())
+        },
+        Some(cancel),
+        frontend,
+    )
+    .await?;
+    let mut fingerprint = None;
+    if let (Some(monitor), Some(file)) = (&engines.credential_monitor, staged.get()) {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            status = credentials::check_staged(monitor, file, leader, threshold, frontend) => {
+                match status {
+                    Ok(value) => fingerprint = Some(value),
+                    Err(error) => {
+                        let _ = tokio::task::spawn_blocking(move || drop(instance)).await;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+    let gate = super::start_gate(instance, cancel).await;
+    if matches!(gate, StartGate::Start(_)) {
+        frontend.report_launch(facts);
+    }
+    Ok((gate, fingerprint))
+}
+
 /// [`build_agent_gated`] with a last check of the resolved options before
 /// anything is reported or built (a queued project job re-verifies its
 /// admission). The check runs once per attempt.

@@ -250,6 +250,9 @@ pub(crate) struct CommandLayerFactory {
 pub(crate) struct WorkflowWorkspaces {
     launches: HashMap<String, WorkflowWorkspace>,
     steps: HashMap<String, String>,
+    // Recovery runs after execution_finished has retired the container.
+    // Retain only the process-private identity, per step, until replacement.
+    credentials: HashMap<String, crate::engine::auth::credential::CredentialFingerprint>,
 }
 
 #[derive(Clone)]
@@ -708,6 +711,7 @@ impl CommandLayerFactory {
             self.project_plan.as_ref(),
             &runtime.step_agent,
             &admitted_definition,
+            &run_opts,
         )
         .await?;
         run_opts.profile_state = profile.get().map(|p| p.run_state());
@@ -742,7 +746,7 @@ impl CommandLayerFactory {
                 EngineError::Other(format!("resolving workflow reuse workspace failed: {e}"))
             })??;
         let mut reports = self.shared.launch_reports();
-        let instance = crate::command::launch::build_agent_gated(
+        let instance = crate::command::launch::build_workflow_agent(
             &self.engines,
             crate::command::launch::BuildRequest {
                 agent: runtime.step_agent.clone(),
@@ -761,12 +765,14 @@ impl CommandLayerFactory {
                     self.unattended,
                 ),
             },
+            self.unattended,
             &self.cancel,
             &mut reports,
         )
         .await;
         reports.replay();
-        let instance = self.gated(instance?, &step.name)?;
+        let (gate, credential) = instance?;
+        let instance = self.gated(gate, &step.name)?;
         let proxy =
             AgentFrontendProxy::new(self.shared.clone()).with_source(runtime.source.clone());
         if let Some(profile) = profile.get_mut() {
@@ -793,6 +799,10 @@ impl CommandLayerFactory {
         self.launched.mark();
         {
             let mut workspaces = self.workspaces.lock().unwrap();
+            workspaces.credentials.remove(&step.name);
+            if let Some(credential) = credential {
+                workspaces.credentials.insert(step.name.clone(), credential);
+            }
             workspaces
                 .steps
                 .insert(step.name.clone(), execution.handle().id.clone());
@@ -878,6 +888,10 @@ impl AgentExecutionFactory for CommandLayerFactory {
             let mut workspaces = self.workspaces.lock().unwrap();
             if let Some(id) = workspaces.steps.get(&current.name).cloned() {
                 workspaces.steps.insert(next.name.clone(), id);
+                workspaces.credentials.remove(&next.name);
+                if let Some(credential) = workspaces.credentials.get(&current.name).copied() {
+                    workspaces.credentials.insert(next.name.clone(), credential);
+                }
             }
         }
         matches
@@ -986,23 +1000,35 @@ impl AgentExecutionFactory for CommandLayerFactory {
 
     async fn recover_auth_failure(
         &self,
+        step_name: &str,
         agent: &crate::data::session::AgentName,
         output_tail: &str,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<crate::engine::workflow::factory::AuthRecovery, EngineError> {
+        use crate::engine::workflow::factory::AuthRecovery;
         let Some(spec) = refreshable_spec_for(agent) else {
-            return Ok(false);
+            return Ok(AuthRecovery::NotApplicable);
         };
         if !(spec.is_auth_failure)(output_tail) {
-            return Ok(false);
+            return Ok(AuthRecovery::NotApplicable);
         }
         let Some(monitor) = self.engines.credential_monitor.clone() else {
-            return Ok(false);
+            return Ok(AuthRecovery::NotApplicable);
+        };
+        let Some(rejected) = self
+            .workspaces
+            .lock()
+            .unwrap()
+            .credentials
+            .remove(step_name)
+        else {
+            return Ok(AuthRecovery::NotApplicable);
         };
         monitor.add_checkout_roots(self.ping_excluded_roots.clone());
         let outcome = monitor
-            .refresh_now(
+            .recover_rejected(
                 agent,
                 crate::command::launch::credentials::CREDENTIAL_REFRESH_WAIT,
+                rejected,
             )
             .await;
         if let Some(warning) = crate::command::launch::credentials::refresh_warning(&outcome) {
@@ -1010,11 +1036,9 @@ impl AgentExecutionFactory for CommandLayerFactory {
                 level: MessageLevel::Warning,
                 text: format!("workflow authentication recovery: {warning}"),
             });
+            return Ok(AuthRecovery::Unchanged);
         }
-        // A matching descriptor signature authorises one relaunch even when
-        // the host cannot rotate. The monitor keeps the last-known-good file;
-        // the workflow engine owns the exactly-once guard.
-        Ok(true)
+        Ok(AuthRecovery::Retry)
     }
 
     async fn stop_agent(

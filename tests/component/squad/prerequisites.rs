@@ -1113,8 +1113,8 @@ prompt = "work"
 
 /// The evaluator's actual workflow frontend interface, with a structured
 /// message stream we can inspect across the production command handoff.
-struct WorkflowFrontends {
-    bus: Arc<awman::command::commands::api_server::event_bus::EventBus>,
+pub(super) struct WorkflowFrontends {
+    pub(super) bus: Arc<awman::command::commands::api_server::event_bus::EventBus>,
 }
 impl awman::command::commands::squad::evaluation::SquadRunFrontends for WorkflowFrontends {
     fn run_frontend(

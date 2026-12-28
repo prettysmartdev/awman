@@ -41,7 +41,8 @@ mod run;
 mod tail;
 
 pub(crate) use build::{
-    build_agent, build_agent_checked, build_agent_gated, BufferedLaunchReports, BuildRequest,
+    build_agent, build_agent_checked, build_agent_gated, build_workflow_agent,
+    BufferedLaunchReports, BuildRequest,
 };
 pub use build::{ContainerIdentity, LaunchReportFrontend, LaunchReports};
 pub use flags::SessionLaunchFlags;

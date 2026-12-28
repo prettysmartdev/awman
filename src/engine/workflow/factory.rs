@@ -31,6 +31,13 @@ pub struct WorkflowRuntimeContext {
     pub source: EventSource,
 }
 
+/// Both attempted outcomes consume the step's one recovery allowance.
+pub enum AuthRecovery {
+    NotApplicable,
+    Unchanged,
+    Retry,
+}
+
 /// Trait implemented by Layer 2: produce a fresh `AgentExecution` for a
 /// step, or inject a prompt into an already-running container.
 #[async_trait::async_trait]
@@ -89,10 +96,11 @@ pub trait AgentExecutionFactory: Send + Sync {
     /// credential refresh, which must not block the executor.
     async fn recover_auth_failure(
         &self,
+        _step_name: &str,
         _agent: &AgentName,
         _output_tail: &str,
-    ) -> Result<bool, EngineError> {
-        Ok(false)
+    ) -> Result<AuthRecovery, EngineError> {
+        Ok(AuthRecovery::NotApplicable)
     }
 
     /// Stop an agent the engine is cancelling or ending: its `interrupt`

@@ -6,19 +6,22 @@
 //! trigger (c), the workflow pre-step guard ([`workflow_step_guard`]). Every
 //! other launch (chat, `exec prompt`, authoring, audits, squad and dynamic
 //! leaders) calls [`resolve`], which can never reach the host agent. The
-//! refresh is bounded and advisory: a stale host credential never makes an
-//! otherwise runnable step fail.
+//! refresh is bounded. The workflow start gate verifies the actual file
+//! after staging, so a failed rotation can still use a valid credential.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::data::project::ResolvedProjectWorkspace;
 use crate::data::session::{AgentName, Session};
-use crate::engine::agent::AgentEngine;
+use crate::engine::agent::{AgentEngine, AgentRunOptions};
+use crate::engine::auth::credential::{CredentialFingerprint, HostCredentialSource};
+use crate::engine::auth::keychain::refreshable_spec_for;
 use crate::engine::auth::{AgentCredentials, CredentialDelivery};
 use crate::engine::credential_refresh::RefreshOutcome;
+use crate::engine::error::EngineError;
 
 /// A workflow step never waits longer than this for a host credential
 /// refresh.
@@ -71,6 +74,7 @@ pub(crate) async fn workflow_step_guard(
     plan: Option<&Arc<ResolvedProjectWorkspace>>,
     agent: &AgentName,
     definition: &crate::engine::agent::ResolvedAgent,
+    options: &AgentRunOptions,
 ) -> Result<StepCredentials, CommandError> {
     let credentials = resolve(engines, launch_engine, session, agent, definition).await?;
     let unrefreshed = |credentials| StepCredentials {
@@ -80,10 +84,17 @@ pub(crate) async fn workflow_step_guard(
     let Some(monitor) = engines.credential_monitor.clone() else {
         return Ok(unrefreshed(credentials));
     };
-    let refreshable = matches!(credentials.delivery, CredentialDelivery::File(_));
+    let refreshable = matches!(credentials.delivery, CredentialDelivery::File(_))
+        && !provider_env(session, agent, options);
     let near_expiry = refreshable && {
-        let (engines, session, agent) = (engines.clone(), session.clone(), agent.clone());
-        super::off_executor(move || Ok(near_expiry(&engines, &session, &agent))).await?
+        let (source, agent) = (monitor.clone(), agent.clone());
+        let threshold = session.effective_config().auth_refresh().threshold;
+        super::off_executor(move || {
+            Ok(source
+                .credential_state(&agent)
+                .is_ok_and(|(_, expiry)| expiry.is_some_and(|time| near_expiry(time, threshold))))
+        })
+        .await?
     };
     if !near_expiry {
         return Ok(unrefreshed(credentials));
@@ -102,19 +113,100 @@ pub(crate) async fn workflow_step_guard(
     })
 }
 
-fn near_expiry(engines: &Engines, session: &Session, agent: &AgentName) -> bool {
-    let threshold = session.effective_config().auth_refresh().threshold;
-    engines
-        .auth_engine
-        .list_agent_credentials(agent)
-        .ok()
-        .and_then(|status| status.expires_at)
-        .is_some_and(
-            |expires_at| match expires_at.duration_since(std::time::SystemTime::now()) {
-                Ok(remaining) => remaining < threshold,
-                Err(_) => true,
-            },
-        )
+/// Match the provider-level override used by container option resolution.
+/// A declared but unset variable does not displace the managed file.
+pub(crate) fn provider_env(
+    session: &Session,
+    agent: &AgentName,
+    options: &AgentRunOptions,
+) -> bool {
+    use crate::engine::auth::service_for_credential;
+    let Some(service) = refreshable_spec_for(agent)
+        .and_then(|spec| service_for_credential(spec.credential_env_key))
+    else {
+        return false;
+    };
+    options.env_passthrough.iter().flatten().any(|key| {
+        service_for_credential(key) == Some(service)
+            && (options
+                .command_secrets
+                .as_ref()
+                .and_then(|s| s.get(key))
+                .is_some_and(|v| !v.expose().is_empty())
+                || session
+                    .env()
+                    .host_payload(key)
+                    .is_some_and(|v| !v.is_empty()))
+    })
+}
+
+pub(crate) fn auth_error(agent: &AgentName, reason: &str) -> EngineError {
+    EngineError::Auth(format!(
+        "{agent} authentication failed: {reason}. Check the host login and run `awman ready --agent {agent}`"
+    ))
+}
+
+/// Read the actual staged file, including any rewrite made by the live
+/// monitor. A successful ping alone says nothing about delivery.
+async fn staged_status(
+    delivery: &crate::engine::auth::RefreshableCredentialDelivery,
+) -> Result<(CredentialFingerprint, Option<SystemTime>), EngineError> {
+    let agent = delivery.agent.clone();
+    let source = HostCredentialSource::HostFile {
+        path: delivery.staged_path.clone(),
+    };
+    tokio::task::spawn_blocking(move || {
+        let spec = refreshable_spec_for(&agent)
+            .ok_or_else(|| auth_error(&agent, "unknown credential source"))?;
+        let snapshot =
+            (spec.read)(&source).map_err(|_| auth_error(&agent, "staged credential unreadable"))?;
+        Ok((
+            CredentialFingerprint::of(&snapshot),
+            (spec.expiry)(&snapshot),
+        ))
+    })
+    .await
+    .map_err(|e| EngineError::Other(format!("checking staged credential failed: {e}")))?
+}
+
+pub(super) async fn check_staged(
+    monitor: &crate::engine::credential_refresh::CredentialRefreshMonitor,
+    delivery: &crate::engine::auth::RefreshableCredentialDelivery,
+    leader: bool,
+    threshold: Duration,
+    frontend: &mut dyn super::LaunchReports,
+) -> Result<CredentialFingerprint, EngineError> {
+    let mut status = staged_status(delivery).await?;
+    let near = |expiry| near_expiry(expiry, threshold);
+    if leader && status.1.is_some_and(near) {
+        monitor
+            .wait_for_first_tick(&delivery.staged_path, CREDENTIAL_REFRESH_WAIT)
+            .await;
+        status = staged_status(delivery).await?;
+        if status
+            .1
+            .is_some_and(|time| time > SystemTime::now() && near(time))
+        {
+            frontend.write_message(crate::data::message::UserMessage {
+                level: crate::data::message::MessageLevel::Warning,
+                text: format!(
+                    "{} leader credential is still near expiry after the live refresh check",
+                    delivery.agent
+                ),
+            });
+        }
+    }
+    if status.1.is_some_and(|expiry| expiry <= SystemTime::now()) {
+        return Err(auth_error(
+            &delivery.agent,
+            "credential still expired after refresh",
+        ));
+    }
+    Ok(status.0)
+}
+
+fn near_expiry(expiry: SystemTime, threshold: Duration) -> bool {
+    expiry.duration_since(SystemTime::now()).unwrap_or_default() < threshold
 }
 
 /// Roots the host-agent credential ping must never resolve an executable

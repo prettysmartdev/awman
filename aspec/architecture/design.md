@@ -840,8 +840,18 @@ Every agent launch is assembled from the same Layer 2 steps in
   expiry, one bounded, advisory host refresh (`security.md` trigger (c),
   its ping excluded from the session's and the step's plan roots) and a
   second resolution. Chat, `exec prompt`, authoring, audits and squad and
-  dynamic leaders never refresh at launch; a live session is kept fresh by
-  the monitor's tick (trigger (b)).
+  dynamic leaders never request a host ping at launch. Once the backend
+  registers the real session lease, a workflow leader with a near-expiry
+  staged credential waits up to 30 seconds for the monitor's normal tick
+  (trigger (b)), observing cancellation. Verify the staged file before
+  starting. A still-valid token can proceed with a warning. An expired
+  token cannot start a workflow agent. An unattended workflow expecting
+  managed file delivery requires a readable file unless a provider
+  environment override supersedes it.
+  A rejected workflow step credential can use trigger (d) even before
+  expiry. Retry once only with a replacement. A failed leader may retry
+  once only with an independently replaced credential and no workflow or
+  verdict output. Leader recovery cannot request a ping.
 - **Build** (`launch::build_agent`): resolve the container options from the
   caller's run options and credentials, stamp a squad identity, then the same
   launch notices, read-only and native-mode reports, the build, and the
@@ -2129,6 +2139,12 @@ key-handler code, and the same close and cancel flow.
   the same frontend type.
 
 ### The daemon-held Squad tab set
+
+After admission and before image preparation, each Squad evaluation reads
+the health of its managed credentials. An unreadable leader credential
+fails the run. Warn and omit unavailable optional agents from the offered
+pool. Expiry alone does not remove an agent because the existing live
+monitor and workflow step guard can refresh it. This read never pings.
 
 - **Owner.** The Squad tab set is one **resident instance** on the daemon's
   `EngineInstanceHost`: an ordinary instance (the same `EngineInstance`, tab
