@@ -193,9 +193,11 @@ pub async fn run(
                 .and_then(|stop| stop.into_result())
                 .map_err(|e| e.to_string())?;
         }
-        let left = runtime
-            .list_all_with_name_prefix(&handle.name)
-            .map_err(|e| e.to_string())?;
+        let left = awman::engine::agent_runtime::AgentRuntimeEngine::list_all_with_name_prefix(
+            runtime,
+            &handle.name,
+        )
+        .map_err(|e| e.to_string())?;
         if !left.is_empty() {
             return Err("stopped instance was not removed".into());
         }
