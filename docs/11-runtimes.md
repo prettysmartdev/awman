@@ -175,6 +175,7 @@ With each release from v0.16.0, awman publishes ready images on `ghcr.io`, so th
 | `ghcr.io/prettysmartdev/awman-codex` | Codex on that base |
 | `ghcr.io/prettysmartdev/awman-opencode` | OpenCode 1.x on that base |
 | `ghcr.io/prettysmartdev/awman-opencode-v2` | OpenCode 2.x on that base |
+| `ghcr.io/prettysmartdev/awman-aw` | [aw](03-agent-sessions.md#aw-agent-wasm) on that base, with the components listed under [Component cache and network](03-agent-sessions.md#component-cache-and-network) already compiled. It ships no manifest: you still [set up aw](03-agent-sessions.md#set-up-aw) on your host |
 | `ghcr.io/prettysmartdev/awman-claude` | Claude Code on that base |
 
 Every reference covers `linux/amd64` and `linux/arm64`; the runtime picks the platform of its host. The packages are public, so no registry login is needed. An agent image is installed by the same `Dockerfile.<agent>` template that awman builds locally, and is a download of a few hundred megabytes.

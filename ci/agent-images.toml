@@ -71,6 +71,20 @@ max_compressed_mib = 520
 notices = "opencode"
 
 [[agent]]
+name = "aw"
+licence = "Apache-2.0"
+source = "https://github.com/prettysmartdev/aw/blob/main/LICENSE"
+reviewed = "2026-12-28"
+publish = true
+version = ["aw", "--version"]
+# Not measured yet: an estimate (base 288, the aw program and its compiled
+# components about 80) plus 25%. Replace it with the first nightly's size.
+max_compressed_mib = 460
+# The template installs only the program from aw's archive; the archive's
+# LICENSE covers aw and the components that the image prepares.
+notices = "aw"
+
+[[agent]]
 name = "claude"
 licence = "Proprietary; preinstalling is allowed under Anthropic's Commercial Terms of Service with conditions"
 source = "https://code.claude.com/docs/en/legal-and-compliance.md"

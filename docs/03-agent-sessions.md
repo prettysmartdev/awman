@@ -1468,7 +1468,7 @@ Extra repositories in a [named project](#agent-sessions-in-a-project), project s
 
 ### Component cache and network
 
-The aw image comes with aw's default components, the two starter models, the file, project-instruction and manifest tools, and the shell and skills components already compiled, so a manifest that uses those versions starts without downloading them. Other components or versions are fetched from their registry, which needs network access. The cache is specific to the aw version and CPU architecture; rebuild the image (`awman ready --build --agent aw`) after you change the aw version in `.awman/Dockerfile.aw`.
+The aw image comes with aw's default components, the two starter models, the file, project-instruction and manifest tools, and the shell, skills and journal components already compiled, so a manifest that uses those versions starts without downloading them. Other components or versions are fetched from their registry, which needs network access. The cache is specific to the aw version and CPU architecture; rebuild the image (`awman ready --build --agent aw`) after you change the aw version in `.awman/Dockerfile.aw`.
 
 Allow your model provider, and the component registry if you use other components, both in the manifest's `http` permissions and in any restricted [network policy](11-runtimes.md#network).
 
