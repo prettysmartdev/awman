@@ -63,7 +63,9 @@ Claude Code's OAuth refresh token — the credential that could mint new access 
 
 While a Claude session is running, awman's credential-refresh monitor watches the access token's expiry. Shortly before it would expire, the monitor triggers a host-side refresh: it invokes the same sanctioned, hardcoded ready-check ping that `awman ready` uses to verify your local agent is authenticated (fixed prompt, no user input, no repository content, an empty private working directory; see [The host agent check](#the-host-agent-check)) — this causes your host's Claude Code installation to rotate its own Keychain entry. The monitor then atomically replaces the staged credential file for every live session with the new token, so a long-running container observes it on its next request without a restart.
 
-A workflow step whose credential is already close to expiry asks for that refresh before it starts, waits at most 30 seconds, and starts with the refreshed token; if the refresh does not happen, it starts with the current one and warns. Other launches (a chat, a prompt, a dynamic or squad leader, an audit, or a `new`/`edit` helper) start with the current token and never ping the host at launch; the monitor keeps their session fresh while it runs.
+A workflow step whose credential is close to expiry asks for a refresh before it starts. A dynamic or Squad leader with a near-expiry credential waits for its live session's first monitor check. Both wait up to 30 seconds and check the staged file before sending work. A still-valid token can be used with a warning. An expired token stops the launch. A chat, prompt, audit or authoring helper starts with the current token.
+
+If a workflow step exits with a recognized authentication error, awman can request a refresh even if the token has time left. It retries once when a replacement is available. A leader can retry once if its credential has already changed and it exited before producing a workflow or verdict.
 
 If the host can't refresh (asleep, logged out, offline), awman keeps the last-known-good token in place, warns loudly, and retries with backoff; it never leaves a container with no credential at all. This behavior is on by default and can be tuned or disabled — see [Control credential refresh](07-configuration.md#control-credential-refresh-agentsauthrefresh).
 
@@ -142,6 +144,21 @@ An aborted run is never deleted automatically. If the merge fails, the worktree 
 
 A `checkout_create_branch` setup step is skipped with a warning in a worktree run, since the run already has its own branch.
 
+### Submodules and nested repositories
+
+When awman checks a checkout on your machine for changes, it does not run Git inside submodules or other Git repositories in it, because awman uses the settings of the outer repository, not those of an inner one. Git and awman only read which commit is checked out there. So:
+
+- **Status and changed files.** A submodule is listed when it is at another commit. Uncommitted edits inside it are not listed, in the TUI, in prompts or in command results. An untracked repository is listed as one directory.
+- **"Not checked" notice.** Where a clean checkout matters (before a worktree is created, merged, fast-forwarded or published, and when a kept checkout is reported), awman warns for each submodule with files on disk and each untracked repository: `<path>: awman did not check inside this submodule/nested repository`. Look there yourself with `git -C <path> status`.
+- **Worktrees are kept.** awman does not remove a worktree that holds one, also when you choose discard or cleanup after a merge. It names the path and the `git worktree remove --force` command to use when you need nothing in it. `awman clean` likewise keeps an ended API session whose clone holds one. (`--on-existing-worktree recreate` still deletes the worktree.)
+- **No automatic stash.** `git stash` always looks inside submodules, so awman does not stash a merge target that holds one: the merge stops, the worktree is kept, and you stash or commit the changes yourself.
+- **Merges.** awman computes a merge from the commits and then updates the files of the merge target, so no Git command runs inside a submodule or nested repository. The merge is computed without a submodule's settings and history; when Git updates the files, it looks up which commit is checked out there. A submodule that moved to different commits on both sides is therefore always a conflict. A merge that would delete a submodule's files, or files of a nested repository (a bare one included), to put another file there stops before it changes anything. See [Worktree merge-back](05-workflows.md#worktree-merge-back).
+- **Commits.** When awman commits a checkout, it records the commit that each submodule has checked out, but not uncommitted work inside it, and leaves an untracked repository out. A warning names each of them. awman reads the submodule's commit itself instead of asking Git; if it can't, the submodule keeps the commit that the index has for it, and the warning says why.
+
+awman can read the commit when the submodule's Git directory is where Git puts it: a `.git` directory in the submodule, or a directory below `modules/` in the Git directory of the checkout. It does not read it through symbolic links, from a Git directory elsewhere, from a linked worktree of another repository, or from the `reftable` ref format. Use `git add <path>` to record the commit in these cases.
+
+An empty submodule directory, as in a new worktree, does not count.
+
 ### Session worktrees
 
 `chat` and `exec prompt` can also run in a worktree with `--branch`, `--pr` or `--worktree <name|path>` (see [Agent Sessions](03-agent-sessions.md#--branch---pr-and---worktree)). The agent's changes land in a linked worktree of your repository under `~/.awman/worktrees/`, not in your checkout. Unlike a workflow worktree, awman keeps it afterwards: there is no merge or discard prompt, and you remove it yourself with `git worktree remove`.
@@ -154,13 +171,18 @@ A `checkout_create_branch` setup step is skipped with a warning in a worktree ru
 
 ### Host-side Git
 
-Git commands awman runs on the host (creating worktrees, merging back, committing) never execute repository-supplied code: hooks, fsmonitor, external diff/merge drivers and content filters are disabled, and so are commit, tag and push signing and automatic maintenance. Commits awman makes on the host are therefore unsigned; sign them yourself afterwards if your branch policy requires it. Git commands an agent runs inside its container use the repository's normal configuration.
+Git commands awman runs on the host (creating worktrees, merging back, committing) are set up not to execute repository-supplied code: hooks (including hooks defined in Git configuration), fsmonitor, external diff/merge drivers and content filters are disabled, and so are commit, tag and push signing and automatic maintenance. Commits awman makes on the host are therefore unsigned; sign them yourself afterwards if your branch policy requires it. Git commands an agent runs inside its container use the repository's normal configuration.
+
+On macOS and Linux, commands that compare, merge or write files use a copy of the repository's Git settings from the start of the operation. On Windows, and for the other commands, awman reads the settings again right before each command. Let agents finish before you merge or commit through awman, because files they write meanwhile can stop a merge.
+
+This needs Git 2.31 or newer on the host. awman refuses to run an older Git in a repository and names the version it found; update Git and retry. Worktree sessions need Git 2.36 or newer, and merges Git 2.38 or newer: merging a worktree back, and `merge_refs` of remote sessions. awman also refuses a repository whose Git configuration has a conditional include (`includeIf`) that names something other than a regular file, such as a pipe or device, or more than 64 conditional files. The error says what to change.
 
 ### Edge cases
 
 | Situation | Behaviour |
 |-----------|-----------|
-| `git` < 2.5 | Error before launch: "git >= 2.5 is required for --worktree support" |
+| `git` < 2.31 | Error: "awman needs Git 2.31 or newer on the host", with the version found |
+| `git` < 2.38 | Merges only: nothing is merged, the error names the version found, and the worktree is kept |
 | Detached HEAD | Warning printed; worktree created from current commit; continues |
 | Branch exists, no worktree dir | Worktree created using the existing branch |
 | Merge conflict | Error with manual resolution instructions; worktree kept |

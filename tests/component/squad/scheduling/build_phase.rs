@@ -1,7 +1,7 @@
 //! The run's `building` phase (WI 0105), through the production scheduler and
 //! the production `LocalTaskEvaluator` against the fake Docker CLI with its
 //! private image store. A held `docker build` is the observable build; no
-//! leader or host agent is ever launched.
+//! real leader or host agent is ever launched.
 use super::task;
 use crate::support;
 use awman::command::commands::squad::evaluation::{
@@ -179,6 +179,203 @@ impl Fixture {
         .await
         .unwrap();
     }
+}
+
+impl Fixture {
+    fn with_refresh(&mut self) -> PathBuf {
+        use awman::engine::auth::credential::{claude_spec, CredentialBinding};
+        use awman::engine::credential_refresh::{CredentialRefreshMonitor, LeaseFactoryHandle};
+        let source = self.sandbox.tmp().join("host.json");
+        let auth = AuthPathResolver::at_home(self.sandbox.home());
+        let binding = CredentialBinding::to_file(auth.clone(), &source);
+        let monitor = CredentialRefreshMonitor::with_binding_in(
+            Default::default(),
+            binding.clone(),
+            &self.env,
+        );
+        let overlay = Arc::new(
+            OverlayEngine::with_auth_resolver(auth)
+                .with_env(self.env.clone())
+                .with_credential_provider(Arc::new(move |_| {
+                    let spec = claude_spec();
+                    let snapshot = (spec.read)(&binding.source_for(spec)).ok()?;
+                    Some((spec.materialize)(&snapshot))
+                })),
+        );
+        self.engines.overlay_engine = overlay.clone();
+        self.engines.agent_engine = Arc::new(
+            AgentEngine::new(overlay, self.engines.runtime.clone())
+                .with_lease_factory(Some(LeaseFactoryHandle::new(Arc::new(monitor.clone())))),
+        );
+        self.engines.credential_monitor = Some(monitor);
+        source
+    }
+
+    #[cfg(unix)]
+    fn launch_with_frontend(
+        &self,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        Arc<awman::command::commands::api_server::event_bus::EventBus>,
+    ) {
+        let bus = Arc::new(awman::command::commands::api_server::event_bus::EventBus::new(2048));
+        let evaluator = Arc::new(LocalTaskEvaluator::new(
+            self.engines.clone(),
+            self.env.clone(),
+            Arc::new(super::super::prerequisites::WorkflowFrontends { bus: bus.clone() }),
+        ));
+        (tick(&self.scheduler(evaluator)), bus)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_leader_login_is_recorded_before_image_or_agent_work() {
+    let mut f = fixture("squad::scheduling::build_phase::missing_leader_login_is_recorded_before_image_or_agent_work");
+    f.with_refresh();
+    ended(tick(&f.scheduler(f.production_evaluator()))).await;
+    let error = f.latest().error.unwrap();
+    assert!(
+        error.contains("claude authentication failed")
+            && error.contains("awman ready --agent claude"),
+        "{error}"
+    );
+    assert_eq!(f.builds(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successful_ping_without_rotation_cannot_start_an_expired_leader() {
+    let mut f = fixture("squad::scheduling::build_phase::successful_ping_without_rotation_cannot_start_an_expired_leader");
+    let fake = f.sandbox.install_fake(support::fake_cli_exe(), "claude");
+    fake.on(&[]).stdout("hello\n");
+    std::fs::write(
+        f.with_refresh(),
+        r#"{"claudeAiOauth":{"accessToken":"owned-stale","expiresAt":1}}"#,
+    )
+    .unwrap();
+    let (run, bus) = f.launch_with_frontend();
+    ended(run).await;
+    bus.close_output_drains();
+    let error = f.latest().error.unwrap();
+    assert!(
+        error.contains("still expired") && !error.contains("owned-stale"),
+        "{error}"
+    );
+    assert_eq!(fake.calls().len(), 1);
+    assert!(!f
+        .docker
+        .calls()
+        .iter()
+        .any(|c| c.argv.first().is_some_and(|a| a == "run")));
+    assert_eq!(
+        f.engines
+            .credential_monitor
+            .as_ref()
+            .unwrap()
+            .live_lease_count(),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_leader_only_retries_with_an_independent_replacement() {
+    let mut f = fixture("squad::scheduling::build_phase::rejected_leader_only_retries_with_an_independent_replacement");
+    let fake = f.sandbox.install_fake(support::fake_cli_exe(), "claude");
+    let source = f.with_refresh();
+    std::fs::write(
+        &source,
+        r#"{"claudeAiOauth":{"accessToken":"owned-valid","expiresAt":4102444800000}}"#,
+    )
+    .unwrap();
+    f.docker
+        .on(&["run"])
+        .hold_until_released()
+        .stderr("Not logged in · Please run /login\n")
+        .exit(1);
+    let (run, bus) = f.launch_with_frontend();
+    awman_test_support::wait::wait_for_async("first leader", LIMIT, || async {
+        assert!(!run.is_finished(), "{:?}", f.latest().error);
+        f.docker.calls().into_iter().find(|call| call.held)
+    })
+    .await;
+    std::fs::write(
+        &source,
+        r#"{"claudeAiOauth":{"accessToken":"owned-replacement","expiresAt":4102448400000}}"#,
+    )
+    .unwrap();
+    f.docker.release();
+    ended(run).await;
+    bus.close_output_drains();
+    assert!(
+        fake.calls().is_empty(),
+        "a leader exit cannot request a host ping"
+    );
+    let error = f.latest().error.unwrap();
+    assert!(error.contains("leader credential rejected"), "{error}");
+    assert_eq!(f.docker.calls().iter().filter(|call| call.held).count(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_leader_waits_for_live_rotation_before_docker_run() {
+    let mut f = fixture(
+        "squad::scheduling::build_phase::expired_leader_waits_for_live_rotation_before_docker_run",
+    );
+    let fake = f.sandbox.install_fake(support::fake_cli_exe(), "claude");
+    fake.on(&[]).hold_until_released().stdout("hello\n");
+    let source = f.with_refresh();
+    std::fs::write(
+        &source,
+        r#"{"claudeAiOauth":{"accessToken":"owned-old","expiresAt":1}}"#,
+    )
+    .unwrap();
+    f.docker.on(&["run"]).hold_until_released().exit(1);
+    let (run, bus) = f.launch_with_frontend();
+    let held = |cli: &FakeCli| cli.calls().into_iter().find(|call| call.held);
+    awman_test_support::wait::wait_for_async("live refresh", LIMIT, || async {
+        assert!(!run.is_finished(), "{:?}", f.latest().error);
+        held(&fake)
+    })
+    .await;
+    assert!(!f
+        .docker
+        .calls()
+        .iter()
+        .any(|c| c.argv.first().is_some_and(|a| a == "run")));
+    std::fs::write(&source, r#"{"claudeAiOauth":{"accessToken":"owned-new","expiresAt":4102444800000,"refreshToken":"host-only"}}"#).unwrap();
+    fake.release();
+    let launch = awman_test_support::wait::wait_for_async("leader process", LIMIT, || async {
+        assert!(!run.is_finished(), "{:?}", f.latest().error);
+        held(&f.docker)
+    })
+    .await;
+    let file = launch
+        .argv
+        .iter()
+        .find_map(|arg| {
+            let (host, guest) = arg.split_once(':')?;
+            guest
+                .split(':')
+                .next()?
+                .ends_with("/.claude")
+                .then(|| Path::new(host).join(".credentials.json"))
+        })
+        .expect("staged Claude settings mount");
+    let staged = std::fs::read_to_string(file).unwrap();
+    assert!(staged.contains("owned-new") && !staged.contains("host-only"));
+    f.docker.release();
+    ended(run).await;
+    bus.close_output_drains();
+    assert_eq!(fake.calls().len(), 1);
+    assert_eq!(
+        f.engines
+            .credential_monitor
+            .as_ref()
+            .unwrap()
+            .live_lease_count(),
+        0
+    );
 }
 
 struct NoFrontends;

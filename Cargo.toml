@@ -64,6 +64,8 @@ tokio-tungstenite = "0.30"
 unicode-width = "0.2"
 flate2 = "1"
 tar = "0.4"
+# Only for the checksum of a Git index.
+sha1 = "0.11"
 sha2 = "0.11"
 arboard = "3"
 shell-words = "1"
@@ -162,6 +164,7 @@ tokio-tungstenite = { workspace = true }
 unicode-width = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
+sha1 = { workspace = true }
 sha2 = { workspace = true }
 arboard = { workspace = true }
 shell-words = { workspace = true }

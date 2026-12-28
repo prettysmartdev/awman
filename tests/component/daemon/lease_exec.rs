@@ -1856,11 +1856,17 @@ async fn prompt_leftover_without_prerequisites(
     let lease = host.claim(item).await.expect("admitted");
     let held = host.docker.wait_until_held(Duration::from_secs(20));
     let env = identity_env(&held);
-    std::fs::write(workspace_mount(&held).join("leftover.txt"), "agent work").unwrap();
+    let clone = workspace_mount(&held);
+    std::fs::write(clone.join("leftover.txt"), "agent work").unwrap();
+    // The commit can't hold this one, and the lease's log has to say so.
+    git(&clone, &["init", "-q", "nested"]);
     host.docker.release();
     let done = host.terminal(&lease).await;
     let result = done.result.expect("result");
     assert_eq!(result["result"]["outcome"], "done", "{result}");
+    let events = done.events.to_string();
+    let warning = "nested/ is a Git repository of its own";
+    assert_eq!(events.matches(warning).count(), 1, "{events}");
     git(&host.seed, &["fetch", "origin", &branch]);
     let leftover = git(
         &host.seed,

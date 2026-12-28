@@ -91,6 +91,8 @@ struct CreateSessionRequest {
     #[serde(default)]
     project: Option<crate::data::project::ProjectLaunchRef>,
     #[serde(default)]
+    snapshots: Option<crate::data::workspace_snapshot::SessionSnapshots>,
+    #[serde(default)]
     labels: Labels,
     /// WI 0145: decoded before the generic body by `git_auth::SessionBody`.
     #[serde(skip)]
@@ -125,6 +127,9 @@ pub struct SessionResponse {
     /// caller credential. Never the credential itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_auth: Option<serde_json::Value>,
+    /// As the session's creator sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshots: Option<crate::data::workspace_snapshot::SessionSnapshots>,
     #[serde(default)]
     #[serde(deserialize_with = "crate::command::daemon_api::worker::stored_labels")]
     labels: Labels,
@@ -186,6 +191,7 @@ impl From<SessionRecord> for SessionResponse {
             base_ref: s.base_ref,
             merge_refs: s.merge_refs,
             push: s.push,
+            snapshots: s.snapshots,
             git_auth: s
                 .git_auth_kind
                 .map(|kind| serde_json::json!({ "kind": kind })),
@@ -759,7 +765,7 @@ where
 // ─── Router ──────────────────────────────────────────────────────────────────
 
 use crate::command::daemon_api::{
-    worker, worker_snapshots, DaemonApi, Feature, FeatureState, Operation,
+    session_snapshots, worker, worker_snapshots, DaemonApi, Feature, FeatureState, Operation,
 };
 use axum::routing::{MethodFilter, MethodRouter};
 /// The only path/method catalogue served by either daemon process.
@@ -1238,7 +1244,21 @@ pub const ROUTES: &[RouteSpec] = &[
         path: "/v1/worker/snapshots/release",
         op: Operation::WorkerSnapshotsRelease,
         local_only: true,
-        capability: None,
+        capability: Some("workspace_snapshots"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/v1/worker/sessions/{id}/snapshots",
+        op: Operation::WorkerSessionsSnapshotsTake,
+        local_only: true,
+        capability: Some("workspace_snapshots"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/v1/worker/sessions/{id}/snapshots/{snapshot}",
+        op: Operation::WorkerSessionsSnapshotsGet,
+        local_only: true,
+        capability: Some("workspace_snapshots"),
     },
     // WI 0143 pull routes: the daemon's own API only (local listener).
     RouteSpec {
@@ -1702,6 +1722,8 @@ fn worker_route(op: Operation, filter: MethodFilter) -> MethodRouter<Arc<AppStat
         }
         Operation::WorkerRunsCreate => axum::routing::on(filter, handle_create_run),
         Operation::WorkerSnapshotsRelease => axum::routing::on(filter, handle_release_snapshots),
+        Operation::WorkerSessionsSnapshotsTake => axum::routing::on(filter, handle_take_snapshot),
+        Operation::WorkerSessionsSnapshotsGet => axum::routing::on(filter, handle_get_snapshot),
         _ => unreachable!("non-worker operation"),
     }
 }
@@ -1936,19 +1958,66 @@ async fn handle_create_run(
     .await
 }
 
+type SnapshotBody =
+    Result<Json<super::git_auth::SessionBody>, axum::extract::rejection::JsonRejection>;
+
+/// The request and its `git_auth`, or the refusal to answer with.
+fn snapshot_request<T: serde::de::DeserializeOwned>(
+    input: SnapshotBody,
+) -> Result<(T, Option<Arc<crate::data::git_transport::GitAuthSpec>>), Response> {
+    let body = super::git_auth::decode(input).map_err(IntoResponse::into_response)?;
+    let request = serde_json::from_value(body.value).map_err(|e| bad_request(e.to_string()))?;
+    Ok((request, body.git_auth.0))
+}
+
+async fn handle_take_snapshot(
+    State(state): State<Arc<AppState>>,
+    AxumPath(session): AxumPath<String>,
+    input: SnapshotBody,
+) -> Response {
+    let (request, git_auth) = match snapshot_request(input) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match session_snapshots::take(&state, &session, request, git_auth).await {
+        Ok(view) if view.state == crate::data::session_snapshots::SnapshotStage::Pending => {
+            (StatusCode::ACCEPTED, Json(view)).into_response()
+        }
+        Ok(view) => Json(view).into_response(),
+        Err(error) => admission_error(error, &session),
+    }
+}
+
+#[derive(Deserialize)]
+struct SnapshotQuery {
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+async fn handle_get_snapshot(
+    State(state): State<Arc<AppState>>,
+    AxumPath((session, id)): AxumPath<(String, String)>,
+    Query(query): Query<SnapshotQuery>,
+) -> Response {
+    if query.wait_ms > 30_000 {
+        return bad_request("wait_ms must be from 0 to 30000");
+    }
+    let wait = std::time::Duration::from_millis(query.wait_ms);
+    match session_snapshots::get(&state, &session, &id, wait).await {
+        Ok(view) => Json(view).into_response(),
+        Err(error) => admission_error(error, &session),
+    }
+}
+
 async fn handle_release_snapshots(
     State(state): State<Arc<AppState>>,
-    input: Result<Json<super::git_auth::SessionBody>, axum::extract::rejection::JsonRejection>,
+    input: SnapshotBody,
 ) -> Response {
-    let body = match super::git_auth::decode(input) {
-        Ok(body) => body,
-        Err(error) => return error.into_response(),
-    };
-    let request = match serde_json::from_value(body.value) {
+    let (request, git_auth) = match snapshot_request(input) {
         Ok(request) => request,
-        Err(error) => return bad_request(error.to_string()),
+        Err(response) => return response,
     };
-    match worker_snapshots::release(&state, request, body.git_auth.0).await {
+    match worker_snapshots::release(&state, request, git_auth).await {
         Ok(released) => Json(released).into_response(),
         Err(error) => admission_error(error, ""),
     }
@@ -1974,6 +2043,7 @@ async fn create_submission(
             push: body.push,
             git_auth: body.git_auth.0,
             project: body.project,
+            snapshots: body.snapshots,
         },
         labels: body.labels,
     };

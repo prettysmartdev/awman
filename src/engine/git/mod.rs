@@ -16,9 +16,16 @@ pub mod auth_classify;
 pub mod checkout_allocation;
 mod command_result;
 pub mod credential_socket;
+mod file_list;
 pub mod frontend;
 mod host_command;
+mod index_times;
 pub mod lease_transport;
+mod live_commit;
+mod merge;
+mod merge_config;
+mod nested;
+mod nested_head;
 mod orphans;
 mod protected_layout;
 pub mod pull_request;
@@ -27,6 +34,8 @@ pub mod push_retry;
 pub mod remote_push;
 mod session_worktree;
 pub mod snapshot;
+mod snapshot_record;
+mod snapshot_submodule;
 pub mod teardown;
 pub mod transport;
 
@@ -34,7 +43,14 @@ pub use checkout_allocation::{
     BranchMode, CheckoutCreateError, CheckoutNameProbe, CreatedCheckout, NameConflict,
     ALLOCATION_RACE_RETRIES,
 };
+use file_list::nul_separated;
 pub use frontend::{GitCommand, GitFrontend};
+use host_command::PrivateIndex;
+use live_commit::{Commit, CommitResult, LogSink};
+use merge::{FastForward, Merge, Merged, Squashed};
+pub use merge::{StagedAs, UnmergedSides};
+pub use nested::NestedRepositories;
+use nested::IGNORE_NESTED_EDITS;
 pub use protected_layout::plan_layout;
 pub use session_worktree::{FetchLocalOutcome, WorktreeChanges, WorktreeEntry, WorktreeUpdate};
 pub use teardown::{DirectoryOutcome, TeardownMode, WorktreeTeardown};
@@ -58,11 +74,13 @@ fn run_git_logged(
     cwd: &Path,
     sink: &mut dyn GitFrontend,
 ) -> Result<std::process::Output, EngineError> {
-    run_git_logged_env(snapshot, args, cwd, &[], sink)
+    let command = |snapshot: &_, cwd: &_| host_command::command(snapshot, cwd);
+    run_git_logged_as(command, snapshot, args, cwd, sink)
 }
 
 /// Run a read-only Git query through the normal frontend path, with optional
-/// index refresh locks disabled. Intentional mutations keep using
+/// index refresh locks disabled. Used before and after a merge, where a large
+/// checkout may take its time. Intentional mutations keep using
 /// [`run_git_logged`] and therefore retain Git's normal locking behavior.
 fn run_git_logged_observation(
     snapshot: &crate::data::config::env::EnvSnapshot,
@@ -70,15 +88,45 @@ fn run_git_logged_observation(
     cwd: &Path,
     sink: &mut dyn GitFrontend,
 ) -> Result<std::process::Output, EngineError> {
-    run_git_logged_env(snapshot, args, cwd, &[("GIT_OPTIONAL_LOCKS", "0")], sink)
+    sink.command_started(&GitCommand::new(args));
+    let output = PrivateIndex::open(snapshot, cwd)?.output_within(args, live_commit::TIMEOUT)?;
+    log_git_output(&output, sink);
+    Ok(output)
 }
 
-/// [`run_git_logged`] with extra environment variables for the child.
+/// [`run_git_logged`] for a command that contacts a remote, with extra
+/// environment variables for the child.
 fn run_git_logged_env(
     snapshot: &crate::data::config::env::EnvSnapshot,
     args: &[&str],
     cwd: &Path,
     env: &[(&str, &str)],
+    sink: &mut dyn GitFrontend,
+) -> Result<std::process::Output, EngineError> {
+    let command = |snapshot: &_, cwd: &_| {
+        let mut command = remote_command(snapshot, cwd)?;
+        command.envs(env.iter().copied());
+        Ok(command)
+    };
+    run_git_logged_as(command, snapshot, args, cwd, sink)
+}
+
+fn remote_command(
+    snapshot: &crate::data::config::env::EnvSnapshot,
+    cwd: &Path,
+) -> Result<std::process::Command, EngineError> {
+    let guard = transport::TransportGuard::new(Default::default());
+    host_command::remote_command(snapshot, cwd, &guard)
+}
+
+fn run_git_logged_as(
+    build: impl FnOnce(
+        &crate::data::config::env::EnvSnapshot,
+        &Path,
+    ) -> Result<std::process::Command, EngineError>,
+    snapshot: &crate::data::config::env::EnvSnapshot,
+    args: &[&str],
+    cwd: &Path,
     sink: &mut dyn GitFrontend,
 ) -> Result<std::process::Output, EngineError> {
     let command = GitCommand::new(args);
@@ -87,9 +135,8 @@ fn run_git_logged_env(
     // writes the same `$ git …` line this function used to compose itself
     // (F-45), so nothing changes for a frontend that has not opted in.
     sink.command_started(&command);
-    let output = host_command::command(snapshot, cwd)?
+    let output = build(snapshot, cwd)?
         .args(args)
-        .envs(env.iter().copied())
         .current_dir(cwd)
         .output()
         .map_err(|e| EngineError::Git(format!("invoke `{cmd_str}`: {e}")))?;
@@ -115,7 +162,7 @@ fn run_git_logged_cancellable(
     let io = |e: std::io::Error| EngineError::Git(format!("invoke `{cmd_str}`: {e}"));
     let mut stdout = tempfile::tempfile().map_err(io)?;
     let mut stderr = tempfile::tempfile().map_err(io)?;
-    let mut git = host_command::command_guarded(
+    let mut git = host_command::remote_command(
         snapshot,
         cwd,
         &transport::TransportGuard::new(cancel.clone()),
@@ -231,20 +278,13 @@ pub enum CommitAllOutcome {
     NothingToCommit,
 }
 
-/// The identity overrides followed by `rest`: the full argument list after `git`.
-fn with_overrides<'a>(identity: &'a CommitIdentity, rest: &[&'a str]) -> Vec<&'a str> {
-    let mut args: Vec<&str> = identity.overrides.iter().map(String::as_str).collect();
-    args.extend_from_slice(rest);
-    args
-}
-
 /// The commit message a squash merge of `branch` is recorded with.
 pub fn squash_commit_message(branch: &str) -> String {
     format!("Implement {branch}")
 }
 
 /// `EngineError::MergeFailed` for a merge command (`args`, after `git`) that
-/// exited non-zero with `output`.
+/// exited non-zero with `output` after the merge was in the checkout.
 fn merge_failed(
     branch: &str,
     worktree_path: &Path,
@@ -254,11 +294,33 @@ fn merge_failed(
 ) -> EngineError {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = [stdout.trim(), stderr.trim()]
+    // A signal-terminated git has no exit code; report it as a failure.
+    let exit_code = output.status.code().unwrap_or(1);
+    let output = [stdout.trim(), stderr.trim()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
+    merge_failed_with(
+        branch,
+        worktree_path,
+        git_root,
+        args,
+        exit_code,
+        output,
+        true,
+    )
+}
+
+fn merge_failed_with(
+    branch: &str,
+    worktree_path: &Path,
+    git_root: &Path,
+    args: &[&str],
+    exit_code: i32,
+    output: String,
+    started: bool,
+) -> EngineError {
     EngineError::MergeFailed(Box::new(MergeFailedDetail {
         branch: branch.to_string(),
         worktree_path: worktree_path.to_path_buf(),
@@ -275,9 +337,9 @@ fn merge_failed(
             }))
             .collect::<Vec<_>>()
             .join(" "),
-        // A signal-terminated git has no exit code; report it as a failure.
-        exit_code: output.status.code().unwrap_or(1),
-        output: combined,
+        exit_code,
+        output,
+        started,
     }))
 }
 
@@ -451,6 +513,7 @@ impl GitEngine {
     }
 
     /// Returns whether the worktree at `path` has zero uncommitted changes.
+    /// Edits inside a submodule do not count; see [`Self::nested_repositories`].
     pub fn is_clean(&self, path: &Path) -> Result<bool, EngineError> {
         Ok(self.uncommitted_files(path)?.is_empty())
     }
@@ -507,19 +570,17 @@ impl GitEngine {
             }
             Ok(())
         }
-        let output = host_command::command(&self.env, root)?
-            .args([
-                "-c",
-                "core.fsmonitor=false",
+        let output = host_command::bounded_output(
+            host_command::command(&self.env, root)?.args([
                 "ls-files",
                 "-z",
                 "--cached",
                 "--others",
                 "--exclude-standard",
-            ])
-            .current_dir(root)
-            .output()
-            .map_err(|e| EngineError::Git(e.to_string()))?;
+            ]),
+            host_command::CONTENT_TIMEOUT,
+            "`git ls-files`",
+        )?;
         if !output.status.success() {
             return Err(EngineError::Git(
                 String::from_utf8_lossy(&output.stderr).into(),
@@ -527,11 +588,7 @@ impl GitEngine {
         }
         let mut hash = Sha256::new();
         hash.update(self.head_sha(root)?);
-        let mut paths: Vec<&[u8]> = output
-            .stdout
-            .split(|b| *b == 0)
-            .filter(|p| !p.is_empty())
-            .collect();
+        let mut paths: Vec<&[u8]> = nul_separated(&output.stdout).collect();
         paths.sort_unstable();
         paths.dedup();
         for path in paths {
@@ -543,13 +600,11 @@ impl GitEngine {
         Ok(hash.finalize().to_vec())
     }
 
-    /// `git status --porcelain` lines (one per uncommitted file).
+    /// `git status --porcelain` lines (one per uncommitted file). A submodule
+    /// is listed when it is at another commit, not for edits inside it.
     pub fn uncommitted_files(&self, path: &Path) -> Result<Vec<String>, EngineError> {
-        let output = host_command::observation_command(&self.env, path)?
-            .args(["status", "--porcelain"])
-            .current_dir(path)
-            .output()
-            .map_err(|e| EngineError::Git(format!("invoke `git status --porcelain`: {e}")))?;
+        let args = ["status", "--porcelain", IGNORE_NESTED_EDITS];
+        let output = PrivateIndex::open(&self.env, path)?.output(&args)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(EngineError::Git(format!(
@@ -578,10 +633,11 @@ impl GitEngine {
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
+            IGNORE_NESTED_EDITS,
             "--",
         ];
         args.extend(paths.iter().map(String::as_str));
-        let stdout = run_git_summary(&self.env, &args, root)?;
+        let stdout = query(&PrivateIndex::open(&self.env, root)?, &args)?;
         let mut out = std::collections::HashSet::new();
         let mut records = stdout.split('\0');
         while let Some(record) = records.next() {
@@ -605,29 +661,39 @@ impl GitEngine {
     /// status entry as Added with zero counts, matching the sidebar's former
     /// behavior exactly.
     pub fn diff_summary(&self, root: &Path) -> Result<GitDiffSummary, EngineError> {
-        let porcelain_out = run_git_summary(&self.env, &["status", "--porcelain"], root)?;
+        // One configuration and index for every query below.
+        let private = PrivateIndex::open(&self.env, root)?;
+        let porcelain_out = query(&private, &["status", "--porcelain", IGNORE_NESTED_EDITS])?;
         let porcelain = parse_porcelain_status(&porcelain_out);
 
         // Empty output means detached HEAD; surface it as None so callers can
         // choose their own presentation fallback.
-        let branch = run_git_summary(&self.env, &["branch", "--show-current"], root)
+        let branch = query(&private, &["branch", "--show-current"])
             .ok()
             .map(|out| out.trim().to_string())
             .filter(|name| !name.is_empty());
 
+        // Without a line above, nothing differs from HEAD either.
+        if porcelain.is_empty() {
+            let mut summary = build_summary(&[], &[], &HashMap::new());
+            summary.branch = branch;
+            return Ok(summary);
+        }
+
         // numstat fails when there are no commits (no HEAD). Fall back to an
         // empty list + "no commits" flag so we still render the file set.
-        let (numstat, has_commits) =
-            match run_git_diff_summary(&self.env, &["diff", "--numstat", "HEAD"], root) {
-                Ok(out) => (parse_numstat(&out), true),
-                Err(numstat_error) => {
-                    if run_git_summary(&self.env, &["rev-parse", "--verify", "HEAD"], root).is_ok()
-                    {
-                        return Err(numstat_error);
-                    }
-                    (Vec::new(), false)
+        let (numstat, has_commits) = match query(
+            &private,
+            &["diff", IGNORE_NESTED_EDITS, "--numstat", "HEAD"],
+        ) {
+            Ok(out) => (parse_numstat(&out), true),
+            Err(numstat_error) => {
+                if query(&private, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+                    return Err(numstat_error);
                 }
-            };
+                (Vec::new(), false)
+            }
+        };
 
         // No-commits fallback: treat every file as Added with 0 line counts.
         if !has_commits {
@@ -831,11 +897,7 @@ impl GitEngine {
         } else {
             vec!["worktree", "add", wt_str, "-b", branch]
         };
-        let output = host_command::command(&self.env, git_root)?
-            .args(&args)
-            .current_dir(git_root)
-            .output()
-            .map_err(|e| EngineError::Git(format!("invoke `git worktree add`: {e}")))?;
+        let output = self.add_worktree(git_root, worktree_path, &args)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(EngineError::Git(format!(
@@ -844,6 +906,38 @@ impl GitEngine {
             )));
         }
         Ok(())
+    }
+
+    /// Run `args`, a `git worktree add` for `path`, in two steps: register the
+    /// worktree, then check its files out with settled settings. As with Git,
+    /// nothing is left of the worktree if the second step fails.
+    pub(in crate::engine::git) fn add_worktree<S: AsRef<std::ffi::OsStr>>(
+        &self,
+        repo: &Path,
+        path: &Path,
+        args: &[S],
+    ) -> Result<std::process::Output, EngineError> {
+        let added = host_command::command(&self.env, repo)?
+            .args(&args[..2])
+            .arg("--no-checkout")
+            .args(&args[2..])
+            .current_dir(repo)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| EngineError::Git(format!("invoke `git worktree add`: {e}")))?;
+        if !added.status.success() {
+            return Ok(added);
+        }
+        // What `git worktree add` itself runs.
+        let reset = ["reset", "--hard", "--no-recurse-submodules"];
+        let filled = host_command::settled_output(&self.env, path, &reset);
+        if !matches!(&filled, Ok(output) if output.status.success()) {
+            let _ = self.teardown_worktree(repo, path, TeardownMode::Discard, None);
+            return filled;
+        }
+        let mut output = added;
+        output.stdout.extend(filled?.stdout);
+        Ok(output)
     }
 
     /// Remove a worktree, discarding its contents: registration and
@@ -857,74 +951,20 @@ impl GitEngine {
             .complete()
     }
 
-    /// Squash-merge `branch` into the current branch and commit `Implement <branch>`.
-    /// Returns `EngineError::MergeFailed` when either command fails.
+    /// [`Self::merge_branch_logged`] as one squash commit, for callers without a
+    /// frontend.
     pub fn merge_branch(
         &self,
         git_root: &Path,
         branch: &str,
         worktree_path: &Path,
     ) -> Result<(), EngineError> {
-        let args = ["merge", "--squash", branch];
-        let output = host_command::command(&self.env, git_root)?
-            .args(args)
-            .current_dir(git_root)
-            .output()
-            .map_err(|e| EngineError::Git(format!("invoke `git merge --squash`: {e}")))?;
-        if !output.status.success() {
-            return Err(merge_failed(
-                branch,
-                worktree_path,
-                git_root,
-                &args,
-                &output,
-            ));
-        }
-        let message = squash_commit_message(branch);
-        let args = ["commit", "-m", &message];
-        let output = host_command::command(&self.env, git_root)?
-            .args(args)
-            .current_dir(git_root)
-            .output()
-            .map_err(|e| EngineError::Git(format!("invoke `git commit`: {e}")))?;
-        if !output.status.success() {
-            return Err(merge_failed(
-                branch,
-                worktree_path,
-                git_root,
-                &args,
-                &output,
-            ));
-        }
-        Ok(())
+        self.merge_branch_logged(git_root, branch, worktree_path, true, &mut LogSink)
     }
 
+    /// As [`Self::commit_all_logged`], with warnings in awman's own log.
     pub fn commit_all(&self, path: &Path, message: &str) -> Result<(), EngineError> {
-        let add = host_command::command(&self.env, path)?
-            .args(["add", "-A"])
-            .current_dir(path)
-            .output()
-            .map_err(|e| EngineError::Git(format!("invoke `git add -A`: {e}")))?;
-        if !add.status.success() {
-            let stderr = String::from_utf8_lossy(&add.stderr);
-            return Err(EngineError::Git(format!(
-                "git add -A failed: {}",
-                stderr.trim()
-            )));
-        }
-        let commit = host_command::command(&self.env, path)?
-            .args(["commit", "-m", message])
-            .current_dir(path)
-            .output()
-            .map_err(|e| EngineError::Git(format!("invoke `git commit`: {e}")))?;
-        if !commit.status.success() {
-            let stderr = String::from_utf8_lossy(&commit.stderr);
-            return Err(EngineError::Git(format!(
-                "git commit failed: {}",
-                stderr.trim()
-            )));
-        }
-        Ok(())
+        self.commit_all_logged(path, message, &mut LogSink)
     }
 
     pub fn delete_branch(&self, git_root: &Path, branch: &str) -> Result<(), EngineError> {
@@ -1008,7 +1048,7 @@ impl GitEngine {
         subdir: &str,
     ) -> Result<SparseCloneOutcome, EngineError> {
         let outcome = self.clone_repo_sparse_inner(url, dest, subdir, &mut |args, cwd| {
-            host_command::command(&self.env, cwd)?
+            remote_command(&self.env, cwd)?
                 .args(args)
                 // Blob-filtered checkouts fetch selected blobs from the
                 // promisor remote; ordinary host Git operations disallow it.
@@ -1139,7 +1179,7 @@ impl GitEngine {
     }
 
     fn pull_latest_with(&self, repo_dir: &Path, fetch_args: &[&str]) -> Result<(), EngineError> {
-        let fetch = host_command::command(&self.env, repo_dir)?
+        let fetch = remote_command(&self.env, repo_dir)?
             .args(fetch_args)
             .env("GIT_NO_LAZY_FETCH", "0")
             .current_dir(repo_dir)
@@ -1153,7 +1193,7 @@ impl GitEngine {
                 stderr.trim()
             )));
         }
-        let reset = host_command::command(&self.env, repo_dir)?
+        let reset = remote_command(&self.env, repo_dir)?
             .args(["reset", "--hard", "origin/HEAD"])
             .env("GIT_NO_LAZY_FETCH", "0")
             .current_dir(repo_dir)
@@ -1232,7 +1272,7 @@ impl GitEngine {
     /// remote's default branch. This intentionally discards local changes in
     /// a managed library clone.
     pub fn pull_latest(&self, repo_dir: &Path) -> Result<(), EngineError> {
-        let fetch = host_command::command(&self.env, repo_dir)?
+        let fetch = remote_command(&self.env, repo_dir)?
             .args(["fetch", "origin"])
             .current_dir(repo_dir)
             .output()
@@ -1273,8 +1313,11 @@ impl GitEngine {
         // exists or (b) exactly one remote has the branch (git auto-creates
         // a tracking branch). Try this first so we don't need a separate
         // remote-branch probe.
+        //
+        // Every `checkout` here has `-q`: without it, Git ends with a list of
+        // the local changes, and starts `git status` in each submodule for it.
         let output = host_command::command(&self.env, path)?
-            .args(["checkout", branch])
+            .args(["checkout", "-q", branch])
             .current_dir(path)
             .output()
             .map_err(|e| EngineError::Git(format!("invoke `git checkout`: {e}")))?;
@@ -1285,7 +1328,7 @@ impl GitEngine {
         // Fall back: branch exists neither locally nor on any remote — create
         // it from the current HEAD.
         let output = host_command::command(&self.env, path)?
-            .args(["checkout", "-b", branch])
+            .args(["checkout", "-q", "-b", branch])
             .current_dir(path)
             .output()
             .map_err(|e| EngineError::Git(format!("invoke `git checkout -b`: {e}")))?;
@@ -1672,7 +1715,12 @@ impl GitEngine {
         path: &Path,
         sink: &mut dyn GitFrontend,
     ) -> Result<Vec<String>, EngineError> {
-        let output = run_git_logged_observation(&self.env, &["status", "--porcelain"], path, sink)?;
+        let output = run_git_logged_observation(
+            &self.env,
+            &["status", "--porcelain", IGNORE_NESTED_EDITS],
+            path,
+            sink,
+        )?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(EngineError::Git(format!(
@@ -1688,47 +1736,50 @@ impl GitEngine {
             .collect())
     }
 
+    /// Commit every change of the work tree that isn't ignored. Git never looks
+    /// into a nested repository; what is left out is reported as a warning.
+    /// Nothing to commit is an error, unless there was such a warning: what
+    /// the caller saw as a change can then be exactly what was left out.
     pub fn commit_all_logged(
         &self,
         path: &Path,
         message: &str,
         sink: &mut dyn GitFrontend,
     ) -> Result<(), EngineError> {
-        let add = run_git_logged(&self.env, &["add", "-A"], path, sink)?;
-        if !add.status.success() {
-            let stderr = String::from_utf8_lossy(&add.stderr);
-            return Err(EngineError::Git(format!(
-                "git add -A failed: {}",
-                stderr.trim()
-            )));
-        }
-        let commit = run_git_logged(&self.env, &["commit", "-m", message], path, sink)?;
-        if !commit.status.success() {
-            let stderr = String::from_utf8_lossy(&commit.stderr);
-            return Err(EngineError::Git(format!(
-                "git commit failed: {}",
-                stderr.trim()
-            )));
-        }
-        Ok(())
+        let commit = Commit {
+            stage_all: true,
+            overrides: &[],
+            args: &["commit", "-m", message],
+            empty_merge: true,
+            parent: None,
+        };
+        self.commit_live(path, commit, sink)?.into_result()
     }
 
     /// `git stash push --include-untracked -m <message>` at `git_root`.
     ///
     /// A non-zero exit is `EngineError::Git` with git's stderr; the caller
-    /// treats it as an abort of the merge.
+    /// treats it as an abort of the merge. So is a submodule or another
+    /// repository in the work tree: `git stash` always looks inside those and
+    /// has no option against it.
     pub fn stash_push_logged(
         &self,
         git_root: &Path,
         message: &str,
         sink: &mut dyn GitFrontend,
     ) -> Result<(), EngineError> {
-        let output = run_git_logged(
-            &self.env,
-            &["stash", "push", "--include-untracked", "-m", message],
-            git_root,
-            sink,
-        )?;
+        let nested = self.nested_repositories(git_root)?;
+        if !nested.is_empty() {
+            return Err(EngineError::Git(format!(
+                "nothing was stashed: `git stash` also looks inside submodules and nested repositories, which awman does not do ({}). Stash or commit the changes in {} yourself, then merge again",
+                nested.summary(),
+                git_root.display()
+            )));
+        }
+        let args = ["stash", "push", "--include-untracked", "-m", message];
+        sink.command_started(&GitCommand::new(&args));
+        let output = host_command::settled_output(&self.env, git_root, &args)?;
+        log_git_output(&output, sink);
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(EngineError::Git(format!(
@@ -1788,7 +1839,9 @@ impl GitEngine {
         } else {
             vec!["worktree", "add", wt_str, "-b", branch, &base]
         };
-        let output = run_git_logged(&self.env, &args, git_root, sink)?;
+        sink.command_started(&GitCommand::new(&args));
+        let output = self.add_worktree(git_root, worktree_path, &args)?;
+        log_git_output(&output, sink);
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let mut message = format!("git worktree add failed: {}", stderr.trim());
@@ -1849,12 +1902,17 @@ impl GitEngine {
             .complete()
     }
 
-    /// Merge `branch` into the current branch. With `squash: true` this stages
-    /// the changes via `git merge --squash` and commits `Implement <branch>`;
-    /// with `squash: false` it runs a plain `git merge`, preserving the
-    /// branch's individual commits (fast-forwarding when possible).
-    /// Returns `EngineError::MergeFailed` (with the failing command, its exit
-    /// code and output) when `git merge` or the squash commit fails.
+    /// Merge `branch` into what `git_root` has checked out: the current branch,
+    /// or a detached `HEAD`. With `squash`, its changes become one commit
+    /// `Implement <branch>`; otherwise the branch's own commits are kept, and
+    /// a merge commit is made if a fast-forward isn't possible.
+    ///
+    /// Git doesn't run in the work tree for this ([`merge`]), so no nested
+    /// repository's configuration and no `branch.<name>.mergeOptions` has a
+    /// say. Returns `EngineError::MergeFailed`, with the equivalent Git command
+    /// and what Git reported, when there is a conflict (left in the checkout as
+    /// `git merge` leaves it) or the merge could not start (nothing changed).
+    /// Any other error took back what was changed, or says that it could not.
     pub fn merge_branch_logged(
         &self,
         git_root: &Path,
@@ -1863,52 +1921,88 @@ impl GitEngine {
         squash: bool,
         sink: &mut dyn GitFrontend,
     ) -> Result<(), EngineError> {
-        if !squash {
-            let message = format!("Merge {branch}");
-            let args = ["merge", "-m", &message, branch];
-            let output = run_git_logged(&self.env, &args, git_root, sink)?;
-            if !output.status.success() {
-                return Err(merge_failed(
-                    branch,
-                    worktree_path,
-                    git_root,
-                    &args,
-                    &output,
-                ));
-            }
-            return Ok(());
-        }
-        let args = ["merge", "--squash", branch];
-        let output = run_git_logged(&self.env, &args, git_root, sink)?;
-        if !output.status.success() {
-            return Err(merge_failed(
+        self.require_host_merge(git_root)?;
+        let command = merge::branch_command(branch, squash);
+        let args: Vec<&str> = command.iter().map(String::as_str).collect();
+        let failed = |code, output, started| {
+            merge_failed_with(
                 branch,
                 worktree_path,
                 git_root,
                 &args,
-                &output,
-            ));
+                code,
+                output,
+                started,
+            )
+        };
+        let Some(merge) = Merge::open(self, git_root, branch, "branch")? else {
+            let output = format!("merge: {branch} - not something we can merge");
+            return Err(failed(1, output, false));
+        };
+        let merged = if squash {
+            merge.squash(sink)?
+        } else {
+            let message = format!("Merge {branch}");
+            merge.commit(FastForward::Allowed, Some(&message), &[], true, sink)?
+        };
+        merge::report(&merge, &merged, &format!("'{branch}'"), sink)?;
+        match merged {
+            Merged::AlreadyUpToDate | Merged::Done { .. } => Ok(()),
+            Merged::NoChanges => {
+                sink.write_message(UserMessage {
+                    level: MessageLevel::Info,
+                    text: "squash merge staged no changes (branch already up to date)".to_string(),
+                });
+                Ok(())
+            }
+            Merged::Staged(squashed) => {
+                self.commit_squash(&merge, &squashed, git_root, branch, worktree_path, sink)
+            }
+            Merged::Conflict { output, .. } => Err(failed(1, output, true)),
+            Merged::Refused { exit_code, output } => Err(failed(exit_code, output, false)),
         }
-        if !self.has_staged_changes_logged(git_root, sink)? {
-            sink.write_message(UserMessage {
-                level: MessageLevel::Info,
-                text: "squash merge staged no changes (branch already up to date)".to_string(),
-            });
-            return Ok(());
-        }
+    }
+
+    /// Commit what a squash merge staged.
+    fn commit_squash(
+        &self,
+        merge: &Merge<'_>,
+        squashed: &Squashed,
+        git_root: &Path,
+        branch: &str,
+        worktree_path: &Path,
+        sink: &mut dyn GitFrontend,
+    ) -> Result<(), EngineError> {
         let message = squash_commit_message(branch);
         let args = ["commit", "-m", &message];
-        let output = run_git_logged(&self.env, &args, git_root, sink)?;
-        if !output.status.success() {
-            return Err(merge_failed(
+        let commit = Commit {
+            stage_all: false,
+            overrides: &[],
+            args: &args,
+            empty_merge: true,
+            parent: Some(merge.head()),
+        };
+        let failed = |code, output| {
+            merge_failed_with(branch, worktree_path, git_root, &args, code, output, true)
+        };
+        match self.commit_live(git_root, commit, sink) {
+            Ok(CommitResult::Committed) => Ok(()),
+            Ok(CommitResult::Nothing { .. }) => Err(failed(1, "nothing to commit".into())),
+            Ok(CommitResult::Failed(output)) => Err(merge_failed(
                 branch,
                 worktree_path,
                 git_root,
                 &args,
                 &output,
-            ));
+            )),
+            // The files belong to the old commit: a commit of them on the new
+            // one would undo what that has changed.
+            Ok(CommitResult::HeadMoved) => {
+                let error = EngineError::Git("HEAD changed meanwhile; retry".into());
+                Err(merge.undo_squash(squashed, &error))
+            }
+            Err(error) => Err(failed(1, error.to_string())),
         }
-        Ok(())
     }
 
     /// Current commit identity, used to detect an agent replacing a pending squash.
@@ -1984,7 +2078,13 @@ impl GitEngine {
         // locks are disabled.
         let output = run_git_logged_observation(
             &self.env,
-            &["diff-files", "--name-only", "--diff-filter=U", "-z"],
+            &[
+                "diff-files",
+                IGNORE_NESTED_EDITS,
+                "--name-only",
+                "--diff-filter=U",
+                "-z",
+            ],
             git_root,
             sink,
         )?;
@@ -2078,8 +2178,10 @@ impl GitEngine {
         .unwrap_or(false)
     }
 
-    /// `git --literal-pathspecs add -- <paths>`. A path one side of the merge deleted is staged
-    /// as a deletion, as `git add` does for any removed tracked file.
+    /// Stage these literal paths. A path one side of the merge deleted is
+    /// staged as a deletion, as `git add` does for any removed tracked file. A
+    /// submodule in conflict gets the commit that is checked out in it. What
+    /// is outside a sparse checkout is not staged, with a warning.
     pub fn stage_paths_logged(
         &self,
         git_root: &Path,
@@ -2089,17 +2191,7 @@ impl GitEngine {
         if paths.is_empty() {
             return Ok(());
         }
-        let mut args = vec!["--literal-pathspecs", "add", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        let output = run_git_logged(&self.env, &args, git_root, sink)?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(EngineError::Git(format!(
-                "git add failed: {}",
-                stderr.trim()
-            )));
-        }
-        Ok(())
+        self.stage_live(git_root, paths, sink)
     }
 
     /// Complete a resolved merge: `git commit --no-edit` when `message` is
@@ -2115,15 +2207,14 @@ impl GitEngine {
             None => vec!["commit", "--no-edit"],
             Some(m) => vec!["commit", "-m", m],
         };
-        let output = run_git_logged(&self.env, &args, git_root, sink)?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(EngineError::Git(format!(
-                "git commit failed: {}",
-                stderr.trim()
-            )));
-        }
-        Ok(())
+        let commit = Commit {
+            stage_all: false,
+            overrides: &[],
+            args: &args,
+            empty_merge: true,
+            parent: None,
+        };
+        self.commit_live(git_root, commit, sink)?.into_result()
     }
 
     pub fn delete_branch_logged(
@@ -2192,7 +2283,7 @@ impl GitEngine {
         repo_dir: &Path,
         sink: &mut dyn GitFrontend,
     ) -> Result<(), EngineError> {
-        let fetch = run_git_logged(&self.env, &["fetch", "origin"], repo_dir, sink)?;
+        let fetch = run_git_logged_env(&self.env, &["fetch", "origin"], repo_dir, &[], sink)?;
         if !fetch.status.success() {
             let stderr = String::from_utf8_lossy(&fetch.stderr);
             return Err(EngineError::Git(format!(
@@ -2228,11 +2319,11 @@ impl GitEngine {
         branch: &str,
         sink: &mut dyn GitFrontend,
     ) -> Result<&'static str, EngineError> {
-        let output = run_git_logged(&self.env, &["checkout", branch], path, sink)?;
+        let output = run_git_logged(&self.env, &["checkout", "-q", branch], path, sink)?;
         if output.status.success() {
             return Ok("checked-out");
         }
-        let output = run_git_logged(&self.env, &["checkout", "-b", branch], path, sink)?;
+        let output = run_git_logged(&self.env, &["checkout", "-q", "-b", branch], path, sink)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(EngineError::Git(format!(
@@ -2284,7 +2375,12 @@ impl GitEngine {
         sink: &mut dyn GitFrontend,
     ) -> Result<&'static str, EngineError> {
         let target = format!("refs/remotes/origin/{branch}");
-        let output = run_git_logged(&self.env, &["checkout", "-B", branch, &target], repo, sink)?;
+        let output = run_git_logged(
+            &self.env,
+            &["checkout", "-q", "-B", branch, &target],
+            repo,
+            sink,
+        )?;
         if !output.status.success() {
             return Err(EngineError::Git(
                 String::from_utf8_lossy(&output.stderr).trim().into(),
@@ -2380,7 +2476,7 @@ impl GitEngine {
     ) -> Result<(), EngineError> {
         let output = run_git_logged(
             &self.env,
-            &["checkout", "--no-track", "-b", branch, start_point],
+            &["checkout", "-q", "--no-track", "-b", branch, start_point],
             repo,
             sink,
         )?;
@@ -2394,9 +2490,10 @@ impl GitEngine {
         Ok(())
     }
 
-    /// `git merge --no-ff --no-edit origin/<merge_ref>` in `repo`, committing as
-    /// `identity`. A missing `origin/<merge_ref>` is an error; a conflict is aborted
-    /// (`git merge --abort`) and reported with the conflicting paths.
+    /// Merge `origin/<merge_ref>` into what `repo` has checked out, always with
+    /// a merge commit, as `identity` and with Git's own message for it. A
+    /// missing `origin/<merge_ref>` is an error, and so is a conflict, which
+    /// names the conflicting paths. Either leaves the clone as it was.
     pub fn merge_ref_logged(
         &self,
         repo: &Path,
@@ -2413,30 +2510,30 @@ impl GitEngine {
             )));
         }
         let target = format!("refs/remotes/origin/{merge_ref}");
-        let args = with_overrides(identity, &["merge", "--no-ff", "--no-edit", &target]);
-        let output = run_git_logged(&self.env, &args, repo, sink)?;
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if stdout.contains("Already up to date") {
-                return Ok(MergeRefOutcome::AlreadyUpToDate);
-            }
-            return Ok(MergeRefOutcome::Merged {
-                sha: self.head_sha(repo)?,
-            });
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let conflicting_paths = self.unmerged_paths_logged(repo, sink).unwrap_or_default();
-        // Leave the clone at the pre-merge HEAD. A failed abort is logged and ignored.
-        let _ = run_git_logged(&self.env, &["merge", "--abort"], repo, sink);
-        if conflicting_paths.is_empty() {
-            Err(EngineError::Git(format!(
-                "git merge {target} failed: {stderr}"
-            )))
-        } else {
-            Err(EngineError::MergeRefConflict {
+        self.require_host_merge(repo)?;
+        let failed = |output: String| {
+            EngineError::Git(format!("git merge {target} failed: {}", output.trim()))
+        };
+        let merge = Merge::open(self, repo, &target, "remote-tracking branch")?
+            .ok_or_else(|| failed("not something we can merge".into()))?;
+        let overrides = &identity.overrides;
+        let merged = merge.commit(FastForward::Never, None, overrides, false, sink)?;
+        merge::report(&merge, &merged, &format!("'origin/{merge_ref}'"), sink)?;
+        match merged {
+            Merged::Done { commit, .. } => Ok(MergeRefOutcome::Merged { sha: commit }),
+            // Without a path, only Git's message says what the conflict is.
+            Merged::Conflict { paths, output } if paths.is_empty() => Err(failed(output)),
+            Merged::Conflict { paths, .. } => Err(EngineError::MergeRefConflict {
                 merge_ref: merge_ref.to_string(),
-                conflicting_paths,
-            })
+                conflicting_paths: paths
+                    .iter()
+                    .map(|path| String::from_utf8_lossy(path).into_owned())
+                    .collect(),
+            }),
+            Merged::Refused { output, .. } => Err(failed(output)),
+            Merged::AlreadyUpToDate | Merged::Staged { .. } | Merged::NoChanges => {
+                Ok(MergeRefOutcome::AlreadyUpToDate)
+            }
         }
     }
 
@@ -2450,25 +2547,16 @@ impl GitEngine {
         identity: &CommitIdentity,
         sink: &mut dyn GitFrontend,
     ) -> Result<CommitAllOutcome, EngineError> {
-        let output = run_git_logged(&self.env, &["add", "-A", "--", "."], repo, sink)?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(EngineError::Git(format!(
-                "git add -A failed: {}",
-                stderr.trim()
-            )));
-        }
-        if !self.has_staged_changes_logged(repo, sink)? {
-            return Ok(CommitAllOutcome::NothingToCommit);
-        }
-        let args = with_overrides(identity, &["commit", "-m", message]);
-        let output = run_git_logged(&self.env, &args, repo, sink)?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(EngineError::Git(format!(
-                "git commit failed: {}",
-                stderr.trim()
-            )));
+        let commit = Commit {
+            stage_all: true,
+            overrides: &identity.overrides,
+            args: &["commit", "-m", message],
+            empty_merge: false,
+            parent: None,
+        };
+        match self.commit_live(repo, commit, sink)? {
+            CommitResult::Nothing { .. } => return Ok(CommitAllOutcome::NothingToCommit),
+            result => result.into_result()?,
         }
         Ok(CommitAllOutcome::Committed {
             sha: self.head_sha(repo)?,
@@ -2624,42 +2712,9 @@ pub fn build_summary(
     }
 }
 
-/// Run a git command with explicit args in `root`.
-fn run_git_summary(
-    snapshot: &crate::data::config::env::EnvSnapshot,
-    args: &[&str],
-    root: &Path,
-) -> Result<String, EngineError> {
-    let output = host_command::observation_command(snapshot, root)?
-        .args(args)
-        .current_dir(root)
-        .output()
-        .map_err(|e| EngineError::Git(format!("invoke `git {}`: {e}", args.join(" "))))?;
-    if !output.status.success() {
-        return Err(EngineError::Git(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// `git diff` may refresh index stat data even when optional locks are
-/// disabled. Give this read-only diff a private copy so any Git refresh stays
-/// outside the live repository index.
-fn run_git_diff_summary(
-    snapshot: &crate::data::config::env::EnvSnapshot,
-    args: &[&str],
-    root: &Path,
-) -> Result<String, EngineError> {
-    let (mut command, _private_index) =
-        host_command::private_index_observation_command(snapshot, root)?;
-    let output = command
-        .args(args)
-        .current_dir(root)
-        .output()
-        .map_err(|error| EngineError::Git(format!("invoke `git {}`: {error}", args.join(" "))))?;
+/// The output of one read-only query, which has to succeed.
+fn query(private: &PrivateIndex, args: &[&str]) -> Result<String, EngineError> {
+    let output = private.output(args)?;
     if !output.status.success() {
         return Err(EngineError::Git(format!(
             "git {} failed: {}",

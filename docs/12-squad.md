@@ -317,6 +317,20 @@ does. A
 directory task writes its own recipes, so its pool only needs agents awman
 knows: the first run with a pool prepares every pool agent, and a recipe in
 the task context that the pool does not list is neither offered nor built.
+For both scheduled and manually triggered runs, Squad checks the host login
+for agents using managed Claude OAuth. If Squad cannot read the leader's
+credential, the run fails before building images. If Claude is an optional
+agent, Squad warns and leaves it out of the choices for this run.
+An explicit `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` supplied through
+an environment overlay takes precedence. You manage its renewal.
+
+When the leader's token is close to expiry, Squad waits up to 30 seconds
+for live refresh before sending the task. If the token is still expired,
+check the error in `awman squad show <name>`, restore the host login, run
+`awman ready --agent claude`, then retry with `awman squad trigger <name>`.
+The [refresh settings](07-configuration.md#control-credential-refresh-agentsauthrefresh)
+come from the daemon's global configuration.
+
 Every offered agent is prepared before the leader launches, so it can choose
 one for a workflow step without pausing later for image setup. The generated
 workflow's images are made ready once per run, so a failed rebuild is

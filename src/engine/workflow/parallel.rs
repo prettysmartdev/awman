@@ -567,9 +567,8 @@ impl WorkflowEngine {
     /// Delegate auth-failure recognition and refresh to the command-layer
     /// factory. Generic workflow code never knows an agent's signatures.
     ///
-    /// The guard is recorded before the recovery attempt: even if the host
-    /// refresh cannot advance, a matching failed step may be relaunched at most
-    /// once during this workflow invocation.
+    /// A stale refresh consumes the same allowance as a successful one.
+    /// Even an ordinary failure retry cannot request a second recovery.
     pub(super) async fn recover_auth_failure(
         &mut self,
         step_name: &str,
@@ -593,14 +592,18 @@ impl WorkflowEngine {
         else {
             return Ok(false);
         };
-        if !self
+        use super::factory::AuthRecovery;
+        let recovery = self
             .agent_factory
-            .recover_auth_failure(&agent, &output_tail)
-            .await?
-        {
+            .recover_auth_failure(step_name, &agent, &output_tail)
+            .await?;
+        if matches!(recovery, AuthRecovery::NotApplicable) {
             return Ok(false);
         }
         self.auth_retries_used.insert(step_name.to_string());
+        if matches!(recovery, AuthRecovery::Unchanged) {
+            return Ok(false);
+        }
         self.msg_warning(format!(
             "Step '{step_name}' failed authentication; retrying once after a credential refresh attempt"
         ));

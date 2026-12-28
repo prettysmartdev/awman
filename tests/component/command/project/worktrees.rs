@@ -291,6 +291,88 @@ fn dirty_worktrees_are_retained_and_secondaries_are_reported_not_published() {
 }
 
 #[test]
+fn an_unused_worktree_with_a_populated_submodule_is_kept_and_named() {
+    use awman_test_support::fixtures::RepoBuilder;
+    let s = crate::support::sandbox(
+        "command::project::worktrees::an_unused_worktree_with_a_populated_submodule_is_kept_and_named",
+    );
+    let f = fixture(&s, false, false);
+    let git = Arc::new(GitEngine::with_env(f.env.clone()));
+    // Git for Windows doesn't work in a directory with a `\\?\` path.
+    let plain = |path: &Path| {
+        let path = path.to_str().unwrap();
+        PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path))
+    };
+    let web_root = plain(&f.pin.bindings[1].host_root);
+    let sub = |root: &Path| {
+        RepoBuilder::at(&s, plain(root).join("sub"))
+            .file("f", "f")
+            .init();
+    };
+    sub(&web_root);
+    // awman's own commit leaves a nested repository out, so Git records it.
+    for args in [
+        &["add", "sub"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@awman.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "record sub",
+        ],
+    ] {
+        s.command("git")
+            .args(args)
+            .current_dir(&web_root)
+            .run()
+            .assert_success();
+    }
+    let mut set = ProjectWorktreePlan::new(
+        Arc::clone(&git),
+        &f.pin,
+        uuid::Uuid::new_v4(),
+        &name(),
+        WorkspaceAccess::ReadWrite,
+    )
+    .and_then(ProjectWorktreePlan::lease)
+    .unwrap();
+    let root = f.pin.primary_binding().host_root.clone();
+    let mut sink = Sink::default();
+    let checkouts = prepare_all(&mut set, &git, &root, &mut sink).unwrap();
+    // The source checkout's submodule was not looked into either.
+    let notice = "sub: awman did not check inside";
+    assert!(sink.0.iter().any(|m| m.starts_with(notice)));
+    let web = &checkouts[1].run_checkout;
+    // The same content, date and author give the recorded commit.
+    sub(web);
+    assert!(git.is_clean(web).unwrap());
+
+    let mut report = Sink::default();
+    let outcome = set.finalize_secondaries(&mut report);
+
+    assert_eq!(outcome.retained.len(), 1, "{:#?}", report.0);
+    assert!(web.join("sub/f").is_file());
+    let naming = |start: &str| report.0.iter().filter(|m| m.starts_with(start)).count();
+    assert_eq!(naming(notice), 1);
+    assert_eq!(naming("kept worktree "), 1, "{:#?}", report.0);
+
+    // Kept for another reason, or because a publication asked for it: the
+    // report of its state still names the submodule, once.
+    std::fs::write(web.join("work"), "work").unwrap();
+    for requested in [&[][..], &[checkouts[1].binding][..]] {
+        let mut report = Sink::default();
+        let outcome = set.finalize_secondaries_retaining(requested, &mut report);
+        assert_eq!(outcome.retained.len(), 1, "{:#?}", report.0);
+        assert!(outcome.retained[0].dirty);
+        let named = report.0.iter().filter(|m| m.starts_with(notice)).count();
+        assert_eq!(named, 1, "{requested:?}: {:#?}", report.0);
+    }
+}
+
+#[test]
 fn plain_directory_bindings_are_refused_before_any_worktree_is_created() {
     let s = crate::support::sandbox(
         "command::project::worktrees::plain_directory_bindings_are_refused_before_any_worktree_is_created",

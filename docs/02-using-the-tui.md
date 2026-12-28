@@ -119,7 +119,7 @@ for work server configuration and queue commands.
 
 Press **Ctrl+G** to show or hide changed files, line counts, and the current branch. The summary remains in the status bar when the sidebar is closed. The view updates automatically; on terminals narrower than 80 columns, awman keeps the sidebar hidden and shows the summary instead.
 
-Refreshing the summary does not rewrite your Git index, whether the sidebar is open or closed, so it does not disturb staged changes or an agent working in the same checkout. If an agent reports that the index is missing, see [Git reports a missing index](11-runtimes.md#git-reports-a-missing-index).
+Refreshing the summary does not rewrite your Git index, whether the sidebar is open or closed, so it does not disturb staged changes or an agent working in the same checkout. A submodule is listed when it is at another commit; uncommitted edits inside it are not listed, because [awman does not run Git inside submodules](04-security-and-isolation.md#submodules-and-nested-repositories). If an agent reports that the index is missing, see [Git reports a missing index](11-runtimes.md#git-reports-a-missing-index).
 
 ---
 

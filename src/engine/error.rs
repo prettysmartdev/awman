@@ -24,6 +24,9 @@ pub struct MergeFailedDetail {
     pub exit_code: i32,
     /// stdout then stderr of that command, trimmed.
     pub output: String,
+    /// Whether the result, with its conflicts, is in the index and the files.
+    /// Otherwise nothing was changed.
+    pub started: bool,
 }
 
 /// The stage of an image preparation that [`EngineError::ImageStageFailed`]
@@ -155,24 +158,32 @@ pub enum EngineError {
     #[error("cannot take a workspace snapshot of a repository without commits")]
     SnapshotEmptyRepository,
 
-    /// Git keeps no files of a repository inside the work tree, nor of what
-    /// its index takes for a submodule, so a snapshot would silently lose them.
-    #[error("cannot take a workspace snapshot: Git treats {path} as a repository of its own and doesn't see its files; remove it, or have Git ignore it")]
-    SnapshotNestedRepository { path: String },
+    /// A snapshot never leaves files out silently. `path` is one example.
+    #[error(
+        "cannot take a workspace snapshot: it would leave out files at {path}, because {reason}"
+    )]
+    SnapshotIncomplete {
+        path: String,
+        reason: crate::data::workspace_snapshot::SnapshotGap,
+    },
 
     /// The agent changed a file or directory at the wrong moment, twice.
     #[error("cannot take a workspace snapshot: the workspace changed while it was read ({path}); try again")]
     SnapshotWorkspaceChanged { path: String },
 
-    /// A `git merge` (or the squash merge's commit) exited non-zero. Carries
-    /// the exact command and its output so the merge-fix agent's prompt and
+    /// As above, while awman read the files for something else than a snapshot.
+    #[error("the workspace changed while its files were read ({path}); try again")]
+    WorkspaceChanged { path: String },
+
+    /// A merge (or the squash merge's commit) failed. Carries the equivalent
+    /// Git command and what Git reported so the merge-fix agent's prompt and
     /// the frontend can show what failed. Conflicts and failures that never
     /// touched the index both land here. Boxed to keep `EngineError` small.
     #[error("{0}")]
     MergeFailed(Box<MergeFailedDetail>),
 
-    /// A setup merge of `origin/<merge_ref>` hit conflicts; the merge was aborted and the
-    /// clone is back at the pre-merge HEAD.
+    /// A setup merge of `origin/<merge_ref>` hit conflicts; the clone is as it was
+    /// before.
     #[error("merge of origin/{merge_ref} conflicts in: {}", conflicting_paths.join(", "))]
     MergeRefConflict {
         merge_ref: String,
@@ -1119,8 +1130,9 @@ impl EngineError {
             | EngineError::GitRejected { .. }
             | EngineError::SnapshotNotFound { .. }
             | EngineError::SnapshotEmptyRepository
-            | EngineError::SnapshotNestedRepository { .. }
+            | EngineError::SnapshotIncomplete { .. }
             | EngineError::SnapshotWorkspaceChanged { .. }
+            | EngineError::WorkspaceChanged { .. }
             | EngineError::MergeFailed(..)
             | EngineError::MergeRefConflict { .. }
             | EngineError::AgentTerminalStarting { .. }

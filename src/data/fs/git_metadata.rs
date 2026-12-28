@@ -112,6 +112,23 @@ pub struct PendingMetadataPublication {
 }
 
 impl PendingMetadataPublication {
+    /// Publish these bytes instead, with this time of the last change. The lock
+    /// is held all the time. As many bytes as before need no new space.
+    pub fn replace(
+        &mut self,
+        bytes: &[u8],
+        modified: std::time::SystemTime,
+    ) -> Result<(), MetadataPublishError> {
+        self.lock
+            .rewrite(bytes, modified)
+            .map_err(|e| MetadataPublishError::io(Path::new("index.lock"), e))
+    }
+    /// Allow others to rename files into the destination's directory while the
+    /// lock is held, as Git does with its own locks. Only Windows prevents it.
+    pub fn release_directories(&mut self) {
+        #[cfg(windows)]
+        self.lock.release_directories();
+    }
     /// Rename the lock over the destination (an atomic directory-entry swap).
     pub fn commit(self) -> Result<(), MetadataPublishError> {
         self.lock.commit()
@@ -174,14 +191,7 @@ impl GitMetadataCopy {
         destination: &Path,
         expected: &MetadataSnapshot,
     ) -> Result<PendingMetadataPublication, MetadataPublishError> {
-        let bytes = platform::read(source)
-            .map_err(|e| MetadataPublishError::io(source, e))?
-            .ok_or_else(|| {
-                MetadataPublishError::io(
-                    source,
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing source"),
-                )
-            })?;
+        let bytes = read_source(source)?;
         Self::prepare_from(&mut bytes.as_slice(), destination, Some(expected))
     }
 
@@ -209,6 +219,29 @@ impl GitMetadataCopy {
     }
 }
 
+fn read_source(source: &Path) -> Result<Vec<u8>, MetadataPublishError> {
+    platform::read(source)
+        .map_err(|e| MetadataPublishError::io(source, e))?
+        .ok_or_else(|| {
+            MetadataPublishError::io(
+                source,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "missing source"),
+            )
+        })
+}
+
+/// Far above what a real index needs. An agent can make a file of any size.
+pub const MAX_FILE_BYTES: u64 = 256 << 20;
+
+fn read_bounded(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
+    if file.metadata()?.len() > MAX_FILE_BYTES {
+        return Err(std::io::Error::other("Git metadata file is too large"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn lock_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
     let mut lock = name.to_os_string();
     lock.push(".lock");
@@ -227,7 +260,7 @@ mod platform {
     use nix::sys::stat::{fchmod, fstat, fstatat, mkdirat, Mode};
     use nix::unistd::{unlinkat, UnlinkatFlags};
     use std::ffi::{OsStr, OsString};
-    use std::io::{Read, Write};
+    use std::io::{Read, Seek, Write};
     use std::os::fd::{AsFd, OwnedFd};
     use std::path::{Component, Path, PathBuf};
 
@@ -292,9 +325,7 @@ mod platform {
         if !file.metadata()?.is_file() {
             return Err(std::io::Error::other("Git metadata is not a regular file"));
         }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok(Some(bytes))
+        super::read_bounded(&mut file).map(Some)
     }
 
     pub(super) fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
@@ -424,6 +455,20 @@ mod platform {
             let file = self.file.as_mut().expect("open lock");
             std::io::copy(input, file)?;
             file.flush()?;
+            file.sync_all()
+        }
+
+        /// Replace what was written so far.
+        pub(super) fn rewrite(
+            &mut self,
+            bytes: &[u8],
+            modified: std::time::SystemTime,
+        ) -> std::io::Result<()> {
+            let file = self.file.as_mut().expect("open lock");
+            file.rewind()?;
+            file.write_all(bytes)?;
+            file.set_len(bytes.len() as u64)?;
+            file.set_modified(modified)?;
             file.sync_all()
         }
 
@@ -578,6 +623,13 @@ mod platform {
             Err(MetadataPublishError::io(destination, unsupported()))
         }
         pub(super) fn current(&self) -> std::io::Result<Option<Vec<u8>>> {
+            Err(unsupported())
+        }
+        pub(super) fn rewrite(
+            &mut self,
+            _: &[u8],
+            _: std::time::SystemTime,
+        ) -> std::io::Result<()> {
             Err(unsupported())
         }
         pub(super) fn write_all_from(&mut self, _: &mut dyn std::io::Read) -> std::io::Result<()> {

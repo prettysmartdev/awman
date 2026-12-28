@@ -19,6 +19,8 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Output, Stdio};
 
+use super::live_commit::LogSink;
+use super::nested::IGNORE_NESTED_EDITS;
 use super::{canonical_or_given, host_command, path_from_git_bytes, GitEngine};
 use crate::data::checkout_paths::WorktreePaths;
 use crate::engine::error::EngineError;
@@ -52,7 +54,8 @@ pub enum FetchLocalOutcome {
 pub enum WorktreeUpdate {
     /// HEAD already equals the fetched commit.
     Unchanged,
-    /// Clean and strictly behind: fast-forwarded with `merge --ff-only`.
+    /// Clean and strictly behind: fast-forwarded.
+    /// Submodules are not looked into; see [`GitEngine::nested_repositories`].
     FastForwarded,
     /// Uncommitted or untracked changes; nothing was touched.
     Dirty,
@@ -69,6 +72,8 @@ pub struct WorktreeChanges {
     pub dirty: bool,
     /// HEAD is not at the creation commit, or another branch is checked out.
     pub head_moved: bool,
+    /// It holds submodules or other repositories, which are not looked into.
+    pub nested: bool,
 }
 
 /// Run hardened host git in `cwd` with a null stdin and captured output.
@@ -198,6 +203,22 @@ pub(super) fn git_observe_ok<S: AsRef<OsStr>>(
     args: &[S],
 ) -> Result<String, EngineError> {
     let output = observe(snapshot, cwd, args)?;
+    if !output.status.success() {
+        return Err(failed(args, &output));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// [`git_observe_ok`] for a query that compares file content (`status`): the
+/// repository's configuration cannot make it start a program, even when it
+/// changes meanwhile.
+pub(super) fn git_observe_content_ok<S: AsRef<OsStr>>(
+    snapshot: &crate::data::config::env::EnvSnapshot,
+    cwd: &Path,
+    args: &[S],
+) -> Result<String, EngineError> {
+    let output = host_command::PrivateIndex::open(snapshot, cwd)?
+        .output_within(args, crate::engine::cleanup::control::DEFAULT_PROBE_TIMEOUT)?;
     if !output.status.success() {
         return Err(failed(args, &output));
     }
@@ -576,10 +597,15 @@ impl GitEngine {
                 worktree.display()
             )));
         }
-        let status = git_ok(
+        let status = git_observe_content_ok(
             self.env(),
             worktree,
-            &["status", "--porcelain", "--untracked-files=normal"],
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                IGNORE_NESTED_EDITS,
+            ],
         )?;
         if !status.is_empty() {
             return Ok(WorktreeUpdate::Dirty);
@@ -590,11 +616,8 @@ impl GitEngine {
             return Ok(WorktreeUpdate::Unchanged);
         }
         if self.is_ancestor(worktree, &head, &target)? {
-            git_ok(
-                self.env(),
-                worktree,
-                &["merge", "--ff-only", "--no-edit", target.as_str()],
-            )?;
+            self.require_merge_without_signature_check(worktree)?;
+            self.fast_forward(worktree, &target, &mut LogSink)?;
             return Ok(WorktreeUpdate::FastForwarded);
         }
         if self.is_ancestor(worktree, &target, &head)? {
@@ -718,7 +741,7 @@ impl GitEngine {
         let mut args: Vec<&OsStr> = vec![OsStr::new("worktree"), OsStr::new("add")];
         args.push(path.as_os_str());
         args.push(OsStr::new(branch));
-        git_ok(self.env(), repo, &args)?;
+        self.worktree_add(repo, path, &args)?;
         let head =
             git_ok(self.env(), path, &["symbolic-ref", "--quiet", "HEAD"]).unwrap_or_default();
         if head != format!("refs/heads/{branch}") {
@@ -775,7 +798,15 @@ impl GitEngine {
             path.as_os_str(),
             OsStr::new(commit),
         ];
-        git_ok(self.env(), repo, &args).map(|_| ())
+        self.worktree_add(repo, path, &args)
+    }
+
+    fn worktree_add(&self, repo: &Path, path: &Path, args: &[&OsStr]) -> Result<(), EngineError> {
+        let output = self.add_worktree(repo, path, args)?;
+        match output.status.success() {
+            true => Ok(()),
+            false => Err(failed(args, &output)),
+        }
     }
 
     /// Whether a worktree is still exactly as it was added: on `branch`, at
@@ -788,10 +819,15 @@ impl GitEngine {
         branch: &str,
         created_at: Option<&str>,
     ) -> Result<WorktreeChanges, EngineError> {
-        let status = git_observe_ok(
+        let status = git_observe_content_ok(
             self.env(),
             worktree,
-            &["status", "--porcelain", "--untracked-files=normal"],
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                IGNORE_NESTED_EDITS,
+            ],
         )?;
         let head = self.resolve_commit(worktree, "HEAD")?;
         let symbolic = run_git(self.env(), worktree, &["symbolic-ref", "--quiet", "HEAD"])?;
@@ -800,6 +836,7 @@ impl GitEngine {
         Ok(WorktreeChanges {
             dirty: !status.is_empty(),
             head_moved: !on_branch || created_at != Some(head.as_str()),
+            nested: !self.nested_repositories(worktree)?.is_empty(),
         })
     }
 

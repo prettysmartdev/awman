@@ -643,13 +643,19 @@ pub fn sanitize(kind: &SeedSanitizer, bytes: &[u8]) -> Result<Vec<u8>, EngineErr
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| EngineError::Config("invalid profile settings encoding".into()))?;
-    let input: Value = crate::data::jsonc::parse_tolerant(text).map_err(|_| {
+    let mut input: Value = crate::data::jsonc::parse_tolerant(text).map_err(|_| {
         EngineError::Config("invalid profile settings; deny/ask policy cannot be dropped".into())
     })?;
-    if !input.is_object() {
+    let Some(top) = input.as_object_mut() else {
         return Err(EngineError::Config(
             "profile settings must be an object".into(),
         ));
+    };
+    if *kind == ClaudeConfig {
+        // Claude Code keeps what it fetched and what it counted at the top of
+        // this file, under names such as `cachedGrowthBookFeatures` and
+        // `skillUsage`. The user wrote none of it, so a name in it is no rule.
+        top.retain(|key, _| !key.starts_with("cached") && !key.ends_with("Usage"));
     }
     let mut out = json!({});
     let keys: &[&str] = match kind {

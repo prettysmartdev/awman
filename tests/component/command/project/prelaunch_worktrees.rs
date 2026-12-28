@@ -1650,3 +1650,57 @@ async fn cancellation_during_build_starts_neither_interactive_nor_headless_autom
     }
 }
 mod naming_review;
+
+#[tokio::test]
+async fn a_fast_forwarded_worktree_names_the_submodule_that_was_not_checked() {
+    use awman_test_support::fixtures::RepoBuilder;
+    let s = crate::support::sandbox(
+        "command::project::prelaunch_worktrees::a_fast_forwarded_worktree_names_the_submodule_that_was_not_checked",
+    );
+    let f = project(&s);
+    let git = GitEngine::with_env(f.env.clone());
+    let mut sink = RecordingMessageSink::default();
+    let run = |dir: &Path, args: &[&str]| {
+        s.command("git")
+            .args(args)
+            .current_dir(dir)
+            .run()
+            .assert_success();
+    };
+    let api = root(&f, 0);
+    RepoBuilder::at(&s, api.join("sub")).file("f", "f").init();
+    // awman's own commit leaves a nested repository out, so Git records it.
+    run(&api, &["add", "sub"]);
+    run(
+        &api,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@awman.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "record sub",
+        ],
+    );
+    let mine = s.work().join("mine");
+    git.create_worktree_logged(&api, &mine, "topic", &mut sink)
+        .unwrap();
+    // The same content, date and author give the recorded commit.
+    RepoBuilder::at(&s, mine.join("sub")).file("f", "f").init();
+    // The remote's branch is one commit ahead.
+    let bare = s.work().join("origin.git");
+    let bare = bare.to_str().unwrap();
+    run(&api, &["init", "-q", "--bare", bare]);
+    run(&api, &["remote", "add", "origin", bare]);
+    std::fs::write(api.join("newer"), "newer").unwrap();
+    git.commit_all_logged(&api, "newer", &mut sink).unwrap();
+    run(&api, &["push", "-q", "origin", "HEAD:refs/heads/topic"]);
+
+    let (_, output) = run_chat(&f, engines(&s, &f, Arc::new(FailingRuntime::new())), |_| {}).await;
+
+    assert!(output.contains("Fast-forwarded 'topic'"), "{output}");
+    assert!(mine.join("newer").exists());
+    line(&output, "sub: awman did not check inside");
+}

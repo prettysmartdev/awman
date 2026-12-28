@@ -50,6 +50,7 @@ pub mod repo_dockerfile_paths;
 pub mod session;
 pub mod session_manager;
 pub mod session_setup_event;
+pub mod session_snapshots;
 pub mod session_status;
 pub mod setup_step;
 pub mod squad_tabs;

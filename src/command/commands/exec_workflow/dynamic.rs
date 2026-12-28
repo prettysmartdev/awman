@@ -298,6 +298,8 @@ pub(crate) enum LeaderDriveOutcome {
     /// The leader container exited on its own with this code; proceed to
     /// validation unless it failed before producing the workflow.
     Exited(i32),
+    /// A failed exit with a descriptor-recognised authentication error.
+    AuthRejected(crate::engine::auth::credential::CredentialFingerprint),
     /// The user aborted the dynamic invocation.
     Aborted,
     /// The user paused at the leader step — stop cleanly (no error) and leave
@@ -433,6 +435,7 @@ impl ExecWorkflowCommand {
             section: agents_section,
             agents,
             warnings,
+            ..
         } = agents_section_for_leader(&dynamic, &available)?;
         for text in warnings {
             frontend.write_message(UserMessage {
@@ -1281,6 +1284,7 @@ impl ExecWorkflowCommand {
         let mut repair = WorkflowRepairLoop::new(generated_path.to_path_buf(), leader_prompt);
         let verdict_redaction = crate::engine::auth::redaction::RedactionSet::new();
         let mut verdict = None;
+        let mut auth_retried = false;
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(LeaderPlanResult::Finished(self.cancelled_during_leader(
@@ -1328,6 +1332,52 @@ impl ExecWorkflowCommand {
                 )));
             }
             match drive {
+                LeaderDriveOutcome::AuthRejected(rejected) => {
+                    // Never replay a repair, a verdict, or a partially written
+                    // workflow. Only a replacement already obtained by the live
+                    // monitor (or the operator) can justify restarting here.
+                    let no_output = before.is_none()
+                        && matches!(generated_path.try_exists(), Ok(false))
+                        && self
+                            .leader_verdict_gate
+                            .as_ref()
+                            .is_none_or(|gate| matches!(gate.verdict_file.try_exists(), Ok(false)));
+                    if !auth_retried
+                        && repair.is_first_attempt()
+                        && no_output
+                        && mutation_guard.is_none()
+                    {
+                        if let Some(monitor) = self.engines.credential_monitor.clone() {
+                            let agent = leader.agent.clone();
+                            let changed = crate::command::launch::off_executor(move || {
+                                Ok(monitor.credential_state(&agent).is_ok_and(
+                                    |(current, expiry)| {
+                                        current != rejected
+                                            && expiry.is_none_or(|time| {
+                                                time > std::time::SystemTime::now()
+                                            })
+                                    },
+                                ))
+                            })
+                            .await?;
+                            if changed {
+                                auth_retried = true;
+                                shared.write_message(UserMessage {
+                                    level: MessageLevel::Warning,
+                                    text: "Leader authentication failed. Retrying once with the updated credential.".into(),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    return Err(CommandError::DynamicLeaderFailed {
+                        reason: crate::command::launch::credentials::auth_error(
+                            leader.agent,
+                            "leader credential rejected",
+                        )
+                        .to_string(),
+                    });
+                }
                 LeaderDriveOutcome::StartupExpired if self.leader_verdict_gate.is_some() => {
                     return Err(CommandError::DynamicLeaderFailed {
                         reason: "leader startup grace expired before output".into(),
@@ -1869,7 +1919,8 @@ impl ExecWorkflowCommand {
         // The leader's modes come from the policy step above, which the
         // build step reports. `label` names the role.
         let mut reports = shared.launch_reports();
-        let gate = crate::command::launch::build_agent_gated(
+        let unattended = shared.with(|f| self.unattended(f));
+        let gate = crate::command::launch::build_workflow_agent(
             &self.engines,
             crate::command::launch::BuildRequest {
                 agent: agent.clone(),
@@ -1890,18 +1941,17 @@ impl ExecWorkflowCommand {
                 step: None,
                 identity: self.container_identity.clone(),
                 host_settings: self.host_settings.clone(),
-                recovery: crate::command::launch::RecoveryContext::workflow(
-                    session,
-                    shared.with(|f| self.unattended(f)),
-                ),
+                recovery: crate::command::launch::RecoveryContext::workflow(session, unattended),
             },
+            unattended,
             &self.cancel,
             &mut reports,
         )
         .await;
         reports.replay();
         // The shared start gate: a cancel during the build starts nothing.
-        let instance = match gate? {
+        let (gate, credential) = gate?;
+        let instance = match gate {
             crate::command::launch::StartGate::Start(instance) => instance,
             crate::command::launch::StartGate::Cancelled { cleanup } => {
                 if let Some(cleanup) = cleanup {
@@ -1942,6 +1992,7 @@ impl ExecWorkflowCommand {
         };
 
         launched.mark();
+        let output_tail = execution.output_tail();
         let cancel = execution.cancel_handle();
         let mut stuck_rx = shared.with(|frontend| {
             crate::engine::workflow::frontend::watch_sequential_agent(frontend, &execution)
@@ -2139,6 +2190,17 @@ impl ExecWorkflowCommand {
         g.set_pty_active(false);
         g.replay_queued();
         waited.map_err(|error| CommandError::Other(format!("leader wait task failed: {error}")))?;
+        if matches!(outcome, Ok(LeaderDriveOutcome::Exited(code)) if code != 0) {
+            if let (Some(credential), Some(tail), Some(spec)) = (
+                credential,
+                output_tail,
+                crate::engine::auth::keychain::refreshable_spec_for(agent),
+            ) {
+                if (spec.is_auth_failure)(&tail.snapshot_text()) {
+                    return Ok(LeaderDriveOutcome::AuthRejected(credential));
+                }
+            }
+        }
         outcome
     }
 }

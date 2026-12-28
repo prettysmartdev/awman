@@ -23,6 +23,8 @@ struct Resources {
     label: Option<String>,
     running: bool,
     unavailable: bool,
+    /// Created and not started: neither listing has it.
+    unlisted: bool,
     /// Still listed, but gone by the time it is inspected.
     vanished: bool,
     stops: usize,
@@ -95,7 +97,7 @@ impl AgentRuntimeEngine for Runtime {
     }
     fn list_stopped(&self) -> Result<Vec<AgentHandle>, EngineError> {
         let r = self.resources.lock().unwrap();
-        Ok(if !r.running {
+        Ok(if !r.running && !r.unlisted {
             r.handle.clone().into_iter().collect()
         } else {
             vec![]
@@ -106,7 +108,7 @@ impl AgentRuntimeEngine for Runtime {
     }
     fn resource_label(&self, h: &AgentHandle, _: &str) -> Result<Option<String>, EngineError> {
         let r = self.resources.lock().unwrap();
-        if r.vanished {
+        if r.vanished || r.handle.is_none() {
             return Err(EngineError::AgentNotFound { id: h.id.clone() });
         }
         Ok(r.label.clone())
@@ -1170,28 +1172,506 @@ async fn identity_mismatch_never_publishes_a_replacement_conversation() {
     assert!(resumed
         .observe_native_session(NativeSessionId::parse(wrong).unwrap())
         .is_err());
+    let rejected = resumed.run_state().run_dir;
     let m = resumed
-        .leave(runtime.clone(), TurnStateAtExit::Unknown)
+        .leave(runtime, TurnStateAtExit::Unknown)
         .await
         .unwrap();
-    assert_eq!(m.state, ProfileState::Closing);
+    // The container is gone, so the profile is free with its earlier history.
+    assert_eq!(m.state, ProfileState::Inactive, "{:?}", m.cleanup);
+    assert!(!rejected.exists());
+    assert!(matches!(
+        m.last_publication.unwrap().status,
+        PublicationStatus::RetainedPrevious
+    ));
     assert_eq!(m.native_sessions.len(), 1);
-    let l = layout(&session, "review");
-    let lease = l.try_lock(Duration::ZERO).unwrap().unwrap();
+    assert_eq!(m.native_sessions[0].id.as_str(), id);
+}
+
+async fn resume(
+    session: &Session,
+    id: &str,
+    runtime: Arc<dyn AgentRuntimeEngine>,
+) -> Result<Option<ProfileSession>, CommandError> {
+    enter(
+        session,
+        &AgentName::new("claude").unwrap(),
+        &request("review", Some(id)),
+        &run(),
+        &first_party("claude").unwrap(),
+        runtime,
+    )
+    .await
+}
+/// A resumed run stopped before its agent confirmed the conversation stays
+/// locked while its container may still run, and the next run is accepted
+/// once it is gone.
+#[tokio::test]
+#[cfg(unix)] // settings profiles are unix-only
+async fn an_unconfirmed_resume_stays_locked_until_its_container_is_gone() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    for case in ["running", "created, not started", "runtime unavailable"] {
+        let s = TestSandbox::new();
+        let session = session(&s);
+        let runtime = Runtime::new();
+        let p = start(&session, "review", runtime.clone()).await;
+        transcript(&p, id);
+        p.leave(runtime.clone(), TurnStateAtExit::Complete)
+            .await
+            .unwrap();
+        let mut p = resume(&session, id, runtime.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let run_dir = p.run_state().run_dir;
+        let name = format!("awman-profile-{}", p.execution_id().as_str());
+        {
+            let mut r = runtime.resources.lock().unwrap();
+            r.label = Some(p.execution_id().as_str().into());
+            r.handle = Some(AgentHandle {
+                id: name.clone(),
+                name,
+                image_tag: "test".into(),
+                started_at: chrono::Utc::now(),
+            });
+            r.running = case == "running";
+            r.unlisted = case == "created, not started";
+            r.unavailable = case == "runtime unavailable";
+        }
+        p.reject_native_identity().unwrap();
+        let m = p
+            .leave(runtime.clone(), TurnStateAtExit::Interrupted)
+            .await
+            .unwrap();
+        assert_eq!(m.state, ProfileState::Closing, "{case}");
+        assert!(
+            matches!(
+                resume(&session, id, runtime.clone()).await,
+                Err(CommandError::SettingsProfileBusy(_))
+            ),
+            "{case}"
+        );
+        assert!(run_dir.exists(), "{case}");
+        {
+            let mut r = runtime.resources.lock().unwrap();
+            assert_eq!((r.stops, r.removes), (0, 0), "{case}");
+            r.handle = None;
+            r.running = false;
+            r.unavailable = false;
+        }
+        let p = resume(&session, id, runtime.clone())
+            .await
+            .unwrap()
+            .expect(case);
+        assert!(!run_dir.exists(), "{case}");
+        p.leave(runtime.clone(), TurnStateAtExit::Complete)
+            .await
+            .unwrap();
+    }
+}
+
+/// The whole command against the production Docker backend: an agent that ends
+/// without a line of output fails its own run and leaves the profile usable.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)] // settings profiles are unix-only
+async fn a_resumed_run_that_ends_before_its_first_line_leaves_the_profile_usable() {
+    use awman::command::{
+        commands::{
+            api_server::event_bus::EventBus,
+            exec_prompt::{ExecPromptCommand, ExecPromptCommandFlags},
+            Command,
+        },
+        dispatch::Engines,
+        launch::SessionLaunchFlags,
+    };
+    use awman::frontend::api::command_frontend::ApiDispatchFrontend;
+    let world = super::project::journeys::World::new(
+        "command::settings_profiles::a_resumed_run_that_ends_before_its_first_line_leaves_the_profile_usable",
+    );
+    std::fs::write(world.api.join(".awman/Dockerfile.claude"), "FROM scratch\n").unwrap();
+    let session = world.default_session(&world.api);
+    let engines = Engines::build(&session).unwrap();
+    let id = "11111111-1111-4111-8111-111111111111";
+    let p = enter(
+        &session,
+        &AgentName::new("claude").unwrap(),
+        &request("review", None),
+        &run(),
+        &first_party("claude").unwrap(),
+        engines.runtime.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    transcript(&p, id);
+    p.leave(engines.runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    // No container is left once `docker run` has ended.
+    world
+        .docker
+        .on(&["inspect"])
+        .stderr("no such object\n")
+        .exit(1);
+    for (attempt, exit) in [(1, 0), (2, 137), (3, 0)] {
+        world.docker.on(&["run"]).exit(exit);
+        let flags = ExecPromptCommandFlags {
+            prompt: Some("follow up".into()),
+            session: SessionLaunchFlags {
+                agent: Some("claude".into()),
+                non_interactive: true,
+                profile: request("review", Some(id)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let error = ExecPromptCommand::new(flags, engines.clone(), session.clone())
+            .run_with_frontend(Box::new(ApiDispatchFrontend::new(
+                "exec prompt",
+                &[],
+                EventBus::new(128).sender(),
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CommandError::NativeSessionNotFound),
+            "run {attempt}: {error}"
+        );
+        let launches = world.docker.calls();
+        let launches: Vec<_> = launches.iter().filter(|c| c.argv[0] == "run").collect();
+        assert_eq!(launches.len(), attempt, "run {attempt} reached Docker");
+        assert!(launches[attempt - 1].argv.iter().any(|arg| arg == id));
+        let lease = layout(&session, "review")
+            .try_lock(Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let m = lease.read_manifest().unwrap().unwrap();
+        assert_eq!(m.state, ProfileState::Inactive, "{:?}", m.cleanup);
+    }
+}
+
+/// Cancel a resumed run whose `docker run` creates no container and does not
+/// return before the deadline.
+#[cfg(unix)] // settings profiles are unix-only
+async fn cancel_a_held_resume(
+    test: &'static str,
+    client_ends_late: bool,
+) -> (
+    super::project::journeys::World,
+    Session,
+    Arc<dyn AgentRuntimeEngine>,
+) {
+    use awman::command::{
+        commands::{
+            api_server::event_bus::EventBus,
+            exec_prompt::{ExecPromptCommand, ExecPromptCommandFlags},
+            Command,
+        },
+        dispatch::Engines,
+        launch::SessionLaunchFlags,
+    };
+    use awman::data::automation::AutomationMode;
+    use awman::frontend::api::command_frontend::ApiDispatchFrontend;
+    let world = super::project::journeys::World::new(test);
+    awman_test_support::fixtures::ConfigTree::new()
+        .global(serde_json::json!({
+            "runtime": {"kind": "docker"},
+            "agents": {
+                "auth": {"refresh": {"enabled": false}},
+                "automation": {"cancelTimeout": "3s", "outputDrainTimeout": "1s"}
+            }
+        }))
+        .write(&world.s, None);
+    std::fs::write(world.api.join(".awman/Dockerfile.claude"), "FROM scratch\n").unwrap();
+    let session = world.default_session(&world.api);
+    let engines = Engines::build(&session).unwrap();
+    let runtime: Arc<dyn AgentRuntimeEngine> = engines.runtime.clone();
+    let id = "11111111-1111-4111-8111-111111111111";
+    let p = enter(
+        &session,
+        &AgentName::new("claude").unwrap(),
+        &request("review", None),
+        &run(),
+        &first_party("claude").unwrap(),
+        runtime.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    transcript(&p, id);
+    p.leave(runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    // The container does not exist yet, and `docker run` has not returned.
+    world
+        .docker
+        .on(&["inspect"])
+        .stderr("no such object\n")
+        .exit(1);
+    world.docker.on(&["run"]).hold_until_released();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let flags = ExecPromptCommandFlags {
+        prompt: Some("follow up".into()),
+        session: SessionLaunchFlags {
+            agent: Some("claude".into()),
+            non_interactive: true,
+            automation: Some(AutomationMode::Auto),
+            profile: request("review", Some(id)),
+            cancel: cancel.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let bus = EventBus::new(128);
+    let mut events = bus.subscribe_log();
+    let docker = world.docker.clone();
+    let cancelling = tokio::task::spawn_blocking(move || {
+        docker.wait_until_held(Duration::from_secs(60));
+        cancel.cancel();
+        if client_ends_late {
+            let reported =
+                |event| format!("{event:?}").contains("before the cancellation deadline");
+            while !reported(events.blocking_recv().expect("the deadline is reported")) {}
+            docker.release();
+        }
+    });
+    let result = ExecPromptCommand::new(flags, engines.clone(), session.clone())
+        .run_with_frontend(Box::new(ApiDispatchFrontend::new(
+            "exec prompt",
+            &[],
+            bus.sender(),
+        )))
+        .await;
+    cancelling.await.unwrap();
+    assert!(result.is_err());
+    (world, session, runtime)
+}
+
+/// The client ended after the deadline but before the run's end, so nothing
+/// can start its container any more.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)] // settings profiles are unix-only
+async fn a_runtime_client_that_ends_after_the_deadline_releases_the_profile() {
+    let (_world, session, runtime) = cancel_a_held_resume(
+        "command::settings_profiles::a_runtime_client_that_ends_after_the_deadline_releases_the_profile",
+        true,
+    )
+    .await;
+    let id = "11111111-1111-4111-8111-111111111111";
+    assert!(resume(&session, id, runtime).await.unwrap().is_some());
+}
+
+/// A cancel that reaches its deadline while the runtime client is still
+/// creating the container finds no container, yet one may still start. Only
+/// `agents profile close` releases the profile.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)] // settings profiles are unix-only
+async fn a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    let (world, session, runtime) = cancel_a_held_resume(
+        "command::settings_profiles::a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked",
+        false,
+    )
+    .await;
+    let manifest = || {
+        let lease = layout(&session, "review")
+            .try_lock(Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let m = lease.read_manifest().unwrap().unwrap();
+        (lease, m)
+    };
+    let (lease, m) = manifest();
+    drop(lease);
+    assert_eq!(m.state, ProfileState::Closing);
+    let owner = m.owner.unwrap();
+    assert!(owner.native_identity_rejected && owner.stop_unconfirmed);
+    // The next launch looks again and still finds nothing.
+    assert!(matches!(
+        resume(&session, id, runtime.clone()).await,
+        Err(CommandError::SettingsProfileBusy(_))
+    ));
+    world.docker.release();
+    let (lease, m) = manifest();
     let spec = first_party("claude").unwrap().profile_state.unwrap();
     let m = reconcile(
         &lease,
         m,
         ReconcileMode::StopOwned,
-        runtime,
+        runtime.clone(),
         &spec,
         TurnStateAtExit::Unknown,
     )
     .await
     .unwrap();
+    drop(lease);
+    assert_eq!(m.state, ProfileState::Inactive, "{:?}", m.cleanup);
+    assert!(resume(&session, id, runtime).await.unwrap().is_some());
+}
+
+/// A cancelled run's container that was seen once is gone when no lookup finds
+/// it any more: the profile needs no `agents profile close`.
+#[tokio::test]
+#[cfg(unix)] // settings profiles are unix-only
+async fn an_unconfirmed_stop_is_settled_once_its_container_was_seen() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    for unlisted in [false, true] {
+        let s = TestSandbox::new();
+        let session = session(&s);
+        let runtime = Runtime::new();
+        let mut p = rejected_resume(&session, id, &runtime).await;
+        p.stop_unconfirmed().unwrap();
+        {
+            let mut r = runtime.resources.lock().unwrap();
+            r.running = !unlisted;
+            r.unlisted = unlisted;
+        }
+        let m = p
+            .leave(runtime.clone(), TurnStateAtExit::Interrupted)
+            .await
+            .unwrap();
+        assert_eq!(m.state, ProfileState::Closing, "unlisted: {unlisted}");
+        assert!(!m.owner.unwrap().stop_unconfirmed, "unlisted: {unlisted}");
+        runtime.resources.lock().unwrap().handle = None;
+        assert!(resume(&session, id, runtime).await.unwrap().is_some());
+    }
+}
+
+/// `agents profile close` removes a container that was created and never
+/// started, which no listing shows, and keeps the profile while it cannot.
+#[tokio::test]
+#[cfg(unix)] // settings profiles are unix-only
+async fn closing_a_profile_removes_a_container_that_never_started() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    for removed in [true, false] {
+        let s = TestSandbox::new();
+        let session = session(&s);
+        let runtime = Runtime::new();
+        let p = rejected_resume(&session, id, &runtime).await;
+        {
+            let mut r = runtime.resources.lock().unwrap();
+            r.unlisted = true;
+            r.disappear_on_stop = removed;
+        }
+        let m = p
+            .leave(runtime.clone(), TurnStateAtExit::Interrupted)
+            .await
+            .unwrap();
+        assert_eq!(m.state, ProfileState::Closing);
+        let l = layout(&session, "review");
+        let lease = l.try_lock(Duration::ZERO).unwrap().unwrap();
+        let m = reconcile(
+            &lease,
+            m,
+            ReconcileMode::StopOwned,
+            runtime.clone(),
+            &first_party("claude").unwrap().profile_state.unwrap(),
+            TurnStateAtExit::Unknown,
+        )
+        .await
+        .unwrap();
+        let expected = if removed {
+            ProfileState::Inactive
+        } else {
+            ProfileState::Closing
+        };
+        assert_eq!(m.state, expected);
+        assert_eq!(runtime.resources.lock().unwrap().stops, 1);
+    }
+}
+
+/// A resumed run whose agent never confirmed the conversation, with its
+/// container known to the runtime.
+#[cfg(unix)] // settings profiles are unix-only
+async fn rejected_resume(session: &Session, id: &str, runtime: &Arc<Runtime>) -> ProfileSession {
+    let p = start(session, "review", runtime.clone()).await;
+    transcript(&p, id);
+    p.leave(runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    let mut p = resume(session, id, runtime.clone()).await.unwrap().unwrap();
+    let name = format!("awman-profile-{}", p.execution_id().as_str());
+    let mut r = runtime.resources.lock().unwrap();
+    r.label = Some(p.execution_id().as_str().into());
+    r.handle = Some(AgentHandle {
+        id: name.clone(),
+        name,
+        image_tag: "test".into(),
+        started_at: chrono::Utc::now(),
+    });
+    drop(r);
+    p.reject_native_identity().unwrap();
+    p
+}
+
+/// `agents profile close` on a rejected run stops its container, discards the
+/// run and keeps the earlier conversation.
+#[tokio::test]
+#[cfg(unix)] // settings profiles are unix-only
+async fn closing_an_unconfirmed_resume_stops_it_and_keeps_the_earlier_conversation() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    let s = TestSandbox::new();
+    let session = session(&s);
+    let runtime = Runtime::new();
+    let p = start(&session, "review", runtime.clone()).await;
+    transcript(&p, id);
+    p.leave(runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    let mut p = resume(&session, id, runtime.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let run_dir = p.run_state().run_dir;
+    {
+        let mut r = runtime.resources.lock().unwrap();
+        r.label = Some(p.execution_id().as_str().into());
+        r.handle = Some(AgentHandle {
+            id: "owned".into(),
+            name: format!("awman-profile-{}", p.execution_id().as_str()),
+            image_tag: "test".into(),
+            started_at: chrono::Utc::now(),
+        });
+        r.running = true;
+    }
+    p.stop_unconfirmed().unwrap();
+    p.reject_native_identity().unwrap();
+    let m = p
+        .leave(runtime.clone(), TurnStateAtExit::Interrupted)
+        .await
+        .unwrap();
+    assert_eq!(m.state, ProfileState::Closing);
+    // A record from before `stop_unconfirmed` existed still loads.
+    let mut old = serde_json::to_value(&m).unwrap();
+    old["owner"]
+        .as_object_mut()
+        .unwrap()
+        .remove("stop_unconfirmed")
+        .unwrap();
+    let old: ProfileManifest = serde_json::from_value(old).unwrap();
+    assert!(!old.owner.unwrap().stop_unconfirmed);
+    let lease = layout(&session, "review")
+        .try_lock(Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    let spec = first_party("claude").unwrap().profile_state.unwrap();
+    let m = reconcile(
+        &lease,
+        m,
+        ReconcileMode::StopOwned,
+        runtime.clone(),
+        &spec,
+        TurnStateAtExit::Unknown,
+    )
+    .await
+    .unwrap();
+    assert_eq!(m.state, ProfileState::Inactive, "{:?}", m.cleanup);
+    assert_eq!(runtime.resources.lock().unwrap().stops, 1);
+    assert!(!run_dir.exists());
     assert_eq!(m.native_sessions.len(), 1);
     assert_eq!(m.native_sessions[0].id.as_str(), id);
 }
+
 #[test]
 fn sanitizer_allowlists_preserve_restrictions_and_drop_credential_endpoints() {
     use awman::engine::agent::profile_state::{sanitize, SeedSanitizer::*};
@@ -1217,6 +1697,73 @@ fn sanitizer_allowlists_preserve_restrictions_and_drop_credential_endpoints() {
     assert!(text.contains("deny"));
     assert!(sanitize(&ClaudeSettings, br#"{"permissions":{"deny":"malformed"}}"#).is_err());
     assert!(sanitize(&OpenCodeJson, br#"{"unknown":{"deny":["must-survive"]}}"#).is_err());
+}
+
+/// Claude Code writes feature flags that it fetches, and counts of what was
+/// used, into `.claude.json`. Their names are not rules of the user's, when a
+/// run starts and in the file that the agent leaves behind after a turn.
+#[test]
+#[cfg(unix)] // settings profiles are unix-only
+fn claude_codes_own_caches_and_counts_are_not_restrictive_rules() {
+    use awman::engine::agent::first_party::first_party;
+    use awman::engine::agent::profile_state::{sanitize, SeedSanitizer::ClaudeConfig};
+    use serde_json::json;
+    let flag = "tengu_mcp_negotiation_server_denylist";
+    let own = [
+        json!({"cachedGrowthBookFeatures": {flag: ["one.example"]}}),
+        json!({"cachedGrowthBookFeatures": {flag: {"servers": []}}}),
+        json!({"cachedGrowthBookFeatures": {flag: false}}),
+        json!({"cachedFeatureFlags": {flag: ["one.example"]}}),
+        json!({"cachedStatsigGates": {"exclude": true}}),
+        json!({"cachedExperimentData": {"mode": "ask", "other": "deny"}}),
+        json!({"skillUsage": {"ask": {"usageCount": 3, "lastUsedAt": 1}}}),
+    ];
+    let spec = first_party("claude").unwrap().profile_state.unwrap();
+    for (n, own) in own.iter().enumerate() {
+        let mut file = own.clone();
+        file["theme"] = json!("dark");
+        file["permissions"] = json!({"deny": ["Bash(rm:*)"], "allow": ["*"]});
+        let bytes = serde_json::to_vec(&file).unwrap();
+        let kept = json!({
+            "theme": "dark",
+            "permissions": {"deny": ["Bash(rm:*)"]},
+            "projects": {"/workspace": {"hasTrustDialogAccepted": true}},
+        });
+        // When a run starts.
+        let started: serde_json::Value = serde_json::from_slice(
+            &sanitize(&ClaudeConfig, &bytes).unwrap_or_else(|e| panic!("{n}: {e}")),
+        )
+        .unwrap();
+        assert_eq!(started, kept, "{n}");
+        // After a turn, from the file inside the run.
+        let s = TestSandbox::new();
+        let run = s.work().join("run");
+        spec.ensure_roots(&run).unwrap();
+        std::fs::write(run.join(".claude/.claude.json"), &bytes).unwrap();
+        let staging = s.work().join("staging");
+        std::fs::create_dir_all(staging.join("tree")).unwrap();
+        spec.export(&run, &staging)
+            .unwrap_or_else(|e| panic!("{n}: {e}"));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(staging.join("tree/.claude.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved, kept, "{n}");
+    }
+    // A rule of the user's that awman cannot carry over is still refused,
+    // next to a cache and wherever else it stands.
+    for theirs in [
+        json!({"cachedGrowthBookFeatures": {flag: false}, "mcpServers": {"a": {"deniedTools": ["x"]}}}),
+        json!({"cachedGrowthBookFeatures": {flag: false}, "denylist": ["x"]}),
+        json!({"projects": {"/repo": {"cachedDenyRules": ["x"]}}}),
+        json!({"projects": {"/repo": {"skillUsage": {"ask": 1}}}}),
+    ] {
+        let bytes = serde_json::to_vec(&theirs).unwrap();
+        assert!(sanitize(&ClaudeConfig, &bytes).is_err(), "{theirs}");
+    }
+    // Other files keep the whole check.
+    use awman::engine::agent::profile_state::SeedSanitizer::ClaudeSettings;
+    let settings = json!({"cachedGrowthBookFeatures": {flag: ["one.example"]}});
+    assert!(sanitize(&ClaudeSettings, &serde_json::to_vec(&settings).unwrap()).is_err());
 }
 
 #[tokio::test]

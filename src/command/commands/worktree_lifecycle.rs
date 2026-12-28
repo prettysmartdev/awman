@@ -7,17 +7,26 @@
 //! is a worktree or the main checkout.
 
 use crate::data::project::ProjectErrorCode;
+use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::command::error::CommandError;
 use crate::command::project::worktree_guard::{CreatedWorktree, PrelaunchWorktreeGuard};
 use crate::data::config::worktree::{OnDirtyMergeTarget, OnMergeFailure};
+use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::merge_fix_prompt::has_conflict_markers;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
-use crate::data::project::worktree_guard::{PrelaunchWorktree, WorktreeAdoptions, WorktreeOrigin};
+use crate::data::project::worktree_guard::{
+    PrelaunchWorktree, WorktreeAdoptions, WorktreeCleanupResult, WorktreeOrigin,
+    WorktreeRetainReason,
+};
 use crate::engine::error::{EngineError, MergeFailedDetail};
-use crate::engine::git::{squash_commit_message, GitEngine, GitFrontend, TeardownMode};
+use crate::engine::git::{
+    squash_commit_message, GitEngine, GitFrontend, StagedAs, TeardownMode, UnmergedSides,
+};
 
 mod recreate;
 use recreate::RecreateCheckout;
@@ -66,9 +75,9 @@ pub enum PostWorkflowWorktreeAction {
 /// Merge action in the post-workflow dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorktreeMergeMode {
-    /// Plain `git merge` — preserves the branch's individual commits.
+    /// As plain `git merge` — preserves the branch's individual commits.
     Merge,
-    /// `git merge --squash` followed by a single commit.
+    /// As `git merge --squash` followed by a single commit.
     Squash,
     /// Leave the branch (and worktree) alone.
     LeaveBranch,
@@ -149,7 +158,7 @@ pub struct MergeFailure {
     pub target_branch: String,
     pub worktree_path: PathBuf,
     pub git_root: PathBuf,
-    /// `true` for `git merge --squash`, which commits with
+    /// `true` for a squash merge, which commits with
     /// [`squash_commit_message`].
     pub squash: bool,
     /// The exact command that failed, as a user would type it.
@@ -164,9 +173,12 @@ pub struct MergeFailure {
     /// Squash completion is only automatic while this HEAD is unchanged.
     pub head_before_fix: String,
     /// The merge touched the index: `MERGE_HEAD` existed right after the
-    /// failure, or the squash merge's changes were staged and only its
-    /// commit failed.
+    /// failure, or the squash merge's changes were staged but not committed:
+    /// its commit failed, or it has a conflict without an unmerged path.
     pub merge_in_progress: bool,
+    /// Unmerged paths without conflict markers (binary, deleted by one side),
+    /// each with the index entries that the two sides have for it.
+    pub unmarked: BTreeMap<String, UnmergedSides>,
 }
 
 /// Lines of the failed command's output the dialog shows.
@@ -340,6 +352,9 @@ pub struct WorktreeLifecycle {
     /// The source checkout's uncommitted files were already reviewed for
     /// this run, so neither preparation nor the secondaries ask again.
     source_status_resolved: bool,
+    /// The commit before the merge, or a squash commit, left something out, so
+    /// removing the worktree and its branch would lose it.
+    work_left: Arc<std::sync::atomic::AtomicBool>,
     /// The whole project run's checkout set, verified together before recreation.
     project_recreation: Vec<RecreateCheckout>,
 }
@@ -413,6 +428,7 @@ impl WorktreeLifecycle {
             project_recreation: Vec::new(),
             allocation_mode: super::checkout_naming::AllocationMode::Unattended,
             finalization: Default::default(),
+            work_left: Default::default(),
         })
     }
 
@@ -735,6 +751,9 @@ impl WorktreeLifecycle {
                 PreWorktreeDecision::Abort => return Err(CommandError::Aborted),
             }
         }
+        self.git_engine
+            .nested_repositories(&self.git_root)?
+            .report(frontend);
         self.source_status_resolved = true;
         Ok(())
     }
@@ -751,6 +770,9 @@ impl WorktreeLifecycle {
         let files = self
             .git_engine
             .uncommitted_files_logged(&self.git_root, frontend)?;
+        self.git_engine
+            .nested_repositories(&self.git_root)?
+            .report(frontend);
         if files.is_empty() {
             return Ok(());
         }
@@ -823,7 +845,7 @@ impl WorktreeLifecycle {
 
     /// Ask what to do with the worktree and do it.
     ///
-    /// A failed merge (a conflict or any other non-zero `git merge`) is
+    /// A failed merge (a conflict, or anything that kept it from starting) is
     /// reported with `report_merge_conflict`; then, per
     /// `policy.on_merge_failure` or the frontend, either `Ok(Done)` (the
     /// worktree is kept and the merge left for the user, today's behaviour)
@@ -854,8 +876,15 @@ impl WorktreeLifecycle {
                     )? {
                         self.git_engine
                             .commit_all_logged(&self.worktree_path, &msg, frontend)?;
+                        let left = self
+                            .git_engine
+                            .uncommitted_files_logged(&self.worktree_path, frontend)?;
+                        self.work_left.store(!left.is_empty(), Ordering::Relaxed);
                     }
                 }
+                self.git_engine
+                    .nested_repositories(&self.worktree_path)?
+                    .report(frontend);
                 let squash = match mode {
                     WorktreeMergeMode::LeaveBranch => {
                         frontend.report_worktree_kept(&self.worktree_path, &self.branch);
@@ -864,6 +893,11 @@ impl WorktreeLifecycle {
                     WorktreeMergeMode::Squash => true,
                     WorktreeMergeMode::Merge => false,
                 };
+                // Before the merge target's own changes are committed or stashed.
+                if let Err(error) = self.git_engine.require_host_merge(&self.git_root) {
+                    frontend.report_worktree_kept(&self.worktree_path, &self.branch);
+                    return Err(error.into());
+                }
                 self.prepare_merge_target(frontend, policy)?;
                 match self.git_engine.merge_branch_logged(
                     &self.git_root,
@@ -895,6 +929,9 @@ impl WorktreeLifecycle {
                 }
             }
             PostWorkflowWorktreeAction::Discard => {
+                if self.keep_unchecked_worktree(frontend) {
+                    return Ok(FinalizeOutcome::Done);
+                }
                 self.discard_worktree(frontend)?;
                 *self.finalization.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some("discarded branch and worktree".into());
@@ -914,12 +951,47 @@ impl WorktreeLifecycle {
     ) -> Result<(), CommandError> {
         *self.finalization.lock().unwrap_or_else(|e| e.into_inner()) =
             Some("merged into the primary checkout".into());
+        if self.keep_unchecked_worktree(frontend) {
+            return Ok(());
+        }
         if frontend.confirm_worktree_cleanup(&self.branch, &self.worktree_path)? {
             self.discard_worktree(frontend)?;
         } else {
             frontend.report_worktree_kept(&self.worktree_path, &self.branch);
         }
         Ok(())
+    }
+
+    /// Keep a worktree that holds changes which its commit left out, or
+    /// submodules or nested repositories: awman does not look inside them, so
+    /// removing it could lose work that nothing reported. Returns whether it was kept; the frontend has been told.
+    fn keep_unchecked_worktree(&self, frontend: &mut dyn WorktreeLifecycleFrontend) -> bool {
+        if !self.worktree_path.exists() {
+            return false;
+        }
+        let unchecked = match self.git_engine.nested_repositories(&self.worktree_path) {
+            Ok(nested) if nested.is_empty() => {
+                if !self.work_left.load(Ordering::Relaxed) {
+                    return false;
+                }
+                "it or its branch holds changes that are not in the commit".to_string()
+            }
+            Ok(nested) => {
+                nested.report(frontend);
+                "it holds submodules or nested repositories that were not checked".to_string()
+            }
+            Err(error) => format!("it could not be checked for nested repositories: {error}"),
+        };
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Warning,
+            text: format!(
+                "worktree kept at {}: {unchecked}. When nothing in it is needed, remove it with `git worktree remove --force {}`",
+                self.worktree_path.display(),
+                self.worktree_path.display()
+            ),
+        });
+        frontend.report_worktree_kept(&self.worktree_path, &self.branch);
+        true
     }
 
     /// Remove the worktree and delete its branch, as the user chose.
@@ -966,15 +1038,15 @@ impl WorktreeLifecycle {
             command,
             exit_code,
             output,
+            started,
             ..
         } = detail;
         let unmerged_paths = self
             .git_engine
             .unmerged_paths_logged(&self.git_root, frontend)?;
-        // A squash merge whose commit failed has its changes staged: there is
-        // a merge to complete, not one to retry.
-        let squash_commit_failed = squash && command.starts_with("git commit");
-        let merge_in_progress = squash_commit_failed
+        // A squash merge leaves no `MERGE_HEAD`. If its changes are staged,
+        // there is a merge to complete, not one to retry.
+        let merge_in_progress = (squash && started && unmerged_paths.is_empty())
             || self
                 .git_engine
                 .merge_in_progress_logged(&self.git_root, frontend);
@@ -984,6 +1056,9 @@ impl WorktreeLifecycle {
         let head_before_fix = self
             .git_engine
             .head_commit_logged(&self.git_root, frontend)?;
+        let mut unmarked = self.git_engine.unmerged_sides(&self.git_root)?;
+        // A path that can't be read is reported when the merge is completed.
+        unmarked.retain(|path, _| !matches!(is_marked(&self.git_root, path), Ok(true)));
         Ok(MergeFailure {
             branch: self.branch.clone(),
             target_branch: self
@@ -1000,6 +1075,7 @@ impl WorktreeLifecycle {
             staged_paths,
             head_before_fix,
             merge_in_progress,
+            unmarked,
         })
     }
 
@@ -1009,10 +1085,12 @@ impl WorktreeLifecycle {
     /// - `agent_ran == false` (the agent could not start): fall back to
     ///   keeping the worktree and the merge state, as if no agent had been
     ///   wanted, and return `Ok`.
-    /// - The merge never started (it failed before touching the index):
-    ///   retry the merge command once.
+    /// - The merge never started (it failed before touching the index): check
+    ///   the target for changes again, per `policy` as in [`Self::finalize`],
+    ///   and retry the merge once.
     /// - Otherwise verify: no conflict markers in the originally unmerged
-    ///   files, stage them, no unmerged paths left. Then commit
+    ///   files, stage them, no unmerged paths left. A path that never had
+    ///   markers and is as one side had it gets a warning. Then commit
     ///   (`--no-edit` for a plain merge, [`squash_commit_message`] for a
     ///   squash) and run the normal cleanup.
     ///
@@ -1026,6 +1104,7 @@ impl WorktreeLifecycle {
         frontend: &mut dyn WorktreeLifecycleFrontend,
         failure: &MergeFailure,
         agent_ran: bool,
+        policy: FinalizePolicy,
     ) -> Result<(), CommandError> {
         if !agent_ran {
             frontend.write_message(UserMessage {
@@ -1041,6 +1120,8 @@ impl WorktreeLifecycle {
         }
 
         if !failure.merge_started() {
+            // The agent may have left changes here.
+            self.prepare_merge_target(frontend, policy)?;
             return match self.git_engine.merge_branch_logged(
                 &self.git_root,
                 &self.branch,
@@ -1059,16 +1140,11 @@ impl WorktreeLifecycle {
             };
         }
 
-        // A missing file can be a deliberate deletion; other read failures
-        // cannot prove the resolution safe.
         let mut still_marked = Vec::new();
         for path in &failure.unmerged_paths {
-            match std::fs::read(self.git_root.join(path)) {
-                Ok(bytes) if has_conflict_markers(&String::from_utf8_lossy(&bytes)) => {
-                    still_marked.push(path)
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            match is_marked(&self.git_root, path) {
+                Ok(true) => still_marked.push(path),
+                Ok(false) => {}
                 Err(e) => {
                     return Err(self
                         .merge_still_unresolved(frontend, &format!("cannot inspect {path}: {e}")))
@@ -1103,12 +1179,36 @@ impl WorktreeLifecycle {
             ));
         }
 
+        let as_one_side = self
+            .git_engine
+            .staged_as_one_side(&self.git_root, &failure.unmarked)?;
+        for (path, staged_as) in &as_one_side {
+            let text = match staged_as {
+                StagedAs::Ours => format!(
+                    "{path}: the other side's change to it is not in the result; it had a conflict without conflict markers and is as the merge target had it"
+                ),
+                StagedAs::Restored => format!(
+                    "{path}: the merge target had deleted it, and it is in the result with the other side's content; it had a conflict without conflict markers"
+                ),
+            };
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text,
+            });
+        }
+        // A squash commit doesn't have the branch in its history, so the change
+        // that is not in the result is only there and in the worktree.
+        let left_out = |(_, staged_as): &(_, StagedAs)| *staged_as == StagedAs::Ours;
+        if failure.squash && as_one_side.iter().any(left_out) {
+            self.work_left.store(true, Ordering::Relaxed);
+        }
+
+        let head_moved = self
+            .git_engine
+            .head_commit_logged(&self.git_root, frontend)?
+            != failure.head_before_fix;
         let commit = if failure.squash {
-            if self
-                .git_engine
-                .head_commit_logged(&self.git_root, frontend)?
-                != failure.head_before_fix
-            {
+            if head_moved {
                 return Err(self.merge_still_unresolved(
                     frontend,
                     "HEAD changed during squash repair; completion cannot be verified",
@@ -1144,6 +1244,14 @@ impl WorktreeLifecycle {
             .git_engine
             .merge_in_progress_logged(&self.git_root, frontend)
         {
+            // The files belong to the old commit: a merge commit on the new one
+            // would undo what that has changed.
+            if head_moved {
+                return Err(self.merge_still_unresolved(
+                    frontend,
+                    "HEAD changed while the merge was in progress; completion cannot be verified",
+                ));
+            }
             self.git_engine
                 .commit_merge_logged(&self.git_root, None, frontend)
         } else if self
@@ -1195,6 +1303,18 @@ impl WorktreeLifecycle {
             git_root: self.git_root.clone(),
         }
     }
+}
+
+/// Whether the file at `path` has conflict markers. A missing file can be a
+/// deliberate deletion, and a link or a submodule's directory has no markers.
+fn is_marked(git_root: &Path, path: &str) -> std::io::Result<bool> {
+    let root = WorkTree::open(&git_root.canonicalize()?)?;
+    let WorkTreeEntry::File { mut file, .. } = root.entry(Path::new(path))? else {
+        return Ok(false);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(has_conflict_markers(&String::from_utf8_lossy(&bytes)))
 }
 
 // ─── Named-project worktree isolation (WI 0045 §12.2) ────────────────────────
@@ -1935,6 +2055,11 @@ impl ProjectWorktreeSet {
                 ),
             });
         }
+        if !entry.lifecycle.source_status_resolved {
+            self.git
+                .nested_repositories(&entry.original_root)?
+                .report(sink);
+        }
         let mut lifecycle = entry.lifecycle.clone();
         let allocation = lifecycle.allocate(sink)?;
         let branch_created = lifecycle.created.as_ref().is_some_and(|c| c.branch_created);
@@ -1962,6 +2087,18 @@ impl ProjectWorktreeSet {
                 });
                 Err(error)
             }
+        }
+    }
+
+    /// Name the repositories inside a kept checkout: its reported state says
+    /// nothing about them.
+    fn report_nested(
+        &self,
+        checkout: &crate::data::project::RepoCheckout,
+        sink: &mut dyn GitFrontend,
+    ) {
+        if let Ok(nested) = self.git.nested_repositories(&checkout.run_checkout) {
+            nested.report(sink);
         }
     }
 
@@ -2032,11 +2169,20 @@ impl ProjectWorktreeSet {
         for checkout in checkouts {
             if report.entries.iter().any(|entry| {
                 entry.path == checkout.run_checkout
-                    && entry.result
-                        == crate::data::project::worktree_guard::WorktreeCleanupResult::Removed
+                    && entry.result == WorktreeCleanupResult::Removed
             }) {
                 outcome.removed.push(checkout.binding);
             } else if checkout.run_checkout.exists() {
+                // Cleanup named them already if they are why it was kept.
+                if !report.entries.iter().any(|entry| {
+                    entry.path == checkout.run_checkout
+                        && entry.result
+                            == WorktreeCleanupResult::Retained {
+                                reason: WorktreeRetainReason::NotChecked,
+                            }
+                }) {
+                    self.report_nested(checkout, sink);
+                }
                 let (dirty, ahead) = self.inspect(checkout, sink);
                 outcome.retained.push(RetainedCheckout {
                     slug: self
@@ -2088,6 +2234,7 @@ impl ProjectWorktreeSet {
                 if !checkout.run_checkout.exists() {
                     return None;
                 }
+                self.report_nested(checkout, sink);
                 let (dirty, ahead) = self.inspect(checkout, sink);
                 Some(RetainedCheckout {
                     slug: entry.slug.clone(),
@@ -2146,6 +2293,7 @@ impl ProjectWorktreeSet {
             if !checkout.run_checkout.exists() {
                 continue;
             }
+            self.report_nested(checkout, sink);
             let (dirty, ahead) = self.inspect(checkout, sink);
             retained.push(RetainedCheckout {
                 slug: self

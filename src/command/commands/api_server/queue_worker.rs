@@ -11,6 +11,7 @@ use super::push_back::{
     PushEventSink,
 };
 use super::runtime::ApiSessionLifecycle;
+use crate::command::daemon_api::session_snapshots::SessionSnapshotWork;
 use crate::command::dispatch::{CommandOutcome, Dispatch, Engines};
 use crate::data::api_lifecycle_store::CommandLifecycleStore;
 use crate::data::command_status::{CommandCompletion, CommandStatus};
@@ -1026,6 +1027,7 @@ pub struct QueueWorker<F: ApiCommandFrontendFactory> {
     /// a command starts so its PTY size is the one configured at spawn.
     /// `None` reads `engines.global_config`.
     daemon_settings: Option<DaemonSettingsSource>,
+    snapshots: Option<Arc<SessionSnapshotWork>>,
 }
 
 /// Reads the current `daemon` settings.
@@ -1146,6 +1148,7 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
             lifecycle_store: deps.lifecycle_store,
             cancels: deps.cancels,
             daemon_settings: None,
+            snapshots: None,
         }
     }
 
@@ -1168,6 +1171,11 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
     }
 
     /// Read the live `daemon` settings when a command starts (WI 0141).
+    pub fn with_snapshots(mut self, work: Arc<SessionSnapshotWork>) -> Self {
+        self.snapshots = Some(work);
+        self
+    }
+
     pub fn with_daemon_settings(mut self, source: DaemonSettingsSource) -> Self {
         self.daemon_settings = Some(source);
         self
@@ -1877,6 +1885,10 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                     (Err(error), _) | (Ok(_), Err(error)) => Err(error),
                     (Ok(baseline), Ok(mut ctx)) => {
                         ctx.work_item_source = work_item_source.clone();
+                        ctx.noted = self.snapshots.as_ref().and_then(|work| {
+                            let (git, transport) = (&self.engines.git_engine, &ctx.transport);
+                            work.push_note(&self.store, &record, git, transport, &push_cancel)
+                        });
                         publish_after_success(
                             (*self.engines.git_engine).clone(),
                             record,
@@ -2098,6 +2110,7 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                 record.git_auth_kind.as_deref(),
             )?,
             work_item_source: Default::default(),
+            noted: None,
         })
     }
 

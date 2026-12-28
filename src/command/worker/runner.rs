@@ -439,15 +439,24 @@ impl LeasePostProcess for PushStage {
             deadline: self.active.control.expires_at(),
         };
         let identity = self.commit_identity.clone();
+        let observer = Observer(self.bus.sender());
         let commit = tokio::task::spawn_blocking(move || {
-            commit_git.commit_leftovers_guarded(
+            let mut sink = crate::data::message::RecordingMessageSink::new();
+            let result = commit_git.commit_leftovers_guarded(
                 "Lease work",
-                &mut crate::data::message::RecordingMessageSink::new(),
+                &mut sink,
                 &guard,
                 identity
                     .as_ref()
                     .map(|(name, email)| (name.as_str(), email.as_str())),
-            )
+            );
+            // Work that the commit doesn't hold must not go unnoticed.
+            for message in sink.queued() {
+                if message.level == crate::data::message::MessageLevel::Warning {
+                    observer.message(message.clone());
+                }
+            }
+            result
         })
         .await;
         if !matches!(commit, Ok(Ok(()))) {

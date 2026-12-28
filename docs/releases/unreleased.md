@@ -4,6 +4,11 @@
 
 - **Docker Sandboxes (`sbx`) runtime.** awman no longer supports Docker Sandboxes. Docker, Apple Containers and the builtin microVM runtime remain. See [Migrating from Docker Sandboxes](../11-runtimes.md#migrating-from-docker-sandboxes).
 
+## Fixes
+
+- **Settings profiles unlock themselves.** When a headless run resumes a conversation and ends before the agent confirms it, the [settings profile](../07-configuration.md#agent-settings-profiles) is released once the container is gone, and the earlier conversation is kept. You no longer need `awman agents profile close` for this, unless a cancelled run may still create its container.
+- **Settings profiles work with Claude Code's cached feature flags.** A launch with a settings profile no longer fails with "profile cannot preserve restrictive rule" because of a feature flag that Claude Code cached in `~/.claude.json`, or a usage count it keeps there. Your own deny and ask rules are checked as before.
+
 ## Upgrade notes
 
 - **Choose a runtime explicitly.** A config file, `AWMAN_RUNTIME_KIND`, `--set runtime.kind=…` or `config set` that names `sbx` or its older spelling `docker-sbx-experimental` is refused with exit code 2 (or a startup dialog in the TUI) before awman starts a runtime. awman never maps the old value to another runtime. Repair your global configuration with `awman config set runtime.kind builtin --global`, or use `docker` or `apple`. The command changes only `runtime.kind`, keeps your other settings and needs no runtime to be installed. It saves the choice without starting it, so an unsupported host reports its problem at the next launch. If `AWMAN_RUNTIME_KIND` is set to a removed value, clear it: the environment overrides every config file.

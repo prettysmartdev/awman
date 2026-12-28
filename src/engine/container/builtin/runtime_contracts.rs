@@ -38,6 +38,7 @@ impl SandboxDriver for Driver {
             .lock()
             .unwrap()
             .clone()
+            .filter(|s| s.handle.id == id)
             .ok_or_else(|| EngineError::AgentNotFound { id: id.into() })
     }
     fn list(&self) -> Result<Vec<SandboxSummary>, EngineError> {
@@ -254,6 +255,18 @@ fn explicit_stop_preserves_get_and_remove_checks_current_owner() {
         stopped: false,
     });
     let original = driver.list().unwrap()[0].handle.clone();
+    // A profile check knows only the configured name, not the sandbox id.
+    let by_name = AgentHandle {
+        id: name.into(),
+        ..original.clone()
+    };
+    assert_eq!(
+        backend
+            .resource_label(&by_name, naming::LABEL_NAME)
+            .unwrap()
+            .as_deref(),
+        Some(name)
+    );
     assert!(backend.remove_agent(&original.id).is_err());
     backend.stop(&original).unwrap();
     backend.stop(&original).unwrap();
