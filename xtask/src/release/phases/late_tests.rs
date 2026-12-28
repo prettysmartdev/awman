@@ -357,8 +357,9 @@ fn only_an_image_that_a_published_release_left_out_can_follow() {
 
 /// Every way to stop on the way: the same command finishes, with one recorded
 /// digest under the tag.
-#[test]
-fn a_late_image_that_stops_anywhere_is_finished_by_the_same_command() {
+/// One test per stop: each runs a whole release first, and together they
+/// would not fit one test's time limit.
+fn a_late_image_stopped_at(n: usize) {
     let stops: [(&str, &str, Setup); 8] = [
         ("late-image-build-failed", "still down", |r| {
             r.dir.with(|s| {
@@ -391,7 +392,8 @@ fn a_late_image_that_stops_anywhere_is_finished_by_the_same_command() {
                 .with(|s| s.packages.get_mut(REPO).unwrap().public = false)
         }),
     ];
-    for (n, (code, what, setup)) in stops.into_iter().enumerate() {
+    {
+        let (code, what, setup) = stops[n];
         let r = published(&format!("release::late::stop_{n}"));
         setup(&r);
         let e = follow(&r).unwrap_err();
@@ -416,6 +418,38 @@ fn a_late_image_that_stops_anywhere_is_finished_by_the_same_command() {
         };
         assert_eq!(count(&r, "dispatch images.yml "), builds, "{what}");
     }
+}
+#[test]
+fn a_late_image_whose_build_fails_again_is_finished_by_the_same_command() {
+    a_late_image_stopped_at(0);
+}
+#[test]
+fn a_late_image_killed_after_the_build_dispatch_is_finished_by_the_same_command() {
+    a_late_image_stopped_at(1);
+}
+#[test]
+fn a_late_image_with_a_lost_build_dispatch_is_finished_by_the_same_command() {
+    a_late_image_stopped_at(2);
+}
+#[test]
+fn a_late_image_killed_before_its_record_is_finished_by_the_same_command() {
+    a_late_image_stopped_at(3);
+}
+#[test]
+fn a_late_image_with_a_lost_record_response_is_finished_by_the_same_command() {
+    a_late_image_stopped_at(4);
+}
+#[test]
+fn a_late_image_killed_after_the_tag_dispatch_is_finished_by_the_same_command() {
+    a_late_image_stopped_at(5);
+}
+#[test]
+fn a_late_image_whose_tag_run_fails_is_finished_by_the_same_command() {
+    a_late_image_stopped_at(6);
+}
+#[test]
+fn a_late_image_in_a_private_package_is_finished_by_the_same_command() {
+    a_late_image_stopped_at(7);
 }
 fn fault_next(r: &Release, op: &str, effect: &str) {
     let seen = r.dir.load().counters.get(op).copied().unwrap_or(0);
