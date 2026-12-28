@@ -52,8 +52,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -191,7 +191,10 @@ fn open_read_file(parent: &File, leaf: &OsStr) -> io::Result<File> {
     let status = unsafe {
         NtOpenFile(
             &mut handle,
-            GENERIC_READ,
+            // Include the explicit SYNCHRONIZE right required for
+            // FILE_SYNCHRONOUS_IO_NONALERT, plus READ_CONTROL for the
+            // owner/DACL check on this exact object.
+            FILE_GENERIC_READ,
             &attributes,
             &mut status_block,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -526,6 +529,35 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
+    fn anchored_reader_is_synchronous_and_read_only() {
+        let sandbox = awman_test_support::TestSandbox::new();
+        let store = sandbox.root().join("store");
+        create_dir(&store).unwrap();
+        let parent = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&store)
+            .unwrap();
+        let mut original = create_file(&store.join("record")).unwrap();
+        original.write_all(b"private record").unwrap();
+        drop(original);
+        let mut reader = open_private_read(&parent, OsStr::new("record")).unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"private record");
+        assert_eq!(
+            reader.write_all(b"changed").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            std::fs::read(store.join("record")).unwrap(),
+            b"private record"
+        );
+        drop((reader, parent));
+        sandbox.finish();
+    }
+
+    #[test]
     fn anchored_reader_survives_replacement_before_security_check() {
         let sandbox = awman_test_support::TestSandbox::new();
         let store = sandbox.root().join("store");
@@ -569,7 +601,9 @@ mod tests {
             .unwrap();
         drop(create_file(&store.join("record")).unwrap());
         std::fs::hard_link(store.join("record"), store.join("other")).unwrap();
-        assert!(open_private_read(&parent, OsStr::new("record")).is_err());
+        let error = open_private_read(&parent, OsStr::new("record")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("other hard links"), "{error}");
         for leaf in [
             "",
             ".",
