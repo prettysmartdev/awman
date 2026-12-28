@@ -494,12 +494,12 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         "Names a builtin guest may reach in allowlist mode.",
     ),
     row(
-        "runtime.builtin.network.hostPorts",
+        super::host_access::DEPRECATED_HOST_PORTS_KEY,
         ValueKind::IntList,
         "null",
         Repo,
         false,
-        "Host ports a builtin guest may reach.",
+        "Deprecated: use network.hostPorts, which wins when one file sets both.",
     ),
     row(
         "runtime.builtin.network.nameservers",
@@ -516,6 +516,15 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         Repo,
         false,
         "Install the host's trusted CA certificates in builtin guests.",
+    ),
+    // network
+    row(
+        super::host_access::HOST_PORTS_KEY,
+        ValueKind::IntList,
+        "null",
+        Repo,
+        false,
+        "Host ports an agent may use as host.awman.internal:<port>; a repo may only narrow the global list. Enforced on the builtin runtime only.",
     ),
     // overlays
     ConfigKey {

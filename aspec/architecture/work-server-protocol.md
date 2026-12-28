@@ -149,6 +149,7 @@ A manual pick runs the same steps in the person's TUI or terminal, interactive b
 | Protocol crate | `crates/awman-wsp` | Wire types, HTTP client, mock server, mock worker, conformance suite. No worker policy. |
 | Layer 0 | `src/data/worker/` | Job and lease records, labels, link/token store. |
 | Layer 1 | `src/engine/worker/` | WSP session, heartbeats, event delivery, lease workspace, push retry, terminal relay. |
+| Layer 1 | `src/engine/lease/` | The fence that every lease shares: expiry, renewal, cancel and the latch that discards a late result. |
 | Layer 2 | `src/command/worker/` | Claim and admission policy, lease runner, manual picks, linking. |
 | Layer 3 | `src/frontend/api`, `src/frontend/tui`, `src/frontend/cli` | `/v1/worker/*` routes, the queue panel, `awman queue`. |
 

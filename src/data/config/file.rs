@@ -48,6 +48,8 @@ pub struct ConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<crate::data::config::host_access::NetworkConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlays: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_items: Option<WorkItemsConfig>,
@@ -104,7 +106,9 @@ impl ConfigFile {
                 retired::warn_squad_ignored(&ignored);
             }
         }
-        Self::from_value_at(value, kind, path)
+        let file = Self::from_value_at(value, kind, path)?;
+        file.warn_deprecated_host_ports(path);
+        Ok(file)
     }
 
     /// Load a file; a missing file is an empty (default) config.
@@ -243,6 +247,10 @@ impl ConfigFile {
                     .validate()
                     .map_err(|e| DataError::Other(format!("runtime.builtin.network: {e}")))?;
             }
+        }
+        if let Some(ports) = self.network.as_ref().and_then(|n| n.host_ports.as_ref()) {
+            crate::data::config::host_access::parse_host_ports(ports)
+                .map_err(|e| DataError::Other(format!("network: {e}")))?;
         }
         for (name, server) in self.work_servers.iter().flatten() {
             if server.url.as_deref().is_none_or(|u| u.trim().is_empty()) {

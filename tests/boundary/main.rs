@@ -10,6 +10,7 @@
 
 mod support;
 
+mod agent_images;
 mod apple;
 mod aw;
 mod conformance;

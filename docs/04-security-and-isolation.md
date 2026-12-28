@@ -63,7 +63,9 @@ Claude Code's OAuth refresh token — the credential that could mint new access 
 
 While a Claude session is running, awman's credential-refresh monitor watches the access token's expiry. Shortly before it would expire, the monitor triggers a host-side refresh: it invokes the same sanctioned, hardcoded ready-check ping that `awman ready` uses to verify your local agent is authenticated (fixed prompt, no user input, no repository content, an empty private working directory; see [The host agent check](#the-host-agent-check)) — this causes your host's Claude Code installation to rotate its own Keychain entry. The monitor then atomically replaces the staged credential file for every live session with the new token, so a long-running container observes it on its next request without a restart.
 
-A workflow step whose credential is already close to expiry asks for that refresh before it starts, waits at most 30 seconds, and starts with the refreshed token; if the refresh does not happen, it starts with the current one and warns. Other launches (a chat, a prompt, a dynamic or squad leader, an audit, or a `new`/`edit` helper) start with the current token and never ping the host at launch; the monitor keeps their session fresh while it runs.
+A workflow step whose credential is close to expiry asks for a refresh before it starts. A dynamic or Squad leader with a near-expiry credential waits for its live session's first monitor check. Both wait up to 30 seconds and check the staged file before sending work. A still-valid token can be used with a warning. An expired token stops the launch. A chat, prompt, audit or authoring helper starts with the current token.
+
+If a workflow step exits with a recognized authentication error, awman can request a refresh even if the token has time left. It retries once when a replacement is available. A leader can retry once if its credential has already changed and it exited before producing a workflow or verdict.
 
 If the host can't refresh (asleep, logged out, offline), awman keeps the last-known-good token in place, warns loudly, and retries with backoff; it never leaves a container with no credential at all. This behavior is on by default and can be tuned or disabled — see [Control credential refresh](07-configuration.md#control-credential-refresh-agentsauthrefresh).
 
@@ -117,6 +119,50 @@ An [aw](03-agent-sessions.md#aw-agent-wasm) manifest chooses the code that runs 
 Once the session is running, aw's own approval rules apply to what the agent does.
 
 **Profiles keep history only.** An aw [settings profile](03-agent-sessions.md#settings-profiles) retains validated conversation records. It never retains manifests, plugins, forks, trust records, logs, caches or hook state, so earlier "always" approvals do not carry over to a resumed session. A session whose state cannot be safely removed is not offered for resume.
+
+---
+
+## Default agent images
+
+awman publishes [default agent images](11-runtimes.md#default-agent-images) that you can use instead of building your own. An agent image runs next to your code and receives your credentials during a session, so treat its origin like that of any other program you install.
+
+**What they contain.** Debian, common development tools and one agent, installed by the same template that awman uses for a local build. The agent runs as the user `awman`, not as root. There is no `sudo`, `awman` has no password, and the only setuid programs are the ones Debian ships. The image is published without a credential, token or key: a check searches its configuration and, in every layer, the folders that a build writes to, such as home folders, `/etc`, `/opt`, `/usr/local` and `/tmp`. It does not search Debian's own files, or the text of files over 1 MiB, such as the agent's program. You sign in to your agent yourself. As with a local build, awman passes credentials in when a session starts and never writes them into the image.
+
+**How they are published.** GitHub-hosted runners build the images from awman's repository and test each platform before anything is tagged. Only the jobs that publish, tag and clean up can write to the packages, a pull request can never start those, and no stored registry password exists.
+
+### Verifying a default image
+
+Each image has two kinds of attestation, signed through GitHub:
+
+- **Build provenance** names the workflow and the commit that the image was built from. It belongs to the digest of the image as a whole, the one you pin and the one a tag names.
+- **A software bill of materials (SBOM)** in SPDX format lists the Debian packages and what the agent's installer added. Each platform has its own, attached to the per-platform digest.
+
+Verify them with the [GitHub CLI](https://cli.github.com/), signed in to any GitHub account. For a release image, first look up the commit of the release's Git tag, then require exactly that commit:
+
+```sh
+git ls-remote https://github.com/prettysmartdev/awman "refs/tags/v0.16.0^{}"
+gh attestation verify oci://ghcr.io/prettysmartdev/awman-codex:v0.16.0 --repo prettysmartdev/awman --signer-workflow prettysmartdev/awman/.github/workflows/images.yml --source-digest <commit>
+```
+
+For a nightly, require the main branch instead:
+
+```sh
+gh attestation verify oci://ghcr.io/prettysmartdev/awman-codex:nightly --repo prettysmartdev/awman --signer-workflow prettysmartdev/awman/.github/workflows/images.yml --source-ref refs/heads/main
+```
+
+You can use `@sha256:<digest>` in place of the tag to check exactly what you pinned. If verification fails, don't use the image.
+
+To read the SBOM, use the digest of your platform, which `docker buildx imagetools inspect <image>` lists under `Manifests`. The digest of the whole image has no SBOM. For a release image:
+
+```sh
+gh attestation verify oci://ghcr.io/prettysmartdev/awman-codex@sha256:<platform digest> --repo prettysmartdev/awman --signer-workflow prettysmartdev/awman/.github/workflows/images.yml --source-digest <commit> --predicate-type https://spdx.dev/Document/v2.3 --format json --jq '.[0].verificationResult.statement.predicate' > sbom.json
+```
+
+An attestation proves where an image was built and from which source. It does not prove that the software inside has no vulnerabilities, and the agent itself comes from its vendor.
+
+### Why pin a digest
+
+A tag is a name that the registry can point at something else. awman never moves a `vX.Y.Z` tag, but the registry doesn't enforce that, and `nightly` moves by design. A digest is a hash of the image: if the content differs, the digest does too, and the pull fails instead of giving you something else. Pin the digest you verified, and change it when you decide to upgrade. A pinned image gets no security updates until you do.
 
 ---
 

@@ -10,7 +10,8 @@
 use super::seal::{data, draft_tag, expiry, load_seal, measure, size_data, timed, timed_end};
 use crate::release::error::{stop, Step, Stop};
 use crate::release::evidence::{
-    draft_marker, parse_sha256sums, tag_message, tag_seal, Receipt, ReceiptAsset, Seal,
+    draft_marker, parse_sha256sums, receipt_images, tag_message, tag_seal, Receipt, ReceiptAsset,
+    Seal,
 };
 use crate::release::forge::{Ancestry, Merge, RefWrite, ReleaseInfo};
 use crate::release::plan::Plan;
@@ -60,6 +61,11 @@ fn draft(ctx: &Ctx) -> Step<ReleaseInfo> {
         );
     }
     Ok(release)
+}
+
+/// Whether the release is already published, as GitHub says now.
+pub(super) fn is_public(ctx: &Ctx) -> Step<bool> {
+    Ok(!draft(ctx)?.draft)
 }
 
 /// The release holds exactly the sealed assets: the same unique names, IDs
@@ -201,7 +207,7 @@ pub(super) fn policy(ctx: &mut Ctx) -> Step {
 }
 
 /// Re-read everything an irreversible step depends on.
-fn guard(ctx: &mut Ctx, step: &str) -> Step<ReleaseInfo> {
+pub(super) fn guard(ctx: &mut Ctx, step: &str) -> Step<ReleaseInfo> {
     if ctx.j.rehearsal {
         stop!(
             "rehearsal-refused",
@@ -666,6 +672,7 @@ pub fn verify(ctx: &mut Ctx, parent: Option<&str>) -> Step {
         timed_end(ctx, span.as_deref(), &attested, Data::new());
         attested?;
     }
+    super::images::verify(ctx, parent, &seal)?;
     let receipt = Receipt {
         schema: 1,
         outcome: "verified".into(),
@@ -676,6 +683,8 @@ pub fn verify(ctx: &mut Ctx, parent: Option<&str>) -> Step {
         seal_sha256: seal.digest(),
         assets,
         verified_at: ctx.w.clock.now(),
+        images: receipt_images(&ctx.j, &seal),
+        images_left_out: seal.images_left_out.clone(),
     };
     // Only the first receipt of an attempt is its finish; a later
     // re-verification is measured but never moves it.

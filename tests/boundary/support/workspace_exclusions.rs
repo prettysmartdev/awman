@@ -90,6 +90,7 @@ pub fn launch(
     let settings = awman::data::config::builtin_launch::BuiltinLaunchSettings::default();
     proof.runtime.launch_background_with_exclusions(
         &BackgroundLaunchRequest {
+            host_access: false,
             private_git: None,
             labels: &[],
             secret_env: &[],

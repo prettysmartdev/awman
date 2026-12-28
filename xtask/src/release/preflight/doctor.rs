@@ -93,6 +93,7 @@ pub fn run(w: &World, root: &StateRoot, opts: &DoctorOptions) -> Step {
                     remaining: &remaining,
                     linux_host: linux.as_deref(),
                     rehearsal: opts.rehearse,
+                    publishes_images: !opts.rehearse,
                 },
                 version: &version,
                 commit: &head.commit,

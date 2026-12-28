@@ -44,6 +44,9 @@ use crate::data::config::env::EnvSnapshot;
 use crate::data::config::fields::{self, ConfigKey, KeyError, Merge, CONFIG_KEYS};
 use crate::data::config::file::ConfigFile;
 use crate::data::config::flags::FlagConfig;
+use crate::data::config::host_access::{
+    parse_host_ports, DEPRECATED_HOST_PORTS_KEY, HOST_PORTS_KEY,
+};
 use crate::data::config::overrides::ConfigOverrides;
 use crate::data::config::remote::ResolvedRemoteTarget;
 use crate::data::config::resolved_builtin::ResolvedBuiltinConfig;
@@ -924,6 +927,43 @@ impl EffectiveConfig {
     pub fn builtin_network(&self) -> Result<BuiltinNetworkSettings, String> {
         self.resolve_network_policies().map_err(|e| e.to_string())
     }
+
+    /// The host ports an agent of this session may use (`network.hostPorts`),
+    /// without the builtin runtime's network mode: the list as a runtime that
+    /// has no such mode sees it. For builtin use [`Self::builtin_network`].
+    ///
+    /// The deprecated spelling was never read outside builtin, so a
+    /// repository entry in it that the trusted layers do not list is dropped
+    /// here; in the new key it is an error.
+    pub fn host_ports(&self) -> Result<Vec<u16>, String> {
+        let ceiling = self
+            .layers
+            .host_ports_ceiling()
+            .map(serde_json::from_value::<Vec<u16>>)
+            .transpose()
+            .map_err(|e| format!("{HOST_PORTS_KEY}: {e}"))?
+            .unwrap_or_default();
+        let ceiling = parse_host_ports(&ceiling)?;
+        let mut allowed = ceiling.clone();
+        for (slug, file) in self.policy_files() {
+            if let Some(port) = file
+                .new_host_ports()
+                .into_iter()
+                .flatten()
+                .find(|port| !ceiling.contains(port))
+            {
+                return Err(format!(
+                    "{slug} {HOST_PORTS_KEY} port {port} is not authorised by the global \
+                     {HOST_PORTS_KEY}"
+                ));
+            }
+            if let Some(ports) = file.host_ports() {
+                allowed.retain(|port| ports.contains(port));
+            }
+        }
+        Ok(allowed.into_iter().collect())
+    }
+
     fn resolve_network_policies(&self) -> Result<BuiltinNetworkSettings, DataError> {
         let ceiling: Option<BuiltinNetworkConfig> = self
             .trusted_network_value()
@@ -933,19 +973,21 @@ impl EffectiveConfig {
         let mut result = BuiltinNetworkConfig::resolve(ceiling.as_ref(), None)
             .map_err(DataError::BuiltinConfig)?;
         for (slug, file) in self.policy_files() {
-            let block = file
+            let mut block = file
                 .runtime
                 .as_ref()
                 .and_then(|r| r.builtin.as_ref())
-                .and_then(|b| b.network.as_ref());
-            let next =
-                BuiltinNetworkConfig::resolve(ceiling.as_ref(), block).map_err(|reason| {
-                    DataError::IncompatibleRepoPolicy {
-                        slug: slug.into(),
-                        key: "runtime.builtin.network".into(),
-                        reason,
-                    }
-                })?;
+                .and_then(|b| b.network.clone());
+            if let Some(ports) = file.host_ports() {
+                block.get_or_insert_with(Default::default).host_ports = Some(ports.clone());
+            }
+            let next = BuiltinNetworkConfig::resolve(ceiling.as_ref(), block.as_ref()).map_err(
+                |reason| DataError::IncompatibleRepoPolicy {
+                    slug: slug.into(),
+                    key: "runtime.builtin.network".into(),
+                    reason,
+                },
+            )?;
             use super::builtin_network::NetworkMode;
             if next.mode == NetworkMode::None || result.mode == NetworkMode::None {
                 result.mode = NetworkMode::None;
@@ -1000,6 +1042,10 @@ impl EffectiveConfig {
             .and_then(|b| b.network.as_ref())
             .map(|n| serde_json::to_value(n).expect("network serializes"));
         for (path, v) in self.layers.env.iter().chain(self.layers.set.iter()) {
+            // The port list has two spellings; it is resolved per layer below.
+            if path == DEPRECATED_HOST_PORTS_KEY {
+                continue;
+            }
             if let Some(leaf) = path.strip_prefix(PREFIX) {
                 let object = value.get_or_insert_with(|| Value::Object(Default::default()));
                 if v.is_null() {
@@ -1008,6 +1054,12 @@ impl EffectiveConfig {
                     object[leaf] = v.clone();
                 }
             }
+        }
+        if let Some(object) = value.as_mut().and_then(Value::as_object_mut) {
+            object.remove("hostPorts");
+        }
+        if let Some(ports) = self.layers.host_ports_ceiling() {
+            value.get_or_insert_with(|| Value::Object(Default::default()))["hostPorts"] = ports;
         }
         value
     }
@@ -1870,7 +1922,9 @@ fn merge(layers: &ConfigLayers) -> Result<(Value, BTreeMap<String, Layer>), Data
     ];
     for (layer, file) in files {
         if let Some(file) = file {
-            merge_file(&mut doc, &file.to_value(), "", "", layer, &mut provenance);
+            let mut value = file.to_value();
+            fold_host_ports(file, &mut value);
+            merge_file(&mut doc, &value, "", "", layer, &mut provenance);
         }
     }
     if let Some(project) = &layers.project {
@@ -1913,7 +1967,22 @@ fn merge(layers: &ConfigLayers) -> Result<(Value, BTreeMap<String, Layer>), Data
                 super::retired::warn_ignored(std::slice::from_ref(path));
                 continue;
             }
+            if path == HOST_PORTS_KEY || path == DEPRECATED_HOST_PORTS_KEY {
+                continue;
+            }
             apply_override(&mut doc, path, value.clone(), layer, &mut provenance)?;
+        }
+        if let Some(found) = overrides.deprecated_host_ports() {
+            found.warn(&format!("the {} configuration", layer.as_str()));
+        }
+        if let Some(value) = overrides.host_ports() {
+            apply_override(
+                &mut doc,
+                HOST_PORTS_KEY,
+                value.clone(),
+                layer,
+                &mut provenance,
+            )?;
         }
     }
     fill_map_defaults(&mut doc, &mut provenance);
@@ -1927,6 +1996,22 @@ fn merge(layers: &ConfigLayers) -> Result<(Value, BTreeMap<String, Layer>), Data
         )));
     }
     Ok((doc, provenance))
+}
+
+/// Present one file's host ports under `network.hostPorts`, whichever key the
+/// file uses, so the merged value and its source are those of the list in use.
+fn fold_host_ports(file: &ConfigFile, value: &mut Value) {
+    if file.deprecated_host_ports().is_none() {
+        return;
+    }
+    let ports = serde_json::json!(file.host_ports());
+    set_path(value, &["network", "hostPorts"], ports);
+    if let Some(network) = value
+        .pointer_mut("/runtime/builtin/network")
+        .and_then(Value::as_object_mut)
+    {
+        network.remove("hostPorts");
+    }
 }
 
 /// Give every existing named-map entry the table defaults of its leaves

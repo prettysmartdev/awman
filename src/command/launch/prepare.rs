@@ -8,7 +8,7 @@ use super::admit::{base_run_options, Admitted, Transport};
 use super::tail::LaunchTail;
 use super::{SessionLaunch, SessionLaunchFrontend};
 use crate::command::commands::launch_policy::{
-    apply_collected_overlays, settings_profile, LaunchPolicy,
+    apply_collected_overlays, profile_recovery::ProfileRecovery, LaunchPolicy,
 };
 use crate::command::commands::session_worktree::PreparedSession;
 use crate::command::commands::workspace_access;
@@ -117,15 +117,15 @@ pub(crate) async fn prepare(
     // Settings profile, entered against the run's base options.
     let base = base_run_options(intent, plan.clone(), admitted.launch_mode());
     tail.enter_profile(
-        settings_profile::enter(
-            &session,
-            agent,
-            &intent.flags.profile,
-            &base,
-            &admitted.definition,
-            engines.runtime.clone(),
-        )
-        .await?,
+        ProfileRecovery::new(engines)
+            .enter(
+                &session,
+                agent,
+                &intent.flags.profile,
+                &base,
+                &admitted.definition,
+            )
+            .await?,
     );
 
     let mut base = base;

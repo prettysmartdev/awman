@@ -18,7 +18,7 @@ use crate::data::oci_identity::ImageIdentity;
 use crate::data::session::{AgentHandle, Session};
 use crate::engine::agent_runtime::{
     AgentDetail, AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-    ImageImportRequest, ImportedImage,
+    ImageImportRequest, ImportedImage, StopOutcome, StopRequest,
 };
 use crate::engine::container::apple::AppleBackend;
 use crate::engine::container::backend::ContainerBackend;
@@ -401,8 +401,12 @@ impl ContainerRuntime {
         self.backend.stats(handle)
     }
 
-    pub fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
-        self.backend.stop(handle)
+    pub fn stop(
+        &self,
+        handle: &AgentHandle,
+        request: &StopRequest,
+    ) -> Result<StopOutcome, EngineError> {
+        self.backend.stop(handle, request)
     }
 
     /// List stopped (exited/dead) awman containers eligible for cleanup.
@@ -523,6 +527,7 @@ impl ContainerRuntime {
             overlays: project.overlays,
             env: project.env,
             literal_env: request.literal_env,
+            host_access: request.host_access,
             builtin_launch: project.builtin_launch,
             command: "sleep infinity",
             step_env: None,
@@ -596,6 +601,7 @@ impl ContainerRuntime {
             overlays: request.overlays,
             env: request.env,
             literal_env: request.literal_env,
+            host_access: request.host_access,
             builtin_launch: request.builtin_launch,
             command: "sleep infinity",
             step_env: None,
@@ -670,6 +676,12 @@ impl AgentRuntimeEngine for ContainerRuntime {
         project_id: crate::data::project::ProjectId,
     ) -> Result<bool, EngineError> {
         self.backend.project_resources_present(project_id)
+    }
+    fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError> {
+        self.backend.host_access_address()
+    }
+    fn launch_cli(&self) -> Option<std::path::PathBuf> {
+        self.backend.launch_cli()
     }
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
         self.backend.project_runtime_endpoint()
@@ -750,8 +762,12 @@ impl AgentRuntimeEngine for ContainerRuntime {
         self.backend.inspect(handle)
     }
 
-    fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
-        ContainerRuntime::stop(self, handle)
+    fn stop(
+        &self,
+        handle: &AgentHandle,
+        request: &StopRequest,
+    ) -> Result<StopOutcome, EngineError> {
+        ContainerRuntime::stop(self, handle, request)
     }
 
     fn attach(&self, handle: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
@@ -760,6 +776,14 @@ impl AgentRuntimeEngine for ContainerRuntime {
 
     fn list_running_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError> {
         ContainerRuntime::list_running_with_name_prefix(self, prefix)
+    }
+
+    fn list_all_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        self.backend.list_all_with_name_prefix(prefix)
+    }
+
+    fn list_all_with_label(&self, key: &str, value: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        self.backend.list_all_with_label(key, value)
     }
 
     fn reattach_after_owner_exit(&self) -> bool {

@@ -55,6 +55,9 @@ pub struct BackgroundLaunchRequest<'a> {
     /// them, and it refuses to start without them; every other backend
     /// ignores them.
     pub builtin_launch: Option<&'a BuiltinLaunchSettings>,
+    /// Make `host.awman.internal` resolve (from
+    /// `AgentEngine::host_access_requested`).
+    pub host_access: bool,
 }
 
 impl std::fmt::Debug for BackgroundLaunchRequest<'_> {
@@ -446,7 +449,11 @@ pub(super) fn default_start_project_background(
     // point. Compare again now that the mounts exist: a changed target ends
     // this container. Nothing in the checkout is removed.
     if let Err(error) = super::exclusion_mounts::verify_sources(&options.workspace_exclusions) {
-        let _ = super::host_cli_backend::cli_stop_and_remove(&cli, &id, cli.stop_grace);
+        let _ = super::host_cli_backend::cli_stop_and_remove(
+            &cli,
+            &id,
+            &crate::engine::agent_runtime::StopRequest::graceful(),
+        );
         return Err(error);
     }
     Ok(id)

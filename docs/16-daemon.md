@@ -185,6 +185,23 @@ Container output stays in each command's own logs. To see more detail, start
 the daemon with `RUST_LOG=debug`, which adds lines such as container names and
 pending dialogs.
 
+### Work that a stop interrupted
+
+A daemon that starts ends or queues again the commands that were running when
+the last one stopped, and stops the containers they left;
+[After a daemon restart](09-api-and-remote-mode.md#after-a-daemon-restart) has
+the rules. Sessions, queued commands and results survive a restart.
+[Session leases](09-api-and-remote-mode.md#session-leases) continue with the time
+they had left, and one that ran out meanwhile ends at the start.
+
+A container that does not stop, or a runtime that hangs or is not there, does
+not keep the daemon from starting. The daemon waits at most two seconds for
+these containers and then goes on trying in the background, with a kill. Until
+the runtime confirms that they are gone, only the sessions they belong to are
+held back; `cleanups_pending` in `GET /v1/status` says how many commands that
+concerns. While the runtime itself hangs, awman can't say when a container will
+be gone.
+
 ## Local listener and API management
 
 The daemon creates an owner-only Unix socket on Unix systems or a named pipe on
@@ -280,10 +297,15 @@ for the protocol.
   execution.
 - **Restarts.** If the daemon stops while an execution is running, the execution is
   recorded as lost (`execution_lost`, or `delivery_unknown` when a task was reserved but
-  never seen consumed) and is **not** re-queued or replayed. Its profile stays `closing`
-  until cleanup is confirmed; `awman agents profile close NAME --agent AGENT` retries it
-  once the container is gone. Use the saved native conversation with
-  `--agent-session` to continue in a new execution.
+  never seen consumed) and is **not** re-queued or replayed. Its result names the native
+  conversation if the agent had reported it. The daemon stops what the run left, saves
+  its history and releases the profile by itself; until cleanup is confirmed the profile
+  stays `closing`, and the daemon keeps trying. Continue with `--agent-session` and an explicit prompt in a new
+  execution (not with OpenCode 2.x, whose conversations awman does not save). A run that
+  was sent with command secrets needs them again within 24 hours,
+  and a credential that changed since refuses that conversation
+  (`credentials_changed`); see
+  [Resuming after a crash](03-agent-sessions.md#resuming-after-a-crash).
 - **Completion and storage failures.** A turn counts as complete only after its result is
   recorded and its lifecycle events are durably written. If recording fails, the command ends
   with a storage error, further task input stops and nothing is retried or resent. If the

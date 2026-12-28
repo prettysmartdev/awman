@@ -543,12 +543,17 @@ mod driver {
                 },
                 |container| {
                     runtime
-                        .stop(&awman::data::session::AgentHandle {
-                            id: container.container_id().to_owned(),
-                            image_tag: args.tag.clone(),
-                            name: container.container_id().to_owned(),
-                            started_at: chrono::Utc::now(),
-                        })
+                        .stop(
+                            &awman::data::session::AgentHandle {
+                                id: container.container_id().to_owned(),
+                                image_tag: args.tag.clone(),
+                                name: container.container_id().to_owned(),
+                                started_at: chrono::Utc::now(),
+                            },
+                            &awman::engine::agent_runtime::StopRequest::graceful(),
+                        )
+                        .unwrap()
+                        .into_result()
                         .unwrap();
                 },
             );
@@ -579,7 +584,7 @@ mod driver {
         let remaining = runtime.list_running_all().expect("enumerate owned VMs");
         println!("LEFTOVER\t{}", remaining.len());
         for vm in &remaining {
-            let _ = runtime.stop(vm);
+            let _ = runtime.stop(vm, &awman::engine::agent_runtime::StopRequest::graceful());
         }
         for vm in runtime.list_stopped().expect("stopped VMs") {
             runtime.remove_container(&vm.id).expect("remove owned VM");
@@ -926,7 +931,13 @@ mod driver {
                 println!("RUNNING_DURING\t{}", running.len());
                 // Stopping one leaves the others alone.
                 if let Some(victim) = running.iter().find(|h| h.name.ends_with("multi-0")) {
-                    runtime.stop(victim).map_err(|e| e.to_string())?;
+                    runtime
+                        .stop(
+                            victim,
+                            &awman::engine::agent_runtime::StopRequest::graceful(),
+                        )
+                        .and_then(|stop| stop.into_result())
+                        .map_err(|e| e.to_string())?;
                 }
                 let mut outputs = Vec::new();
                 for (n, (exec, peer)) in launched.into_iter().enumerate().skip(1) {

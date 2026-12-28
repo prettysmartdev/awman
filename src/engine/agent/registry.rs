@@ -233,6 +233,11 @@ impl AgentRegistry {
         Err(Self::unknown(env, name.as_str(), git_root))
     }
 
+    /// Whether `name` is a built-in agent or one a definition file can have.
+    pub fn may_be_defined(name: &str) -> bool {
+        first_party(name).is_some() || validate_agent_file_stem(name).is_ok()
+    }
+
     /// Every agent available here. Never enforces trust, never parses files.
     pub fn list(env: &EnvSnapshot, git_root: Option<&Path>) -> AgentListing {
         let mut listing = AgentListing {

@@ -5,6 +5,7 @@ use crate::command::commands::api_server::session_setup::SessionSetupBus;
 use crate::command::commands::api_server::{
     ApiSessionLifecycle, CancelOutcome, CommandCanceller, TokenRegistry,
 };
+use crate::command::session_leases::{epoch_field, LeaseAnswer, SessionLeases};
 use crate::data::api_lifecycle_store::CommandLifecycleStore;
 use crate::data::fs::api_db::SqliteSessionStore;
 use crate::data::fs::api_paths::ApiPaths;
@@ -27,6 +28,7 @@ pub struct WorkerApi {
     pub started_at: Instant,
     pub setup_stopping: std::sync::atomic::AtomicBool,
     pub snapshots: Arc<super::session_snapshots::SessionSnapshotWork>,
+    pub leases: Arc<SessionLeases>,
     pub task_handles: tokio::sync::Mutex<Vec<crate::command::session_lifecycle::SessionSetupTask>>,
     pub engines: crate::command::dispatch::Engines,
     pub sessions: Arc<SessionManager>,
@@ -73,6 +75,14 @@ impl WorkerApi {
                 .push_enabled
             })
     }
+    /// The setting for new workspace snapshots.
+    pub fn snapshot_method(&self) -> crate::data::workspace_snapshot::SnapshotMethodName {
+        let live = self.live_config.read().expect("worker config lock");
+        live.as_ref()
+            .map(|config| config.daemon().worker.snapshot_method)
+            .unwrap_or_default()
+    }
+
     pub fn admission(&self) -> ApiAdmission {
         let live = self.live_config.read().expect("worker config lock").clone();
         let mut engines = self.engines.clone();
@@ -114,6 +124,7 @@ impl WorkerApi {
             workdirs,
             roots,
         )
+        .with_leases(Arc::clone(&self.leases))
     }
 
     pub fn lifecycle(&self) -> ApiSessionLifecycle {
@@ -149,12 +160,38 @@ pub fn sessions_get(
 ) -> Result<Option<SessionRecord>, DataError> {
     api.store.get_session(id.as_str())
 }
+pub fn sessions_lease_release(
+    api: &WorkerApi,
+    session: &str,
+    epoch: Option<&serde_json::Number>,
+) -> Result<LeaseAnswer, crate::command::commands::api_server::admission::AdmissionError> {
+    use crate::command::commands::api_server::admission::AdmissionError;
+    let epoch = epoch
+        .ok_or(crate::command::error::CommandError::LeaseRequired)
+        .and_then(|epoch| epoch_field("epoch", epoch))
+        .map_err(AdmissionError::CommandAdmission)?;
+    api.leases.release(session, epoch)
+}
+
+/// `epoch`: the owner lease's that the caller holds. Only a user's close needs
+/// one; awman's own closes follow from work that has ended already.
 pub async fn sessions_delete(
     api: &WorkerApi,
+    context: &crate::data::daemon_state::CommandRequestContext,
     id: &WorkerSessionId,
+    epoch: Option<&serde_json::Number>,
 ) -> Result<crate::command::commands::api_server::CloseOutcome, crate::command::error::CommandError>
 {
-    let outcome = api.lifecycle().close(id.as_str()).await?;
+    let epoch = epoch.map(|epoch| epoch_field("epoch", epoch)).transpose()?;
+    if epoch.is_some() && !context.may_use_leases() {
+        return Err(crate::command::error::CommandError::LeaseOwnerOnly);
+    }
+    // Repeating the close of a closed session is no error.
+    let open = sessions_get(api, id)?.is_some_and(|s| s.status != SessionStatus::Closed);
+    if open {
+        api.leases.permit(id.as_str(), epoch)?;
+    }
+    let outcome = api.lifecycle().close_for(id.as_str(), epoch).await?;
     if let Ok(commands) = api.store.list_commands_for_session(id.as_str(), i64::MAX) {
         for command in commands.into_iter().filter(|c| c.status.is_terminal()) {
             api.engines
@@ -286,11 +323,23 @@ pub async fn commands_create(
 }
 pub async fn commands_cancel(
     api: &WorkerApi,
+    context: &crate::data::daemon_state::CommandRequestContext,
     id: &CommandId,
 ) -> Result<
     crate::command::commands::api_server::CancelOutcome,
     crate::command::commands::api_server::runtime::CancelSessionError,
 > {
+    use crate::command::commands::api_server::runtime::CancelSessionError;
+    if !context.may_use_leases() {
+        // Over the network, the work of a session's owner can only be read.
+        let session = commands_get(api, id).map(|command| command.map(|c| c.session_id));
+        let owned = session.and_then(|id| id.map_or(Ok(false), |id| api.leases.is_owned(&id)));
+        if owned.map_err(|error| CancelSessionError::Cancel(error.into()))? {
+            return Err(CancelSessionError::Cancel(
+                crate::command::error::CommandError::LeaseOwnerOnly,
+            ));
+        }
+    }
     let outcome = api
         .lifecycle()
         .cancel_command(

@@ -17,13 +17,15 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+mod recovery;
+
 #[derive(Default)]
 struct Resources {
     handle: Option<AgentHandle>,
     label: Option<String>,
     running: bool,
     unavailable: bool,
-    /// Created and not started: neither listing has it.
+    /// Created and not started: only the listings of every state have it.
     unlisted: bool,
     /// Still listed, but gone by the time it is inspected.
     vanished: bool,
@@ -34,20 +36,28 @@ struct Resources {
     replace_on_stop: bool,
 }
 pub(super) struct Runtime {
+    name: &'static str,
     caps: Capabilities,
     resources: Mutex<Resources>,
     /// The guest HOME the image reports.
     pub(super) home: Mutex<String>,
+    /// `None`: a runtime without an endpoint identity.
+    endpoint: Mutex<Option<&'static str>>,
 }
 impl Runtime {
     pub(super) fn new() -> Arc<Self> {
+        Self::named("profile-test")
+    }
+    fn named(name: &'static str) -> Arc<Self> {
         Arc::new(Self {
+            name,
             caps: Capabilities {
                 image_acquisition: awman::engine::agent_runtime::ImageAcquisition::Build,
                 per_launch_vm_settings: false,
             },
             resources: Default::default(),
             home: Mutex::new("/root".into()),
+            endpoint: Default::default(),
         })
     }
 }
@@ -76,7 +86,13 @@ impl AgentRuntimeEngine for Runtime {
         self.import_image_cancellable(request, sink, cancel)
     }
     fn runtime_name(&self) -> &'static str {
-        "profile-test"
+        self.name
+    }
+    fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
+        let endpoint = *self.endpoint.lock().unwrap();
+        endpoint
+            .map(str::to_owned)
+            .ok_or(EngineError::NotImplemented("project_runtime_endpoint"))
     }
     fn display_name(&self) -> &'static str {
         "profile test"
@@ -109,6 +125,14 @@ impl AgentRuntimeEngine for Runtime {
     fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
         self.list_running_all()
     }
+    fn list_all_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        let r = self.resources.lock().unwrap();
+        Ok(r.handle.clone().into_iter().collect())
+    }
+    fn list_all_with_label(&self, _: &str, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        let r = self.resources.lock().unwrap();
+        Ok(r.handle.clone().into_iter().collect())
+    }
     fn resource_label(&self, h: &AgentHandle, _: &str) -> Result<Option<String>, EngineError> {
         let r = self.resources.lock().unwrap();
         if r.vanished || r.handle.is_none() {
@@ -116,7 +140,11 @@ impl AgentRuntimeEngine for Runtime {
         }
         Ok(r.label.clone())
     }
-    fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+    fn stop(
+        &self,
+        _: &AgentHandle,
+        _: &awman::engine::agent_runtime::StopRequest,
+    ) -> Result<awman::engine::agent_runtime::StopOutcome, EngineError> {
         let mut r = self.resources.lock().unwrap();
         r.stops += 1;
         if r.stop_uncertain {
@@ -131,7 +159,7 @@ impl AgentRuntimeEngine for Runtime {
             r.label = Some("replacement-execution".into());
         }
         r.running = false;
-        Ok(())
+        Ok(awman::engine::agent_runtime::StopOutcome::Gone)
     }
     fn remove_agent_checked(
         &self,
@@ -246,6 +274,24 @@ fn transcript(p: &ProfileSession, id: &str) {
         format!("{{\"sessionId\":\"{id}\",\"type\":\"assistant\"}}\n"),
     )
     .unwrap();
+}
+/// A run with a settings profile whose awman was killed, in the Docker with
+/// this identity. Returns its execution.
+pub(crate) async fn lost_profile_run(
+    s: &TestSandbox,
+    checkout: &std::path::Path,
+    endpoint: &'static str,
+) -> awman::data::ids::ExecutionId {
+    let options = SessionOpenOptions {
+        env: Some(crate::support::env_snapshot(s)),
+        ..Default::default()
+    };
+    let session = Session::open_at_git_root(checkout.into(), checkout.into(), options).unwrap();
+    let runtime = Runtime::named("docker");
+    *runtime.endpoint.lock().unwrap() = Some(endpoint);
+    let mut run = start(&session, "review", runtime).await;
+    run.launch_attempted().unwrap();
+    run.execution_id().clone()
 }
 #[tokio::test]
 #[cfg(unix)] // settings profiles are unix-only
@@ -1057,6 +1103,8 @@ async fn profile_api_admission_requires_authenticated_local_owner() {
     let command = || CommandSubmission {
         secrets: None,
         allow_remote_input: false,
+        on_restart: None,
+        lease_epoch: None,
         interaction: None,
         subcommand: "agents profile list".into(),
         args: vec![],
@@ -1070,6 +1118,7 @@ async fn profile_api_admission_requires_authenticated_local_owner() {
     assert!(refused.is_err());
     let context = CommandRequestContext {
         profile_owner: true,
+        direct: true,
         listener: CommandListener::Local,
         ..Default::default()
     };
@@ -1292,6 +1341,7 @@ async fn a_resumed_run_that_ends_before_its_first_line_leaves_the_profile_usable
         "command::settings_profiles::a_resumed_run_that_ends_before_its_first_line_leaves_the_profile_usable",
     );
     std::fs::write(world.api.join(".awman/Dockerfile.claude"), "FROM scratch\n").unwrap();
+    world.docker.on(&["info"]).stdout("daemon-a\n");
     let session = world.default_session(&world.api);
     let engines = Engines::build(&session).unwrap();
     let id = "11111111-1111-4111-8111-111111111111";
@@ -1386,6 +1436,7 @@ async fn cancel_a_held_resume(
         }))
         .write(&world.s, None);
     std::fs::write(world.api.join(".awman/Dockerfile.claude"), "FROM scratch\n").unwrap();
+    world.docker.on(&["info"]).stdout("daemon-a\n");
     let session = world.default_session(&world.api);
     let engines = Engines::build(&session).unwrap();
     let runtime: Arc<dyn AgentRuntimeEngine> = engines.runtime.clone();
@@ -1465,51 +1516,31 @@ async fn a_runtime_client_that_ends_after_the_deadline_releases_the_profile() {
 }
 
 /// A cancel that reaches its deadline while the runtime client is still
-/// creating the container finds no container, yet one may still start. Only
-/// `agents profile close` releases the profile.
+/// creating the container finds no container, yet one may still start. The
+/// profile stays locked until the next recovery has ended that client.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg(unix)] // settings profiles are unix-only
-async fn a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked() {
+async fn a_cancel_keeps_the_profile_locked_until_the_runtime_client_is_ended() {
     let id = "11111111-1111-4111-8111-111111111111";
     let (world, session, runtime) = cancel_a_held_resume(
-        "command::settings_profiles::a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked",
+        "command::settings_profiles::a_cancel_keeps_the_profile_locked_until_the_runtime_client_is_ended",
         false,
     )
     .await;
-    let manifest = || {
-        let lease = layout(&session, "review")
-            .try_lock(Duration::ZERO)
-            .unwrap()
-            .unwrap();
-        let m = lease.read_manifest().unwrap().unwrap();
-        (lease, m)
-    };
-    let (lease, m) = manifest();
+    let lease = layout(&session, "review")
+        .try_lock(Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    let m = lease.read_manifest().unwrap().unwrap();
     drop(lease);
     assert_eq!(m.state, ProfileState::Closing);
     let owner = m.owner.unwrap();
-    assert!(owner.native_identity_rejected && owner.stop_unconfirmed);
-    // The next launch looks again and still finds nothing.
-    assert!(matches!(
-        resume(&session, id, runtime.clone()).await,
-        Err(CommandError::SettingsProfileBusy(_))
-    ));
-    world.docker.release();
-    let (lease, m) = manifest();
-    let spec = first_party("claude").unwrap().profile_state.unwrap();
-    let m = reconcile(
-        &lease,
-        m,
-        ReconcileMode::StopOwned,
-        runtime.clone(),
-        &spec,
-        TurnStateAtExit::Unknown,
-    )
-    .await
-    .unwrap();
-    drop(lease);
-    assert_eq!(m.state, ProfileState::Inactive, "{:?}", m.cleanup);
+    assert!(owner.native_identity_rejected && owner.stop_unconfirmed && owner.launch_attempted);
+    assert_eq!(owner.runtime_endpoint.as_deref(), Some("docker:daemon-a"));
+    // Nobody releases `docker run`: the next launch ends it, still finds no
+    // container, and only then takes the profile.
     assert!(resume(&session, id, runtime).await.unwrap().is_some());
+    world.docker.release();
 }
 
 /// A cancelled run's container that was seen once is gone when no lookup finds
@@ -1700,6 +1731,73 @@ fn sanitizer_allowlists_preserve_restrictions_and_drop_credential_endpoints() {
     assert!(text.contains("deny"));
     assert!(sanitize(&ClaudeSettings, br#"{"permissions":{"deny":"malformed"}}"#).is_err());
     assert!(sanitize(&OpenCodeJson, br#"{"unknown":{"deny":["must-survive"]}}"#).is_err());
+}
+
+/// Claude Code writes feature flags that it fetches, and counts of what was
+/// used, into `.claude.json`. Their names are not rules of the user's, when a
+/// run starts and in the file that the agent leaves behind after a turn.
+#[test]
+#[cfg(unix)] // settings profiles are unix-only
+fn claude_codes_own_caches_and_counts_are_not_restrictive_rules() {
+    use awman::engine::agent::first_party::first_party;
+    use awman::engine::agent::profile_state::{sanitize, SeedSanitizer::ClaudeConfig};
+    use serde_json::json;
+    let flag = "tengu_mcp_negotiation_server_denylist";
+    let own = [
+        json!({"cachedGrowthBookFeatures": {flag: ["one.example"]}}),
+        json!({"cachedGrowthBookFeatures": {flag: {"servers": []}}}),
+        json!({"cachedGrowthBookFeatures": {flag: false}}),
+        json!({"cachedFeatureFlags": {flag: ["one.example"]}}),
+        json!({"cachedStatsigGates": {"exclude": true}}),
+        json!({"cachedExperimentData": {"mode": "ask", "other": "deny"}}),
+        json!({"skillUsage": {"ask": {"usageCount": 3, "lastUsedAt": 1}}}),
+    ];
+    let spec = first_party("claude").unwrap().profile_state.unwrap();
+    for (n, own) in own.iter().enumerate() {
+        let mut file = own.clone();
+        file["theme"] = json!("dark");
+        file["permissions"] = json!({"deny": ["Bash(rm:*)"], "allow": ["*"]});
+        let bytes = serde_json::to_vec(&file).unwrap();
+        let kept = json!({
+            "theme": "dark",
+            "permissions": {"deny": ["Bash(rm:*)"]},
+            "projects": {"/workspace": {"hasTrustDialogAccepted": true}},
+        });
+        // When a run starts.
+        let started: serde_json::Value = serde_json::from_slice(
+            &sanitize(&ClaudeConfig, &bytes).unwrap_or_else(|e| panic!("{n}: {e}")),
+        )
+        .unwrap();
+        assert_eq!(started, kept, "{n}");
+        // After a turn, from the file inside the run.
+        let s = TestSandbox::new();
+        let run = s.work().join("run");
+        spec.ensure_roots(&run).unwrap();
+        std::fs::write(run.join(".claude/.claude.json"), &bytes).unwrap();
+        let staging = s.work().join("staging");
+        std::fs::create_dir_all(staging.join("tree")).unwrap();
+        spec.export(&run, &staging)
+            .unwrap_or_else(|e| panic!("{n}: {e}"));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(staging.join("tree/.claude.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved, kept, "{n}");
+    }
+    // A rule of the user's that awman cannot carry over is still refused,
+    // next to a cache and wherever else it stands.
+    for theirs in [
+        json!({"cachedGrowthBookFeatures": {flag: false}, "mcpServers": {"a": {"deniedTools": ["x"]}}}),
+        json!({"cachedGrowthBookFeatures": {flag: false}, "denylist": ["x"]}),
+        json!({"projects": {"/repo": {"cachedDenyRules": ["x"]}}}),
+        json!({"projects": {"/repo": {"skillUsage": {"ask": 1}}}}),
+    ] {
+        let bytes = serde_json::to_vec(&theirs).unwrap();
+        assert!(sanitize(&ClaudeConfig, &bytes).is_err(), "{theirs}");
+    }
+    // Other files keep the whole check.
+    use awman::engine::agent::profile_state::SeedSanitizer::ClaudeSettings;
+    let settings = json!({"cachedGrowthBookFeatures": {flag: ["one.example"]}});
+    assert!(sanitize(&ClaudeSettings, &serde_json::to_vec(&settings).unwrap()).is_err());
 }
 
 #[tokio::test]
@@ -1966,9 +2064,20 @@ async fn retired_or_lost_profile_redaction_withholds_new_history() {
         awman::data::fs::agent_profiles::PublicationStatus::RetainedPrevious
     ));
     assert!(before.try_lock(Duration::ZERO).unwrap().is_some());
+    // A run that was lost with its set publishes nothing. Without any
+    // credential this process cannot tell that one changed, so it waits, and
+    // the rest of the profile stays usable.
     let mut profile = start(&session, "lost-redaction", runtime.clone()).await;
-    transcript(&profile, "11111111-1111-4111-8111-111111111111");
-    profile.bind_redaction(RedactionSet::new()).unwrap();
+    let id = NativeSessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+    transcript(&profile, id.as_str());
+    profile
+        .bind_redaction({
+            let set = RedactionSet::new();
+            set.add(SecretString::new("test-secret-lost"));
+            set
+        })
+        .unwrap();
+    profile.observe_native_session(id.clone()).unwrap();
     drop(profile);
     let lease = layout(&session, "lost-redaction")
         .try_lock(Duration::ZERO)
@@ -1988,10 +2097,12 @@ async fn retired_or_lost_profile_redaction_withholds_new_history() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        manifest.history_unavailable.as_deref(),
-        Some("output_incomplete")
-    );
+    assert_eq!(manifest.state, ProfileState::Inactive);
+    assert_eq!(manifest.history_unavailable, None);
+    assert!(manifest.refused.is_empty());
+    assert_eq!(manifest.pending.len(), 1);
+    assert_eq!(manifest.pending[0].native_sessions, [id]);
+    assert!(manifest.native_sessions.is_empty());
     s.finish();
 }
 

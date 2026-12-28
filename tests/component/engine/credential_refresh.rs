@@ -293,6 +293,67 @@ async fn legacy_file_refresh_registers_new_tokens_with_the_launch_redactor() {
     sandbox.finish();
 }
 
+#[tokio::test]
+async fn a_file_delivered_credential_is_in_the_launch_redactor_from_the_start() {
+    use awman::data::{fs::AuthPathResolver, session::AgentName};
+    use awman::engine::{
+        auth::{
+            credential::{CredentialBinding, CredentialFingerprint},
+            redaction::RedactionSet,
+            RefreshableCredentialDelivery,
+        },
+        credential_refresh::{CredentialLeaseFactory, CredentialRefreshMonitor, MonitorConfig},
+    };
+    use std::time::Duration;
+    let sandbox = crate::support::sandbox(
+        "engine::credential_refresh::a_file_delivered_credential_is_in_the_launch_redactor_from_the_start",
+    );
+    let source = sandbox.tmp().join("source");
+    let root = sandbox.tmp().join("staged");
+    awman::data::fs::private_files::create_private_dir(&root).unwrap();
+    std::fs::write(
+        &source,
+        r#"{"claudeAiOauth":{"accessToken":"test-secret-new-legacy","expiresAt":4102444800000}}"#,
+    )
+    .unwrap();
+    let path = root.join(".credentials.json");
+    std::fs::write(
+        &path,
+        r#"{"claudeAiOauth":{"accessToken":"test-secret-first-legacy","expiresAt":4102444800000}}"#,
+    )
+    .unwrap();
+    let binding = CredentialBinding::to_file(AuthPathResolver::at_home(sandbox.home()), &source);
+    let monitor = CredentialRefreshMonitor::with_binding_in(
+        MonitorConfig {
+            tick_interval: Duration::from_secs(60),
+            ..Default::default()
+        },
+        binding.clone(),
+        &crate::support::env_snapshot(&sandbox),
+    );
+    let delivery = RefreshableCredentialDelivery {
+        agent: AgentName::new("claude").unwrap(),
+        spec_agent: "claude",
+        credential_env_key: "CLAUDE_CODE_OAUTH_TOKEN",
+        staged_path: path.clone(),
+        staged_root: root,
+        initial_fingerprint: CredentialFingerprint::zeroed(),
+    };
+    let redaction = RedactionSet::new();
+    let lease = monitor.register_redacted_lease(&delivery, "legacy-private", redaction.clone());
+    assert_eq!(redaction.redact("test-secret-first-legacy"), "***");
+    monitor
+        .refresh_bound(&delivery.agent, binding, Duration::from_secs(2))
+        .await;
+    assert!(std::fs::read_to_string(path)
+        .unwrap()
+        .contains("test-secret-new-legacy"));
+    assert_eq!(redaction.redact("test-secret-new-legacy"), "***");
+    assert_eq!(redaction.redact("test-secret-first-legacy"), "***");
+    drop((lease, monitor));
+    sandbox.finish();
+}
+
 #[test]
 fn refused_redaction_bundle_preserves_confirmed_output() {
     use awman::engine::auth::{credential::SecretString, redaction::RedactionSet};

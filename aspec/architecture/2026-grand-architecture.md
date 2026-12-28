@@ -93,7 +93,9 @@ session driver), `agent_output` (structured agent-output translation),
 leases and refresh monitoring), `daemon` (daemon process supervision and
 mutual exclusion), `host_cli` (test-isolated resolution of container and
 container CLI executables), `image_prep` (source-matched image build/import),
-`issue` (issue-source providers and routing), `oci` (verified OCI image
+`issue` (issue-source providers and routing), `lease` (the one fence for leases
+on work-server jobs and on sessions: who gets a lease, when it ends, and the
+latch that a late renewal never opens again), `oci` (verified OCI image
 acquisition), `remote` (shared HTTP transport and typed daemon clients), and
 `squad` (daemon engine, scheduler, and supervisor). `context_prompt.rs` builds
 the combined context prompt. The modules listed above and the runtime, agent,
@@ -117,6 +119,18 @@ Key components:
   command and flag metadata and frontend projections. Its catalogue-driven
   build table (`src/command/dispatch/build.rs`) maps runnable leaves to
   per-command constructors; it does not contain command behavior.
+- Restart recovery is in Layer 2 (`src/command/recovery/`), once for pushed and
+  pulled commands. It decides what becomes of an interrupted command and writes
+  a cleanup record (Layer 0, `command_cleanups`) before it changes any status;
+  the record holds the session until the runtime has confirmed that the
+  command's containers are gone. No trouble with the runtime keeps the daemon
+  from starting. Who may do what with a leased session is decided beside it
+  (`src/command/session_leases.rs`), on the Layer 1 fence.
+- The settings profile of a lost run is recovered by `ProfileRecovery`
+  (`src/command/commands/launch_policy/profile_recovery.rs`). It publishes the
+  run's history only through a proven redaction set (Layer 1,
+  `auth::redaction_proof`), and `ProfileUpkeep` beside it ends expired waits
+  for every profile of the data folder.
 - Squad command behavior is in Layer 2; the `SquadDaemonEngine` itself is a
   Layer 1 component (`src/engine/squad/`).
 

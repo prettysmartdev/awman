@@ -27,6 +27,7 @@ use crate::command::error::CommandError;
 use crate::command::session_git_transport::{
     credential_socket_dir, git_auth_scope, transport_for_credential,
 };
+use crate::command::session_leases::SessionLeases;
 use crate::data::error::DataError;
 use crate::data::fs::api_db::{
     failure_codes, SessionCommandAdmission, SessionRecord, SqliteSessionStore,
@@ -44,9 +45,11 @@ use crate::engine::git::push_retry::{
     PUSH_RETRY_ATTEMPT_TIMEOUT,
 };
 use crate::engine::git::remote_push::RemotePushGit;
-use crate::engine::git::snapshot::{GitRefs, SnapshotMethod};
+use crate::engine::git::snapshot::SnapshotMethod;
+use crate::engine::git::snapshot_methods::SnapshotStore;
 use crate::engine::git::transport::{HostGitTransport, TransportGuard};
 use crate::engine::git::GitEngine;
+use crate::engine::lease::LeaseFence;
 
 /// How often a running store looks whether its session was closed.
 const CLOSE_CHECK: Duration = Duration::from_millis(200);
@@ -212,7 +215,8 @@ pub async fn get(
     if record.snapshots.is_none() {
         return Err(refused(CommandError::SnapshotsNotEnabled));
     }
-    let id = parse_id("the ID", id).map_err(refused)?;
+    let methods = api.engines.git_engine.snapshot_methods();
+    let id = parse_id(methods, "the ID", id).map_err(refused)?;
     let row = state_of(api, session, &id, Some(Instant::now() + wait)).await?;
     if row.removed {
         return Err(refused(CommandError::SnapshotNotFound {
@@ -233,7 +237,8 @@ fn storage(source: DataError) -> AdmissionError {
 
 fn check_open(store: &SqliteSessionStore, session: &str) -> Result<(), AdmissionError> {
     match store.command_admission(session).map_err(storage)? {
-        SessionCommandAdmission::Accepted => Ok(()),
+        // A snapshot is also taken beside a running container.
+        SessionCommandAdmission::Accepted | SessionCommandAdmission::CleanupPending => Ok(()),
         other => Err(AdmissionError::Session(other)),
     }
 }
@@ -266,10 +271,11 @@ async fn state_of(
 /// The store of a session's snapshots, for one owner of its key.
 struct Remote {
     store: Arc<SqliteSessionStore>,
+    leases: Arc<SessionLeases>,
     session: String,
     key: SnapshotKey,
     epoch: u64,
-    method: GitRefs,
+    method: SnapshotStore,
     stop: CancellationToken,
     /// Whether to give up when the session is closed.
     until_closed: bool,
@@ -281,6 +287,8 @@ struct Taking {
     clone: PathBuf,
     /// The newest snapshot that the caller has kept.
     stored: Option<SnapshotId>,
+    /// The method that stores the new one, as its ID names it.
+    made_by: String,
 }
 
 impl Taking {
@@ -296,9 +304,10 @@ impl Taking {
             let snapshots = record.snapshots.ok_or(CommandError::SnapshotsNotEnabled)?;
             let key = SnapshotKey::new(&snapshots.key);
             let epoch = parse_epoch(&request.lease_epoch)?;
+            let methods = api.engines.git_engine.snapshot_methods();
             let stored = request.stored.as_deref();
             let stored = stored
-                .map(|id| parse_id_of(&key, "stored", id))
+                .map(|id| parse_id_of(methods, &key, "stored", id))
                 .transpose()?;
             let url = record.repo_url.unwrap_or_default();
             let secrets = &api.engines.ephemeral_secrets;
@@ -319,20 +328,18 @@ impl Taking {
             Ok(Self {
                 to: Remote {
                     store: api.store.clone(),
+                    leases: api.leases.clone(),
                     session: session.into(),
                     key,
                     epoch,
-                    method: GitRefs {
-                        engine: (*api.engines.git_engine).clone(),
-                        url,
-                        transport,
-                    },
+                    method: api.engines.git_engine.snapshot_store(url, transport),
                     stop: api.snapshots.gate.token(),
                     until_closed: true,
                 },
                 work: api.snapshots.clone(),
                 clone: record.cloned_path.unwrap_or(record.workdir).into(),
                 stored,
+                made_by: methods.for_new(api.snapshot_method()).into(),
             })
         };
         prepare().map_err(refused)
@@ -342,7 +349,7 @@ impl Taking {
     async fn run(self) -> Result<(SnapshotId, bool), CommandError> {
         let lane = self.work.lane(&self.to.session);
         let mut lane = lane.lock().await;
-        check_epoch(&self.to.store, &self.to.session, self.to.epoch)?;
+        self.to.check_epoch()?;
         if let Some(id) = &self.stored {
             if self.to.store.snapshot_is_unsafe(id)? {
                 return Err(CommandError::SnapshotPending { id: id.to_string() });
@@ -404,21 +411,26 @@ impl Taking {
             tree: row.tree.clone(),
             head: row.head.clone(),
         });
-        let (clone, method) = (self.clone.clone(), self.to.method.clone());
+        let (clone, git_refs) = (self.clone.clone(), self.to.method.git.clone());
+        let made_by = self.made_by.clone();
         let guard = TransportGuard::new(self.to.stop.clone());
         let before = kept.take();
         let read = tokio::task::spawn_blocking(move || {
             let placed = still_placed(&clone, &placed);
             let read = || -> Result<_, EngineError> {
-                let mut git = method.engine.isolate_snapshot(
+                let mut git = git_refs.engine.isolate_snapshot(
                     &clone,
-                    &method.url,
-                    method.transport.clone(),
+                    &git_refs.url,
+                    git_refs.transport.clone(),
                     guard.clone(),
                     before.as_deref(),
                 )?;
                 let taken =
                     git.take_snapshot(&key, epoch, number, base.as_ref(), &placed, &guard)?;
+                let taken = taken.map(|taken| WorkspaceSnapshot {
+                    id: taken.id.of_method(&made_by),
+                    ..taken
+                });
                 Ok((Arc::new(git), taken))
             };
             let read = read();
@@ -508,6 +520,14 @@ impl Taking {
     }
 }
 
+/// Wait until the lease that a store runs under ends. For ever without one.
+async fn ended(lease: &Option<LeaseFence>) {
+    match lease {
+        Some(lease) => lease.fenced().cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Remote {
     /// Store it with the retries that `policy` allows.
     async fn store_retrying(
@@ -525,7 +545,7 @@ impl Remote {
             if !self.is_open() {
                 return Err(closed());
             }
-            check_epoch(&self.store, &self.session, self.epoch).map_err(failure)?;
+            let lease = self.check_epoch().map_err(failure)?;
             let cancel = self.stop.child_token();
             let end = Instant::now() + policy.attempt_timeout(attempt);
             let mut guard = TransportGuard::new(cancel.clone());
@@ -541,6 +561,11 @@ impl Remote {
                     cancel.cancel();
                     let _ = push.await;
                     return Err(closed());
+                }
+                _ = ended(&lease) => {
+                    cancel.cancel();
+                    let _ = push.await;
+                    return Err(failure(CommandError::LeaseLost));
                 }
             };
             let error = match pushed {
@@ -566,8 +591,13 @@ impl Remote {
             tokio::select! {
                 go_on = backoff(after, &self.stop) => if !go_on { return Err(closed()) },
                 _ = self.closed() => return Err(closed()),
+                _ = ended(&lease) => return Err(failure(CommandError::LeaseLost)),
             }
         }
+    }
+
+    fn check_epoch(&self) -> Result<Option<LeaseFence>, CommandError> {
+        check_epoch(&self.leases, &self.store, &self.session, self.epoch)
     }
 
     fn is_open(&self) -> bool {
@@ -605,6 +635,7 @@ impl SessionSnapshotWork {
     pub(crate) fn push_note(
         self: &Arc<Self>,
         store: &Arc<SqliteSessionStore>,
+        leases: &Arc<SessionLeases>,
         session: &SessionRecord,
         engine: &GitEngine,
         transport: &HostGitTransport,
@@ -614,14 +645,11 @@ impl SessionSnapshotWork {
         Some(PushNote {
             to: Remote {
                 store: store.clone(),
+                leases: leases.clone(),
                 session: session.id.clone(),
                 key,
                 epoch: 0,
-                method: GitRefs {
-                    engine: engine.clone(),
-                    url: session.repo_url.clone()?,
-                    transport: transport.clone(),
-                },
+                method: engine.snapshot_store(session.repo_url.clone()?, transport.clone()),
                 stop: cancel.clone(),
                 until_closed: false,
             },
@@ -694,7 +722,8 @@ impl PushNote {
         let removal = async move {
             guard.attempt_end = Some(Instant::now() + PUSH_FIRST_ATTEMPT_TIMEOUT);
             let removal = tokio::task::spawn_blocking(move || {
-                self.to.method.remove_earlier_pushes(&git, &id, &guard)
+                let method = &self.to.method.git;
+                method.remove_earlier_pushes(&git, &id, &guard)
             });
             // The next push finds them again.
             match removal.await {
@@ -714,6 +743,7 @@ fn failure(error: CommandError) -> SnapshotFailure {
     let code = match &error {
         CommandError::SnapshotRemoteFailed { .. }
         | CommandError::GitAuthFailed { .. }
+        | CommandError::LeaseLost
         | CommandError::SnapshotLeaseLost { .. } => error.code(),
         _ => failure_codes::PUSH_FAILED,
     };

@@ -321,12 +321,22 @@ impl AgentRuntimeEngine for Runtime {
     fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
         Ok(Vec::new())
     }
+    fn list_all_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(Vec::new())
+    }
+    fn list_all_with_label(&self, _: &str, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(Vec::new())
+    }
     fn stats(&self, _: &AgentHandle) -> Result<AgentStats, EngineError> {
         unreachable!()
     }
-    fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+    fn stop(
+        &self,
+        _: &AgentHandle,
+        _: &crate::engine::agent_runtime::StopRequest,
+    ) -> Result<crate::engine::agent_runtime::StopOutcome, EngineError> {
         self.cleanup.lock().unwrap().push("stop");
-        Ok(())
+        Ok(crate::engine::agent_runtime::StopOutcome::Gone)
     }
     fn remove_agent(&self, _: &str) -> Result<(), EngineError> {
         self.cleanup.lock().unwrap().push("remove");
@@ -811,7 +821,7 @@ async fn assert_session_terminal(
                 }
                 if cancel_on_start {
                     assert!(wait.reaped.load(std::sync::atomic::Ordering::SeqCst));
-                    assert_eq!(*w.runtime.cleanup.lock().unwrap(), ["stop", "remove"]);
+                    assert_eq!(*w.runtime.cleanup.lock().unwrap(), ["stop"]);
                 }
                 let observed = w.runtime.terminal.lock().unwrap();
                 assert_eq!(observed.len(), 1, "exactly one launch: {command}");
@@ -1155,7 +1165,7 @@ async fn cancelling_a_running_refresh_stops_the_agent_and_never_rebuilds() {
         "backend received cancellation"
     );
     assert!(wait.reaped.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(*w.runtime.cleanup.lock().unwrap(), ["stop", "remove"]);
+    assert_eq!(*w.runtime.cleanup.lock().unwrap(), ["stop"]);
     assert!(w.store_ok());
 }
 

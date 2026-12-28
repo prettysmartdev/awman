@@ -25,6 +25,8 @@ pub struct PhaseStepContainerSpec<'a> {
     pub private_git: Option<&'a std::sync::Arc<crate::engine::git::remote_push::RemotePushGit>>,
     /// Session-scoped settings, also required by interactive builtin steps.
     pub builtin_launch: Option<&'a crate::data::config::builtin_launch::BuiltinLaunchSettings>,
+    /// Make `host.awman.internal` resolve (`ContainerOption::HostAccess`).
+    pub host_access: bool,
     /// The project's base image.
     pub image: &'a str,
     /// The host workspace, mounted read-write as the working directory.
@@ -164,6 +166,9 @@ impl PhaseStepContainerSpec<'_> {
         ];
         if let Some(settings) = self.builtin_launch {
             options.push(ContainerOption::BuiltinLaunch(settings.clone()));
+        }
+        if self.host_access {
+            options.push(ContainerOption::HostAccess);
         }
         options.extend(self.overlays.iter().cloned().map(ContainerOption::Overlay));
 

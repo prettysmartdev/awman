@@ -398,6 +398,11 @@ pub enum ContainerOption {
     /// `EffectiveConfig`. Only the builtin backend reads them, and it refuses
     /// to launch without them; every other backend ignores them.
     BuiltinLaunch(BuiltinLaunchSettings),
+    /// Make `host.awman.internal` resolve to the host, because
+    /// `network.hostPorts` lists a port. Docker adds a host entry. Builtin
+    /// answers the name itself, from its network settings. Apple Containers
+    /// cannot add an entry and ignores this.
+    HostAccess,
 }
 
 /// Injection-time dedup: drop any entry from `agent_credentials` whose
@@ -612,6 +617,8 @@ pub struct ResolvedContainerOptions {
     /// Apple accepts bare tmpfs destinations; Docker accepts mount options.
     /// Set by the Apple backend before handing options to the shared launcher.
     pub tmpfs_bare_paths: bool,
+    /// From `ContainerOption::HostAccess`; only Docker acts on it.
+    pub host_access: bool,
     pub env_passthrough: Vec<EnvVar>,
     /// Values selected for this execution; opaque, never serialized or placed in argv.
     pub resolved_env_grants: Option<Vec<(String, crate::engine::auth::credential::SecretString)>>,
@@ -1563,6 +1570,7 @@ impl ResolvedContainerOptions {
             ContainerOption::KeepContainer => self.remove_on_exit = false,
             ContainerOption::StartupGrace(v) => self.startup_grace = Some(v),
             ContainerOption::FullTranscript => self.full_transcript = true,
+            ContainerOption::HostAccess => self.host_access = true,
             ContainerOption::BuiltinLaunch(v) => self.builtin_launch = Some(Box::new(v)),
             ContainerOption::SystemPromptFile {
                 host_path,

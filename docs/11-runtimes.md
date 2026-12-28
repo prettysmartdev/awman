@@ -74,6 +74,28 @@ Apple Containers is a macOS-native runtime that runs each agent in a lightweight
 
 ---
 
+## Stopping an agent
+
+A stop has a grace period and one overall time limit:
+
+- **Grace period.** The agent is asked to exit and is killed if it has not
+  after 10 seconds on Docker, 5 on Apple Containers and 2 on the builtin
+  runtime. Where a shorter limit applies, such as
+  `agents.automation.cancelTimeout`, the grace period is cut so that the kill
+  still fits.
+- **Overall time limit.** The stop, the removal of the container and the check
+  that it is gone share one limit: the grace period plus 10 seconds, or the
+  shorter limit that applies.
+
+awman says that an agent is stopped only when the runtime confirmed that its
+container no longer exists. Otherwise it says that the stop was not confirmed,
+and the agent may still be running. When the runtime itself does not answer
+(for example, a hung Docker daemon), awman cannot promise when the agent ends:
+at the time limit it reports "not confirmed". Check that the runtime works
+again, then stop the agent once more.
+
+---
+
 ## Git protection by runtime
 
 Docker, Apple Containers and the builtin microVM keep the selected checkout writable for ordinary Git operations. They request nested read-only mounts for the worktree registry and linkage files. The protection is best effort and depends on the host filesystem and the guest’s mount privileges. See [Git in agent containers](04-security-and-isolation.md#git-in-agent-containers) for restrictions and shared history risks.
@@ -140,6 +162,138 @@ The hash sees only files in your repository. Anything fetched while the image bu
 awman ready --build              # rebuild, using the build cache
 awman ready --build --no-cache   # rebuild from scratch
 ```
+
+---
+
+## Default agent images
+
+With each release from v0.16.0, awman publishes ready images on `ghcr.io`, so that you can start an agent without writing or building a recipe first. [Getting started](00-getting-started.md#start-from-a-ready-image) shows the shortest way to use one. A project with its own `Dockerfile.dev` and `.awman/Dockerfile.<agent>` works as before. This version does not use a default image automatically: you choose it in the project's setup.
+
+| Image | Contains |
+|---|---|
+| `ghcr.io/prettysmartdev/awman-base` | [The default base](#what-the-default-base-holds) |
+| `ghcr.io/prettysmartdev/awman-codex` | Codex on that base |
+| `ghcr.io/prettysmartdev/awman-opencode` | OpenCode 1.x on that base |
+| `ghcr.io/prettysmartdev/awman-opencode-v2` | OpenCode 2.x on that base |
+| `ghcr.io/prettysmartdev/awman-claude` | Claude Code on that base |
+
+Every reference covers `linux/amd64` and `linux/arm64`; the runtime picks the platform of its host. The packages are public, so no registry login is needed. An agent image is installed by the same `Dockerfile.<agent>` template that awman builds locally, and is a download of a few hundred megabytes.
+
+### Tags and labels
+
+| Tag | Moves | Meaning |
+|---|---|---|
+| `vX.Y.Z` | never | Built from the source of awman `vX.Y.Z` and published with that release, or shortly after it |
+| `nightly` | yes | The newest nightly build that passed its tests |
+| `nightly-YYYYMMDD` | no | The build of that day, removed after 30 days |
+
+A release can go out before one of its agent images is ready, for example when the agent's own installer is down. The `vX.Y.Z` tag of that image is then missing until the image follows; the other images are not affected. Until then, use the image of the previous release or build your own.
+
+There is no `latest` tag. If nothing changed, an image is published again only once its nightly is 7 days old, so not every day has a dated tag. If an image fails its tests one night, its `nightly` stays on the last good build. The nightly Codex and Claude Code images have the newest version of their agent; OpenCode follows the version pinned in awman's templates.
+
+Labels say what is inside an image:
+
+| Label | Value |
+|---|---|
+| `awman.agent`, `awman.agent.cli.version` | The agent and the version it printed inside the finished image (agent images only) |
+| `org.opencontainers.image.version` | `vX.Y.Z` or `nightly-YYYYMMDD` |
+| `org.opencontainers.image.revision` | The awman commit it was built from |
+| `org.opencontainers.image.created` | The build date |
+| `org.opencontainers.image.base.digest` | The Debian image underneath |
+
+```sh
+docker buildx imagetools inspect ghcr.io/prettysmartdev/awman-codex:v0.16.0 --format '{{json .Image}}'
+```
+
+### Pinning by digest
+
+Prefer a digest to a tag. A digest names one exact image, so a teammate, a CI run and a rebuild next month all get the same one, and nobody can change it afterwards. Read it once from the newest release tag (`v0.16.0` is the example here) and put it in your project's setup:
+
+```sh
+docker buildx imagetools inspect ghcr.io/prettysmartdev/awman-codex:v0.16.0   # the first "Digest:" line
+skopeo --override-os linux inspect --format '{{.Digest}}' docker://ghcr.io/prettysmartdev/awman-codex:v0.16.0
+```
+
+Use the digest of the image as a whole, not one of the per-platform digests listed below it; it works on both platforms. To upgrade, read the digest of the newer release and replace the old one, then run `awman ready --build`. You can [verify where an image came from](04-security-and-isolation.md#verifying-a-default-image) before you pin it.
+
+If you want the newest agent version and accept that the image changes under you, use the `nightly` tag. awman keeps the copy it already has until you ask for a new one: on `builtin`, run `awman ready --build`; on Docker, run `docker pull` for both references (`awman-base:nightly` and the agent image) and then `awman ready --build`. This refresh is not covered on Apple Containers; pin a digest there. Don't pin a `nightly-YYYYMMDD` image for long, by tag or by digest: it is removed after 30 days.
+
+### Using a default image
+
+- **Builtin** pulls it from the registry; see [Pulling a default agent image](#pulling-a-default-agent-image).
+- **Docker and Apple Containers** build from two one-line Dockerfiles; see [Getting started](00-getting-started.md#on-docker-or-apple-containers).
+
+### What the default base holds
+
+Debian 12 (bookworm) with:
+
+| Group | Tools |
+|---|---|
+| Source control | `git`, `git-lfs`, `gh`, `ssh` |
+| Build | `gcc`, `g++` and `make` (`build-essential`), `cmake`, `pkg-config` |
+| Languages | `python3` (also as `python`) with `pip` and `venv`, Node.js 24 LTS with `npm`, `uv` |
+| Search and text | `rg` (ripgrep), `fd`, `jq`, `yq`, `less`, `patch`, `diff` |
+| Network and archives | `curl`, `wget`, CA certificates, `unzip`, `zip`, `xz`, `zstd`, `tar` |
+| Other | `ps` (procps), `file`, `tree`, `sqlite3`, a UTF-8 locale |
+
+Rust, Go, Java and Docker are not included. The published agent images also have what the agent's own template installs.
+
+### Installing more without root
+
+The agent runs as the user `awman`, without root and without `sudo`, so `apt-get install` does not work in a session. These installers write to its home folder and do work:
+
+| To install | Run | Lands in |
+|---|---|---|
+| A Node.js tool | `npm install -g <package>` | `~/.local` |
+| A Python package | `pip install <package>` | `~/.local` |
+| A Python tool, or another Python version | `uv tool install <package>`, `uv python install <version>` | `~/.local` |
+| Rust | `curl -fsSL https://sh.rustup.rs \| sh -s -- -y` | `~/.cargo` |
+
+`~/.local/bin` and `~/.cargo/bin` are already on the `PATH`. What an agent installs this way is gone when its container ends.
+
+### Moving to your own image
+
+Make your own image when:
+
+- the project needs a toolchain that the base lacks, such as Rust, Go or Java, or system packages from `apt`;
+- you want exact versions of your tools;
+- the agent installs the same things in every session.
+
+You can keep the default base and add to it. In `Dockerfile.dev`:
+
+```dockerfile
+FROM ghcr.io/prettysmartdev/awman-base@sha256:<digest>
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends <packages> \
+    && rm -rf /var/lib/apt/lists/*
+```
+
+Install Node.js tools for the image with `npm install -g --prefix=/usr/local <package>`; without the prefix they land in the agent's home folder. Commands in this file run as root during the build, while the agent still runs as `awman`.
+
+Use awman's normal agent recipe on top of it. If you had replaced `.awman/Dockerfile.<agent>` with a single `FROM` line, delete that file, and awman writes the normal one again.
+
+On the builtin runtime, first remove the image's entry from `runtime.builtin.images` and [choose a source for the image you build](#getting-an-agent-image). The command below builds it only if that is a local source and `runtime.builtin.builder.enabled` is on; otherwise build it yourself as described there.
+
+Then prepare the images:
+
+```sh
+awman ready --agent <agent> --build
+```
+
+`--build` also builds every other agent that has a `.awman/Dockerfile.<agent>`.
+
+### Agents without a default image
+
+An agent is published only when its licence terms clearly let awman redistribute it. For the others, awman builds the image on your machine, as it always has:
+
+| Agent | Why there is no default image |
+|---|---|
+| `copilot` | Its licence allows redistribution only as part of a larger application or service, and an image made for this one agent does not clearly qualify |
+| `cline` | Its npm package installs dependencies whose licence forbids passing them on |
+| `cursor`, `antigravity` | Their terms grant no right to redistribute the CLI |
+
+[Custom agents](15-custom-agents.md#building-on-the-default-base) are built locally too. All of these can use `awman-base` as their project image.
 
 ---
 
@@ -247,7 +401,7 @@ An unsigned build fails to start agents with `embedded worker startup failed; ve
 
 ### Getting an agent image
 
-Docker and Apple Containers build `awman-<project>:latest` and `awman-<project>-<agent>:latest` from `Dockerfile.dev` and `.awman/Dockerfile.<agent>`. By default the builtin runtime **imports** finished images from a source you choose; you can opt into source-matched local builds with `runtime.builtin.builder.enabled` (see [Building from a local image source](#building-from-a-local-image-source)). Without that setting, build the images yourself and tell awman where to import them from.
+Docker and Apple Containers build `awman-<project>:latest` and `awman-<project>-<agent>:latest` from `Dockerfile.dev` and `.awman/Dockerfile.<agent>`. By default the builtin runtime **imports** finished images from a source you choose; you can opt into source-matched local builds with `runtime.builtin.builder.enabled` (see [Building from a local image source](#building-from-a-local-image-source)). Without that setting, pull a [default agent image](#pulling-a-default-agent-image), or build the images yourself and tell awman where to import them from.
 
 **On a Mac, the simplest route is Apple Containers.** If you already use the `apple` runtime, the images are already in its store: set `"imageSource": {"type": "apple-local"}` and run `awman ready` (see [Apple Containers store](#apple-containers-store)). Otherwise build them with `container build` (same arguments as `docker build` below) and use the same source. Docker, a registry, or an archive file work too:
 
@@ -342,7 +496,29 @@ With `{ "type": "apple-local" }`, `awman ready` asks the Apple Containers servic
 }
 ```
 
-**Registry settings.** `runtime.builtin.registries` is keyed by `host[:port]`:
+#### Pulling a default agent image
+
+awman's [default agent images](#default-agent-images) are ordinary registry sources. Give each agent its own entry in `runtime.builtin.images`, with the digest you want:
+
+```json
+{
+  "runtime": { "builtin": {
+      "images": {
+        "awman-myproject-codex:latest": {
+          "type": "registry",
+          "registry": "ghcr.io",
+          "reference": "prettysmartdev/awman-codex@sha256:<digest>"
+        }
+      }
+  } }
+}
+```
+
+Run `awman ready` to pull it. No `registries` entry or login is needed. awman picks the host's platform from the image, refuses content that does not match the pinned digest, and applies the same [checks and limits](#building-from-a-local-image-source) as to any other import. Use `images` rather than `imageSource`: a fixed `reference` names one agent's image and is wrong for every other agent. If `runtime.builtin.network` restricts your sessions, that has no effect on this pull, which awman does on the host.
+
+#### Registry settings
+
+`runtime.builtin.registries` is keyed by `host[:port]`:
 
 ```json
 {
@@ -437,11 +613,11 @@ Every session VM gets its own network stack running in the host-side worker proc
       "network": {
         "mode": "allowlist",
         "allow": ["api.anthropic.com", "*.github.com"],
-        "hostPorts": [8765],
         "nameservers": ["1.1.1.1", "[2606:4700::1111]:53"],
         "trustHostCas": false
       }
-  } }
+  } },
+  "network": { "hostPorts": [8765] }
 }
 ```
 
@@ -455,7 +631,7 @@ In every mode: inbound connections are refused (awman never publishes a guest po
 
 **DNS and HTTPS.** The host-side stack intercepts DNS. For HTTPS authorized by a hostname rule, the visible TLS ClientHello server name (SNI) must be allowed and that exact name must have a DNS binding to the destination IP. An allowed sibling name or a shared IP alone does not authorize the connection. Missing or unlisted visible SNI is refused. The connection remains encrypted end to end: awman cannot inspect encrypted HTTP `Host`/`:authority`, domain fronting behind an allowed server, or the hidden inner name of Encrypted ClientHello (ECH). An allowed ECH outer name proves only that outer name. Use services you trust within this boundary; it is not a guarantee about every logical destination carried inside an allowed encrypted connection. A DNS answer does not authorize UDP/QUIC. Upstream resolvers default to the host's own resolver configuration, or set `nameservers` (global only; IP or `IP:PORT`, never a host name, so resolving a resolver never depends on one).
 
-**Host-local services**, such as an MCP server listening on your host's own loopback address, are reached through `hostPorts`, not through the guest's own `127.0.0.1` — inside the VM, `127.0.0.1` / `::1` / `localhost` is always the guest's own loopback, never the host's. List the TCP port in `hostPorts`; the guest then dials `host.builtin.internal:<port>` and the host-side stack connects that to the host's own loopback on the same port. Every other host port stays refused (including port `53`, which is reserved for guest DNS).
+**Host-local services**, such as an MCP server listening on your host's own loopback address, are reached through [`network.hostPorts`](#services-on-the-host), not through the guest's own `127.0.0.1` — inside the VM, `127.0.0.1` / `::1` / `localhost` is always the guest's own loopback, never the host's. List the TCP port in `hostPorts`; the guest then dials `host.awman.internal:<port>` (`host.builtin.internal` is an older name for the same) and the host-side stack connects that to the host's own loopback on the same port. Every other host port stays refused (including port `53`, which is reserved for guest DNS).
 
 **Layering.** The global `runtime.builtin.network` block is a ceiling a repo config cannot raise, since repo config is part of the checkout and may be untrusted: a repo may pick a stricter `mode`, a subset of the global `allow` list, and a subset of the global `hostPorts`, but never something wider — asking for more is a config error, not a silent downgrade. `nameservers` and `trustHostCas` are read from the global config only. The repo's block narrows the policy for every builtin launch in that repo, in the TUI, the API and squad.
 
@@ -469,7 +645,7 @@ In every mode: inbound connections are refused (awman never publishes a guest po
 - Ctrl-C in the launching session sends the agent an interrupt and gives it 10 seconds to exit before the VM is killed. In `awman attach`, Ctrl-C detaches only that client.
 - **The awman process that launched a session must keep running.** If it exits, the session's VM stops. Detaching and reattaching works while that process is alive: another client, including a newer compatible awman process, can attach to the same live session and see the same output; detaching only ends that one client's connection, and the guest keeps running. Reattaching after the launching process has exited is not supported. Checkpoint restore is not supported.
 - **A client is never left believing it saw the whole session when it didn't.** If a client reading attached output falls too far behind the live stream, awman ends that connection with an explicit failure — never a later clean exit that would make missed output look like it was delivered. Reconnect (or restart the agent) after seeing this. An attach starts at the current output; it does not replay what was written before the connection was accepted.
-- An explicit stop of a builtin session keeps an inspectable stopped instance (repeating the stop, or stopping one that is already gone, is safe); removing it (`awman clean`, or an explicit remove) deletes it and its disk. Awman refuses to act on an instance that was replaced by another with the same name.
+- An explicit stop of a builtin session deletes its microVM and its disk, as on Docker and Apple Containers (repeating the stop, or stopping one that is already gone, is safe). Awman refuses to act on an instance that was replaced by another with the same name.
 - `awman agents status` lists builtin sessions. Workflows and squad find their sessions by name, as they do on Docker.
 - `awman agents detail <id>` includes the builtin VM's configured vCPUs, memory in MiB, and network mode.
 - Live CPU and memory figures (the TUI's container title bar and minimized bars, and `awman agents status`) are measured from the VM itself: CPU is the guest's vCPU time over wall time on the same per-core scale as `docker stats` (100% is one fully busy vCPU, so a 2-vCPU VM tops out at 200%), and memory is what the guest is using. The runtime publishes a new sample once a second, so a one-shot `awman agents status` may take about a second per running session to report CPU.
@@ -521,7 +697,7 @@ For a newer catalog, use the newer awman. Otherwise quit any awman still using t
 | Resource limit enforcement | Container-level limits | Whole vCPUs and a requested RAM allocation per VM. Guest-visible memory depends on the platform boot layout and excludes kernel reservations. Guest allocation exhaustion uses the guest's OOM killer; budget host memory for VM overhead and concurrent sessions too. |
 | `--overlay 'docker()'` | Mounts the host Docker socket (Docker only) | **Rejected.** No socket is ever mounted and there is no host daemon bridge |
 | Reattach after the launching awman exits | Docker: yes. Apple: no | No |
-| Host `localhost` / MCP services | Per the container network | Inside the VM, `127.0.0.1` is the VM itself; a host loopback service is reachable only if its port is listed in `runtime.builtin.network.hostPorts` (see [Network](#network)) |
+| Host `localhost` / MCP services | Per the container network | Inside the VM, `127.0.0.1` is the VM itself; a host loopback service is reachable only if its port is listed in [`network.hostPorts`](#services-on-the-host) |
 | Egress control | None built in (Docker); per-container network (Apple) | `runtime.builtin.network.mode`: `public` (default), `allowlist`, or `none`. HTTPS checks visible SNI plus its exact DNS/IP binding; encrypted HTTP authority and ECH inner names are not inspected. Hostname rules deny UDP/QUIC |
 | Named image `USER` (like `awman` in the templates) | Handled by the container engine | Resolved to a numeric id from the imported image's `/etc/passwd` and `/etc/group`; an unresolvable user is refused. Agents never run as root |
 | Image `HOME` | From the image's `HOME`; a root (or unset) user uses `/root`. A non-root `USER` without `ENV HOME` is refused | From the image's `HOME`, or else the image user's home directory in `/etc/passwd` (as Docker does); an image with neither is refused |
@@ -612,6 +788,40 @@ For a `docker-local` source, the diagnosis depends on the endpoint and the failu
 These messages apply to configured sources. A stopped or inaccessible source does not cause `ready` to ask for another source or silently switch to a different store. Fix the endpoint/service and rerun `ready`.
 
 ---
+
+<a id="services-on-the-host"></a>
+## Services on the host
+
+An agent reaches a service on your machine, such as an MCP server, under one name:
+`host.awman.internal:<port>`. List the ports in
+[`network.hostPorts`](07-configuration.md#host-ports) first; without the list no
+container gets the name.
+
+| Runtime | Name | Where the service must listen | Is the list enforced? |
+|---|---|---|---|
+| Docker | Yes, in every agent, setup and teardown container | The gateway of Docker's default bridge, usually `172.17.0.1` | No |
+| Apple Containers | No | – | No |
+| Builtin | Yes, also as `host.builtin.internal` | `127.0.0.1` | Yes |
+
+- **Docker.** awman adds the name with `--add-host host.awman.internal:host-gateway`.
+  Docker writes the container's `/etc/hosts` itself, so an `/etc/hosts` from your image is
+  not used, with or without this setting. A service that listens on `127.0.0.1` can't be
+  reached from a container; one that listens on the bridge address can be reached by every
+  container on that bridge, so it must authenticate its callers. awman applies no egress
+  policy on Docker: agents can reach every port of your machine that listens there, listed
+  or not. If your Docker daemon sets its own `host-gateway-ip`, the name leads to that
+  address instead of the bridge.
+- **Docker Desktop, rootless and remote Docker.** The name exists in containers, but the
+  bridge is not on your machine, so awman can't tell where a service must listen.
+- **Apple Containers.** Its `container run` has no option that gives a container such a
+  name, so awman doesn't set it. Its own `container system dns create` can create a name for the whole
+  machine; awman doesn't run it, because it needs administrator rights and changes every
+  container.
+- **Builtin.** The host-side network stack connects a listed port to your machine's
+  loopback and refuses all others.
+
+`GET /v1/status` gives the daemon's local owner the name and the address; see
+[the API reference](09-api-and-remote-mode.md#host-access).
 
 ## Migrating from Docker Sandboxes
 
@@ -738,7 +948,11 @@ You can skip this section if you only use awman. It applies to maintainers
 publishing a release with `make release`, which tests the exact release binaries
 on real hosts before anything is published. A release has four shipping assets
 and four required native checks. A missing, blocked or failed one stops the
-release, and no other runtime is substituted:
+release, and no other runtime is substituted. It also builds, tests and tags the
+[default agent images](#default-agent-images) on GitHub; a missing or failed
+image stops the release too, but a maintainer can choose to
+[release without a failed agent image](../aspec/devops/release.md#releasing-without-an-image)
+and add it later. The native checks are:
 
 | Check | Host | What it covers |
 |---|---|---|
@@ -839,6 +1053,8 @@ again.
 | `network` during an upload | Check your connection and run the same command |
 | `upload-conflict` | Inspect the draft release. An existing file that does not match is never replaced for you |
 | `seal-mismatch` | The sealed release was changed on GitHub. Do not publish it; choose a new version |
+| `image-package-unavailable` | An image package on `ghcr.io` is missing or private. The command lists each one with its settings page: make it public there |
+| `image-tag-failed` | Some image version tags could not be written or read. Inspect the named run; the same command writes only the missing ones |
 
 `FAILED` is different: a check ran and found a defect, including a test object
 that could not be removed. Rerunning does not clear it. Inspect the evidence the

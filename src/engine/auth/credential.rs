@@ -269,10 +269,7 @@ pub struct RefreshableCredentialSpec {
     /// How to make the host rotate its credential.
     pub host_refresh: fn() -> HostRefreshAction,
 
-    /// Does this tail of container output look like an auth failure? For Claude:
-    /// case-insensitive match on `401`, `OAuth access token`, or
-    /// `Failed to authenticate`. Lives here, not in the workflow engine, so
-    /// adding an agent never touches the engine.
+    /// Does this tail of container output look like a provider auth failure?
     pub is_auth_failure: fn(&str) -> bool,
 }
 
@@ -351,6 +348,9 @@ fn parse_claude_payload(raw: &str) -> Result<CredentialSnapshot, CredentialReadE
     let payload: ClaudeCredentialPayload =
         serde_json::from_str(raw).map_err(|_| CredentialReadError::Malformed)?;
     let oauth = payload.claude_ai_oauth;
+    if oauth.access_token.trim().is_empty() {
+        return Err(CredentialReadError::Malformed);
+    }
     Ok(CredentialSnapshot {
         secret: SecretString::new(oauth.access_token),
         expires_at: oauth.expires_at.and_then(ms_to_system_time),
@@ -391,9 +391,14 @@ fn claude_host_refresh() -> HostRefreshAction {
 
 fn claude_is_auth_failure(tail: &str) -> bool {
     let lower = tail.to_lowercase();
-    lower.contains("401")
+    lower.contains("401 unauthorized")
+        || lower.contains("api error: 401")
+        || lower.contains("authentication_error")
         || lower.contains("oauth access token")
         || lower.contains("failed to authenticate")
+        || lower.contains("not logged in")
+        || lower.contains("please run /login")
+        || lower.contains("unauthenticated")
 }
 
 // ── Wire shapes ─────────────────────────────────────────────────────────────

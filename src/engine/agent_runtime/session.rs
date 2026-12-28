@@ -4,7 +4,9 @@
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use super::{AgentExecution, AgentExitInfo, AgentFrontend, AgentInstance, AgentRuntimeEngine};
+use super::{
+    AgentExecution, AgentExitInfo, AgentFrontend, AgentInstance, AgentRuntimeEngine, StopRequest,
+};
 use crate::data::command_status::CANCELLED_EXIT_CODE;
 use crate::engine::error::EngineError;
 
@@ -90,28 +92,31 @@ pub fn session_exit_code_of(exit_code: Option<i32>, cancelled: bool) -> i32 {
 
 /// Stop an agent being cancelled: its graceful interrupt, then stop and
 /// remove its runtime resource. Runs off the async executor, so a hung
-/// runtime CLI never blocks it. With a `deadline` (automation's saved
-/// cancellation budget) it stops waiting there. Every cancellation path uses
-/// this one sequence; the caller shows a returned error to the user.
+/// runtime CLI never blocks it. A `deadline` (automation's saved cancellation
+/// budget) bounds the stop itself and the wait for it. Every cancellation
+/// path uses this one sequence; the caller shows a returned error to the user.
 pub async fn stop_cancelled_agent(
     runtime: Arc<dyn AgentRuntimeEngine>,
     handle: super::AgentHandle,
     interrupt: Option<super::execution::CancelHandle>,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<(), EngineError> {
+    let request = match deadline {
+        Some(deadline) => StopRequest::graceful().until(deadline.into_std()),
+        None => StopRequest::graceful(),
+    };
     let stop = tokio::task::spawn_blocking(move || match interrupt {
         // Docker and Apple: the interrupt is the whole stop-then-remove, so
         // the container is not stopped a second time once it is gone.
-        Some(interrupt) if interrupt.stops_agent() => interrupt.cancel(),
+        Some(interrupt) if interrupt.stops_agent() => interrupt.cancel_by(&request),
         interrupt => {
             if let Some(interrupt) = interrupt {
                 // A failed interrupt is followed by the hard stop below.
                 let _ = interrupt.cancel();
             }
-            // A resource that is still present after a failed removal is a
-            // failed cleanup the user must see, not a silent success.
-            runtime.stop(&handle)?;
-            remove_stopped_agent(runtime.as_ref(), &handle.id)
+            // A resource that is still present is a failed cleanup the user
+            // must see, not a silent success.
+            runtime.stop(&handle, &request)?.into_result()
         }
     });
     let joined = match deadline {
@@ -152,14 +157,4 @@ pub(crate) fn remove_stopped_agent(
             }
         }
     }
-}
-
-/// Stop then best-effort remove, returning whether removal succeeded. Shared
-/// with `agents kill` so cancellation has the same runtime cleanup semantics.
-pub fn stop_and_remove_agent(
-    runtime: &dyn AgentRuntimeEngine,
-    handle: &super::AgentHandle,
-) -> Result<bool, EngineError> {
-    runtime.stop(handle)?;
-    Ok(remove_stopped_agent(runtime, &handle.id).is_ok())
 }

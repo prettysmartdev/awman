@@ -32,6 +32,7 @@ use crate::data::config::config_json::{
 use crate::data::config::effective::{mask, Layer};
 use crate::data::config::fields::{self, ConfigKey, KeyError, KeyScope, ValueKind, CONFIG_KEYS};
 use crate::data::config::file::{global_config_path, repo_config_path, ConfigFile, FileKind};
+use crate::data::config::host_access;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::Session;
 
@@ -178,6 +179,9 @@ pub struct ConfigGetOutcome {
     pub effective_value: Option<String>,
     pub source: Layer,
     pub type_name: String,
+    /// What the user must know about this key's value.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// What `config set` / `unset` did.
@@ -434,6 +438,15 @@ fn scope_disposition(
     } else if meta.collection.is_some() {
         meta.disposition = ConfigDisposition::Collection;
     }
+    if key.path == host_access::DEPRECATED_HOST_PORTS_KEY {
+        meta.replaced_by = Some(host_access::HOST_PORTS_KEY.into());
+        meta.help = Some(format!(
+            "Deprecated: use {}, which wins when one file sets both.",
+            host_access::HOST_PORTS_KEY
+        ));
+    } else if key.path == host_access::HOST_PORTS_KEY {
+        meta.help = Some(host_access::HOST_PORTS_ENFORCEMENT.into());
+    }
     if fields::key_shape(key) == fields::KeyShape::List {
         meta.format_help = Some("One entry is one string, preserved verbatim; use the entry editor or a JSON array for the whole list.".into());
         meta.help = Some(format!("Additive list: an empty local list does not suppress inherited entries. Remove override / inherit unsets the local list.{}",
@@ -585,6 +598,18 @@ fn scope_file_targets(rows: &mut [ConfigFieldRow], session: &Session) {
         });
         row.meta.help = global.as_ref().map(|p| format!("Repository scope: {}. Global scope: {}. Edit JSON key {} in the selected scope's file.", repo.display(), p.display(), row.field));
     }
+}
+
+/// What `config show` and `config get` say about the host ports: which
+/// runtime enforces them, and every layer that uses the deprecated key.
+/// Empty when no list is set.
+fn host_ports_notes(config: &crate::data::config::EffectiveConfig) -> Vec<String> {
+    let mut notes = Vec::new();
+    if config.source_of(host_access::HOST_PORTS_KEY) != Layer::Default {
+        notes.push(host_access::HOST_PORTS_ENFORCEMENT.to_string());
+    }
+    notes.extend(config.layers().deprecated_host_ports());
+    notes
 }
 
 /// The rows of the session's merged config.
@@ -1303,6 +1328,7 @@ impl Command for ConfigCommand {
                                 resolved_backend: resolved_backend(&session).await,
                                 notes: {
                                     let mut notes = vec![RUNTIME_MATURITY_NOTE.to_string()];
+                                    notes.extend(host_ports_notes(&session.effective_config()));
                                     if let Some(source) = session.effective_config().setup_source()
                                     {
                                         notes.push(format!("setup source: {}", source.as_str()));
@@ -1364,6 +1390,14 @@ impl Command for ConfigCommand {
                     effective_value: config_field_value(&effective, &f.field),
                     source: config.source_of(&f.field),
                     type_name: key.kind.describe(),
+                    notes: if matches!(
+                        key.path,
+                        host_access::HOST_PORTS_KEY | host_access::DEPRECATED_HOST_PORTS_KEY
+                    ) {
+                        host_ports_notes(&config)
+                    } else {
+                        Vec::new()
+                    },
                     field: f.field,
                 })
             }

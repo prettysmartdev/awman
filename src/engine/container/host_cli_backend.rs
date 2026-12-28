@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use crate::engine::oci::CancelToken;
 
+use crate::engine::agent_runtime::{StopOutcome, StopRequest};
 use crate::engine::container::backend::ProbeRequest;
 use crate::engine::container::process::ContainerCli;
 use crate::engine::container::runtime::wait_with_timeout;
@@ -488,7 +489,7 @@ pub(super) fn cli_inspect(
     if out.status.success() {
         return Ok(out);
     }
-    if !(cli.exists)(cli, id)? {
+    if !(cli.exists)(cli, id, crate::engine::host_cli::CLI_TIMEOUT)? {
         return Err(EngineError::AgentNotFound { id: id.into() });
     }
     Err(EngineError::Container(
@@ -496,64 +497,79 @@ pub(super) fn cli_inspect(
     ))
 }
 
-/// How long a refused stop or removal waits for the container to leave the
-/// runtime's listing before it is reported as still there.
+/// How long a refused stop waits for the container to leave the runtime's
+/// listing before it is reported as still there.
 const REMOVAL_SETTLE: Duration = Duration::from_secs(2);
 
 /// Stop a container, then remove it: the one place Docker and Apple do so.
-/// `grace` is how long the runtime waits after SIGTERM before it kills; zero
-/// kills at once. The stop gets [`CLI_TIMEOUT`] beyond that grace to answer.
+/// The request's grace is how long the runtime waits after SIGTERM before it
+/// kills; without a grace, `rm -f` kills and removes at once. Every call ends
+/// at the request's one deadline, and none starts after it.
 ///
-/// `Ok` means the container no longer runs: the runtime stopped it, or
-/// refused and does not list it. After a stop the runtime accepted, a
-/// removal or lookup that fails is a cleanup warning, not a failed stop:
-/// the runtime may still be removing a remove-on-exit container. An error
-/// means it may still run: the stop was refused and it is still listed, or
-/// the runtime gave no answer (missing CLI, stopped daemon, deadline
-/// reached), which is never read as gone.
+/// `Gone` means the runtime removed the container or does not list it. A
+/// container it still lists, a refusal it cannot explain and no answer
+/// (stopped daemon, deadline reached) are `NotConfirmed`, never read as gone.
+/// A missing CLI is an error.
 ///
 /// A launch whose `run` process is still alive is stopped through
 /// `process::stop_launch`, since its container may not exist yet.
 pub(super) fn cli_stop_and_remove(
     cli: &ContainerCli,
     id: &str,
-    grace: Duration,
-) -> Result<(), EngineError> {
+    request: &StopRequest,
+) -> Result<StopOutcome, EngineError> {
     use crate::engine::host_cli::{bounded_output, CLI_TIMEOUT};
-    let seconds = grace.as_secs().to_string();
-    let stop = bounded_output(
-        cli.command().args(["stop", "-t", &seconds, id]),
-        cli.bin,
-        grace + CLI_TIMEOUT,
-    )?;
-    let stopped = stop.status.success();
-    let leftover = |error: &dyn std::fmt::Display| {
-        tracing::warn!(container = id, %error, "a stopped container was not removed");
-        Ok(())
+    let window = request.begin(cli.stop_grace);
+    // `Some(reason)` when the call did not succeed.
+    let call = |args: &[&str], normal: Duration| -> Result<Option<String>, EngineError> {
+        let step = format!("{} {} {id}", cli.bin, args[0]);
+        let Some(limit) = window.limit(normal) else {
+            return Ok(Some(format!("{step}: the stop's deadline was reached")));
+        };
+        match bounded_output(cli.command().args(args), cli.bin, limit) {
+            Ok(output) if output.status.success() => Ok(None),
+            Ok(output) => Ok(Some(format!(
+                "{step} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))),
+            Err(error @ EngineError::ContainerRuntimeUnavailable { .. }) => Err(error),
+            Err(error) => Ok(Some(format!("{step}: {error}"))),
+        }
     };
-    let refused = |step: &str, output: &std::process::Output| {
-        let reason = String::from_utf8_lossy(&output.stderr);
-        EngineError::Container(format!("{} {step} {id} failed: {}", cli.bin, reason.trim()))
+    let (reason, settled) = if window.is_kill() {
+        match call(&["rm", "-f", id], CLI_TIMEOUT)? {
+            None => return Ok(StopOutcome::Gone),
+            // The runtime may be removing it already (a remove-on-exit
+            // container): wait for that as long as the request allows.
+            Some(refused) => (refused, window.deadline()),
+        }
+    } else {
+        let seconds = window.grace().as_secs().to_string();
+        let stop = call(&["stop", "-t", &seconds, id], window.grace() + CLI_TIMEOUT)?;
+        match (stop, call(&["rm", id], CLI_TIMEOUT)?) {
+            (None, None) => return Ok(StopOutcome::Gone),
+            // A container the runtime removes on exit can stay listed for a
+            // moment while that removal finishes.
+            (None, Some(leftover)) => (leftover, window.deadline()),
+            (Some(refused), _) => (refused, Instant::now() + REMOVAL_SETTLE),
+        }
     };
-    let remove = match bounded_output(cli.command().args(["rm", id]), cli.bin, CLI_TIMEOUT) {
-        Ok(remove) if stopped && remove.status.success() => return Ok(()),
-        Ok(remove) => remove,
-        Err(error) if stopped => return leftover(&error),
-        Err(error) => return Err(error),
-    };
-    // A container the runtime removes on exit can stay listed for a moment
-    // while that removal finishes.
-    let settled = Instant::now() + REMOVAL_SETTLE;
     loop {
-        match (cli.exists)(cli, id) {
-            Ok(false) => return Ok(()),
+        let Some(limit) = window.limit(CLI_TIMEOUT) else {
+            return Ok(StopOutcome::NotConfirmed { reason });
+        };
+        match (cli.exists)(cli, id, limit) {
+            Ok(false) => return Ok(StopOutcome::Gone),
             Ok(true) if Instant::now() < settled => {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(100).min(limit));
             }
-            Ok(true) if stopped => return leftover(&refused("rm", &remove)),
-            Ok(true) => return Err(refused("stop", &stop)),
-            Err(error) if stopped => return leftover(&error),
-            Err(error) => return Err(error),
+            Ok(true) => return Ok(StopOutcome::NotConfirmed { reason }),
+            Err(error @ EngineError::ContainerRuntimeUnavailable { .. }) => return Err(error),
+            Err(error) => {
+                return Ok(StopOutcome::NotConfirmed {
+                    reason: format!("{reason}; its lookup failed: {error}"),
+                })
+            }
         }
     }
 }
@@ -658,16 +674,24 @@ mod deadline_tests {
         assert!(error.to_string().contains("timed out"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(5));
 
-        // A kill without a grace period: the CLI's ten seconds and no more.
-        // No answer is an error, never "gone".
-        let started = Instant::now();
-        let error = cli_stop_and_remove(&cli, "awman-hung", Duration::ZERO).unwrap_err();
-        assert!(error.to_string().contains("timed out"), "{error}");
-        let took = started.elapsed();
-        assert!(
-            (Duration::from_secs(10)..Duration::from_secs(15)).contains(&took),
-            "{took:?}"
-        );
+        // The one deadline covers every call of a stop, whatever its grace.
+        // No answer is "not confirmed", never "gone".
+        for request in [
+            || StopRequest::kill(Duration::from_millis(600)),
+            || StopRequest::with_grace(Duration::from_secs(10), Duration::from_millis(600)),
+        ] {
+            let started = Instant::now();
+            let outcome = cli_stop_and_remove(&cli, "awman-hung", &request()).unwrap();
+            let took = started.elapsed();
+            assert!(
+                matches!(&outcome, StopOutcome::NotConfirmed { reason } if reason.contains("timed out")),
+                "{outcome:?}"
+            );
+            assert!(
+                (Duration::from_millis(500)..Duration::from_secs(5)).contains(&took),
+                "{took:?}"
+            );
+        }
         s.finish();
     }
 }

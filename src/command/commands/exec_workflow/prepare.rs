@@ -190,6 +190,18 @@ pub(crate) fn offer_state_resume(
             frontend.write_message(UserMessage { level: MessageLevel::Info, text: "Retrying unfinished repository publication with the saved main-step progress; publication grants will be checked again".into() });
             return Ok(StateResumeOutcome::Proceed { resumed: true });
         }
+        if frontend.continues_interrupted_run() {
+            // The steps finished before a restart cut this command short.
+            // Only what follows them is still owed.
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Info,
+                text: format!(
+                    "Every step of '{workflow_name}' finished before the restart; \
+                     not running them again."
+                ),
+            });
+            return Ok(StateResumeOutcome::Proceed { resumed: true });
+        }
         // Every step of the saved run succeeded. Resuming it would run
         // nothing, so retire the state rather than offer a choice that has
         // only one sane answer.
@@ -408,7 +420,7 @@ impl ExecWorkflowCommand {
             }
         }
         let workspace_access = prepared.access.command();
-        let uses_profiles = prepared.workflow.uses_settings_profiles(settings_profile);
+        let profiles = prepared.workflow.settings_profiles(settings_profile);
         if let Some(dir) = output_dir {
             crate::data::fs::command_outputs::prepare_output_dir(dir, false).map_err(|source| {
                 crate::data::error::DataError::Io {
@@ -925,13 +937,13 @@ impl ExecWorkflowCommand {
                 },
             )?;
 
-            // Recover profiles a crashed earlier run left claimed before any step
-            // enters one, exactly as chat and exec prompt do on entry.
-            if profile_owner && uses_profiles {
-                crate::command::commands::launch_policy::settings_profile::reconcile_repository(
-                    &session,
-                    engines.runtime.clone(),
+            // Recover the workflow's profiles that a crashed earlier run left claimed
+            // before any step enters one, exactly as chat and exec prompt do on entry.
+            if profile_owner && !profiles.is_empty() {
+                crate::command::commands::launch_policy::profile_recovery::ProfileRecovery::new(
+                    engines,
                 )
+                .recover_requested(&session, None, &profiles)
                 .await?;
             }
 
@@ -1010,7 +1022,7 @@ impl ExecWorkflowCommand {
                                 .as_ref()
                                 .map_err(|e| EngineError::Other(e.to_string()))?;
                             let factory = super::phase_container::PhaseContainerFactory {
-                                name_prefix: engines.runtime.container_name_prefix(),
+                                engine: engines.runtime.as_ref(),
                                 runtime: &runtime,
                                 frontend: &shared_for_factory,
                                 agent_engine: &engines.agent_engine,
@@ -1098,10 +1110,10 @@ impl ExecWorkflowCommand {
             };
             if profile_owner {
                 if let Err(error) =
-                    crate::command::commands::launch_policy::settings_profile::reconcile_repository(
-                        &session,
-                        engines.runtime.clone(),
+                    crate::command::commands::launch_policy::profile_recovery::ProfileRecovery::new(
+                        engines,
                     )
+                    .reconcile_repository(&session)
                     .await
                 {
                     tracing::warn!(%error,"workflow profile cleanup remains pending");
@@ -1136,13 +1148,15 @@ impl ExecWorkflowCommand {
             // A cancelled run tears down, in cancelled mode: push, pull
             // request and CI-poll steps are skipped, cleanup steps still run
             // (without `on_failure` remediation). Not when an agent could not
-            // be stopped: it may still be changing the workspace.
+            // be stopped: it may still be changing the workspace. And not when
+            // the run's lease has ended: the session is the next owner's.
             let mut teardown_outcome = crate::engine::workflow::PhaseOutcome::default();
             if cancelled && !teardown_steps.is_empty() && engine.agent_not_stopped() {
                 shared.lock().unwrap().keep_cancel_cleanup();
             }
             if !teardown_steps.is_empty() && !engine.abort_on_failure_triggered() {
-                let should_run = cancelled || teardown_on_failure || workflow_succeeded;
+                let should_run = (cancelled || teardown_on_failure || workflow_succeeded)
+                    && engines.runtime.may_launch().is_ok();
                 if should_run {
                     let base_image = resolve_phase_image(
                         &session,
@@ -1246,7 +1260,7 @@ impl ExecWorkflowCommand {
                             .as_ref()
                             .map_err(|e| EngineError::Other(e.to_string()))?;
                             let factory = super::phase_container::PhaseContainerFactory {
-                                name_prefix: engines.runtime.container_name_prefix(),
+                                engine: engines.runtime.as_ref(),
                                 runtime: &runtime,
                                 frontend: &shared,
                                 agent_engine: &engines.agent_engine,
@@ -2353,7 +2367,7 @@ pub(crate) async fn finish_cancelled_cleanup(
                     .as_ref()
                     .map_err(|e| EngineError::Other(e.to_string()))?;
                 super::phase_container::PhaseContainerFactory {
-                    name_prefix: engines.runtime.container_name_prefix(),
+                    engine: engines.runtime.as_ref(),
                     runtime,
                     frontend: &frontend,
                     agent_engine: &engines.agent_engine,
@@ -2586,6 +2600,7 @@ mod command_secrets_tests {
             "/workflow/value".to_string(),
         )]);
         let spec = PhaseStepContainerSpec {
+            host_access: false,
             private_git: None,
             builtin_launch: None,
             image: "fixture",

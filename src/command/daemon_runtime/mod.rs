@@ -8,10 +8,10 @@ use crate::command::{
     commands::api_server::event_bus::EventBus, dispatch::Engines, error::CommandError,
 };
 use crate::data::{
+    command_cleanups::CommandCleanupStore,
     config::EffectiveConfig,
     daemon_state::*,
     fs::{daemon_paths::DaemonPaths, prerequisite_grants::PrerequisiteGrantStore},
-    workspace_snapshot::SnapshotMethodName,
 };
 use crate::engine::{
     auth::api_keys::ApiKeyStore,
@@ -59,6 +59,8 @@ pub struct DaemonRuntime {
     squad_feature: Arc<SquadFeature>,
     apply_worker: Box<dyn Fn(crate::data::config::daemon::WorkerSettings) + Send + Sync>,
     changes: tokio::sync::Mutex<()>,
+    /// The containers that are not confirmed gone, for as long as the daemon.
+    cleanup_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_done: AtomicBool,
     /// Built on first use by `terminals()` (WI 0141).
     terminals: std::sync::OnceLock<Arc<crate::command::terminals::TerminalOperations>>,
@@ -332,6 +334,10 @@ impl DaemonRuntime {
             );
             let _ = self.guard.release_owned_by(self.pid);
         }
+        let cleanups = self.cleanup_task.lock().unwrap().take();
+        if let Some(cleanups) = cleanups {
+            let _ = cleanups.await;
+        }
         self.exit.cancel();
         self.shutdown_done.store(true, Ordering::Release);
     }
@@ -418,6 +424,8 @@ impl DaemonRuntime {
         }
     }
     pub fn status_snapshot(&self) -> crate::command::daemon_api::core::StatusResponse {
+        let methods = self.engines.git_engine.snapshot_methods();
+        let new = methods.for_new(self.config().daemon().worker.snapshot_method);
         crate::command::daemon_api::core::StatusResponse {
             status: if self.any_feature_enabled() {
                 "ok"
@@ -440,12 +448,20 @@ impl DaemonRuntime {
             uptime_ms: self.core.started_at().elapsed().as_millis() as u64,
             agents: crate::engine::agent::AgentRegistry::list(self.core.env(), None).names(),
             listeners: self.listeners(),
+            cleanups_pending: CommandCleanupStore::new(self.worker.store.clone())
+                .count()
+                .unwrap_or_else(|error| {
+                    tracing::error!(%error, "Failed to count the pending cleanups");
+                    0
+                }),
             snapshots: Some(
                 crate::command::daemon_api::worker_snapshots::SnapshotStatus {
-                    method: self.config().daemon().worker.snapshot_method,
-                    readable: SnapshotMethodName::READABLE.to_vec(),
+                    method: crate::engine::git::snapshot_methods::name_of(new),
+                    readable: methods.readable(),
                 },
             ),
+            // Depends on the caller: `daemon_api::core::status` adds it.
+            host_access: None,
         }
     }
 }

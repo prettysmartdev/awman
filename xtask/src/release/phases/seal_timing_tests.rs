@@ -82,16 +82,18 @@ impl Release {
     }
 
     pub(super) fn run(&self) -> Step {
+        self.run_with(|_| {})
+    }
+
+    pub(super) fn run_with(&self, change: impl FnOnce(&mut Options)) -> Step {
         let root = StateRoot::new(self.dir.path.join("state")).unwrap();
-        run::run(
-            &self.world,
-            &root,
-            &Options {
-                linux_host: Some("build@kvm1".into()),
-                decided_at: Some(self.decided),
-                ..Default::default()
-            },
-        )
+        let mut options = Options {
+            linux_host: Some("build@kvm1".into()),
+            decided_at: Some(self.decided),
+            ..Default::default()
+        };
+        change(&mut options);
+        run::run(&self.world, &root, &options)
     }
 
     /// A later invocation: virtual time has passed since the last one.

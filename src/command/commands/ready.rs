@@ -537,6 +537,7 @@ impl Command for ReadyCommand {
         );
         let options = ReadyEngineOptions {
             agent: agent.clone(),
+            only_agents: Vec::new(),
             refresh: self.flags.refresh.then(|| RefreshAudit {
                 launcher: crate::command::launch::audit::CommandAuditLauncher::shared(
                     self.engines.clone(),

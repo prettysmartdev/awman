@@ -152,12 +152,15 @@ impl SqliteSessionStore {
     }
 
     /// Note `epoch` as the highest one that the session has seen. `false`, and
-    /// nothing noted, if it has seen a higher one.
+    /// nothing noted, if it has seen a higher one, or if it has an owner lease,
+    /// which alone says what its epoch is.
     pub fn raise_snapshot_epoch(&self, session: &str, epoch: u64) -> Result<bool, DataError> {
         self.with_conn(|conn| {
             let raised = conn.execute(
                 "UPDATE sessions SET snapshot_epoch = ?2 \
-                 WHERE id = ?1 AND COALESCE(snapshot_epoch, 0) <= ?2",
+                 WHERE id = ?1 AND COALESCE(snapshot_epoch, 0) <= ?2 \
+                 AND NOT EXISTS (SELECT 1 FROM worker_leases l WHERE l.id = sessions.id \
+                                 AND l.kind = 'owner' AND l.state != 'released')",
                 params![session, epoch as i64],
             )?;
             Ok(raised > 0)

@@ -194,6 +194,22 @@ pub trait ExecWorkflowCommandFrontend:
         prompt: &WorkflowResumePrompt,
     ) -> Result<WorkflowResumeDecision, CommandError>;
 
+    /// This command is a later attempt of one that a restart interrupted
+    /// after its workflow had saved progress. Saved state that shows every
+    /// step finished is then this command's own, and its steps are not run a
+    /// second time.
+    fn continues_interrupted_run(&self) -> bool {
+        false
+    }
+
+    /// This command is a later attempt of one that a restart interrupted, and
+    /// that attempt left the command's own worktree. `--on-existing-worktree`
+    /// was about what was there before the command first ran, so it no longer
+    /// applies: the command goes on in its worktree.
+    fn continues_own_worktree(&self) -> bool {
+        false
+    }
+
     /// The previous run's worktree is on disk but the run cannot be resumed —
     /// `reason` says what is missing or why. Frontends that can block should
     /// state it and wait for the user to acknowledge before a fresh dynamic

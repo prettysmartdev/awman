@@ -14,6 +14,8 @@ use std::time::Duration;
 
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 pub const MAX_NATIVE_SESSIONS: usize = 10_000;
+/// Holds the keyed hashes of each run's redaction set.
+const REDACTION_DIR: &str = "redaction";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileRepository {
@@ -106,7 +108,27 @@ pub struct ProfileOwner {
     /// so a container that no lookup finds may yet be created and started.
     #[serde(default)]
     pub stop_unconfirmed: bool,
+    /// Written just before the runtime is asked to create the container.
+    /// Without it no container of this execution can exist.
+    #[serde(default)]
+    pub launch_attempted: bool,
+    /// The runtime endpoint that ran this execution. Only that endpoint can
+    /// prove its container gone. `None` in records of an older awman, and
+    /// for a runtime that has no endpoint identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_endpoint: Option<String>,
     pub execution_id: ExecutionId,
+    /// The run served a command of the daemon's worker, so its credentials
+    /// came from the daemon that uses this data folder. Only that daemon can
+    /// tell that one of them changed. A foreground run has no such owner: no
+    /// later process is known to have its environment.
+    #[serde(default)]
+    pub worker: bool,
+    /// The fixed Git name and email that the run was given. They are not
+    /// secret, but its output is redacted with them, and a command's own flag
+    /// can have set them: nothing else on this machine knows them then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_identity: Vec<String>,
     pub session_id: String,
     pub command_id: Option<String>,
     pub runtime: String,
@@ -119,6 +141,57 @@ pub struct ProfileOwner {
     pub base_generation: u64,
     pub agent_session: Option<NativeSessionId>,
     pub observed_native_sessions: Vec<NativeSessionId>,
+}
+/// An interrupted run whose history waits for a process that knows every
+/// secret value the run was given, for example the command secrets that only
+/// its caller has. Its private copy and its hashes stay owner-only at
+/// [`ProfileLease::run_dir`] until they are proven, refused or too old.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingHistory {
+    pub execution_id: ExecutionId,
+    pub native_sessions: Vec<NativeSessionId>,
+    pub base_generation: u64,
+    /// When recovery found the run lost.
+    pub since: String,
+    /// See [`ProfileOwner::worker`].
+    #[serde(default)]
+    pub worker: bool,
+    /// See [`ProfileOwner::git_identity`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_identity: Vec<String>,
+    /// The history is published; only its private copy is left to remove.
+    #[serde(default)]
+    pub published: bool,
+    /// See [`ProfileOwner::aw_hooks`]: without them a later publication
+    /// would refuse every aw conversation that has hook state.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub aw_hooks: std::collections::BTreeMap<String, String>,
+}
+/// A conversation that may not be resumed any more, and the stable reason.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefusedNativeSession {
+    pub id: NativeSessionId,
+    pub reason: String,
+    pub execution_id: ExecutionId,
+    pub at: String,
+}
+/// The oldest refusals are dropped beyond this many: such a conversation is
+/// then simply not found, unless an earlier state of it was published.
+const MAX_REFUSED_SESSIONS: usize = 1_000;
+/// The keyed hashes of a run's redaction set: never a value, and never the
+/// key. `check` tells a replaced key from a set that holds nothing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedactionRecord {
+    pub schema: u32,
+    pub execution_id: ExecutionId,
+    pub check: String,
+    pub values: Vec<RedactionRecordValue>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactionRecordValue {
+    pub hash: String,
+    /// The value came with the command and has no source on this machine.
+    pub caller: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileManifest {
@@ -139,6 +212,10 @@ pub struct ProfileManifest {
     pub native_sessions: Vec<NativeSessionRecord>,
     #[serde(default)]
     pub history_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<PendingHistory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RefusedNativeSession>,
 }
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339()
@@ -160,7 +237,38 @@ impl ProfileManifest {
             native_sessions: vec![],
             refused_sessions: Default::default(),
             history_unavailable: None,
+            pending: vec![],
+            refused: vec![],
         }
+    }
+    /// Refuse every conversation in `ids` from now on.
+    pub fn refuse(
+        &mut self,
+        ids: impl IntoIterator<Item = NativeSessionId>,
+        execution_id: &ExecutionId,
+        reason: &str,
+    ) {
+        for id in ids {
+            self.refused.retain(|refused| refused.id != id);
+            self.refused.push(RefusedNativeSession {
+                id,
+                reason: reason.into(),
+                execution_id: execution_id.clone(),
+                at: now(),
+            });
+        }
+        let excess = self.refused.len().saturating_sub(MAX_REFUSED_SESSIONS);
+        self.refused.drain(..excess);
+    }
+    /// Whether a run's private copy still belongs to this profile.
+    fn keeps_run(&self, id: &str) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.execution_id.as_str() == id)
+            || self
+                .pending
+                .iter()
+                .any(|pending| pending.execution_id.as_str() == id)
     }
 }
 #[derive(Debug, Clone)]
@@ -230,7 +338,7 @@ impl ProfileLayout {
                 return Err(DataError::Other("profile was deleted; retry".into()));
             }
         }
-        for child in ["generations", "staging", "runs"] {
+        for child in ["generations", "staging", "runs", REDACTION_DIR] {
             create_private_dir(&self.root.join(child))?;
         }
         // The private chain has been validated and this lease owns the store.
@@ -376,7 +484,46 @@ impl ProfileLease {
         sync_private_dir(&self.layout.root.join("generations"));
         self.write_manifest(next)
     }
+    /// The keyed hashes of a run's redaction set. Beside the run's private
+    /// copy, never inside it: the guest can write there.
+    pub fn redaction_record_path(&self, id: &ExecutionId) -> PathBuf {
+        self.layout
+            .root
+            .join(REDACTION_DIR)
+            .join(format!("{}.json", id.as_str()))
+    }
+    /// The run's hashes; `None` when they are absent or not this run's.
+    pub fn read_redaction_record(
+        &self,
+        id: &ExecutionId,
+    ) -> Result<Option<RedactionRecord>, DataError> {
+        Ok(
+            read_private_json::<RedactionRecord>(&self.redaction_record_path(id))?
+                .filter(|record| record.schema == 1 && &record.execution_id == id),
+        )
+    }
+    /// Remove a run's private copy and its hashes. The copy goes first: hashes
+    /// without a copy prove nothing about anything that is left.
     pub fn remove_run_dir(&self, id: &ExecutionId) -> Result<(), DataError> {
+        self.remove_run_tree(id)?;
+        remove_tree(&self.redaction_record_path(id))
+    }
+    /// Remove what a crash or an older awman left of runs that `m` no longer
+    /// names: an unredacted copy never stays without a record that ends it.
+    pub fn sweep_runs(&self, m: &ProfileManifest) -> Result<(), DataError> {
+        for child in ["runs", REDACTION_DIR] {
+            let dir = self.layout.root.join(child);
+            for entry in std::fs::read_dir(&dir).map_err(|e| DataError::io(&dir, e))? {
+                let entry = entry.map_err(|e| DataError::io(&dir, e))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !m.keeps_run(name.strip_suffix(".json").unwrap_or(&name)) {
+                    remove_tree(&entry.path())?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn remove_run_tree(&self, id: &ExecutionId) -> Result<(), DataError> {
         let runs = self.layout.root.join("runs");
         let live = self.run_dir(id);
         let tombstone = runs.join(format!(".{}.removing", id.as_str()));
@@ -390,7 +537,13 @@ impl ProfileLease {
         }
         remove_tree(&tombstone)
     }
+    /// Remove every generation but `keep` and the ones that a pending history
+    /// is based on.
     pub fn prune_generations(&self, keep: &[u64]) -> Result<(), DataError> {
+        let mut keep = keep.to_vec();
+        if let Some(m) = self.read_manifest()? {
+            keep.extend(m.pending.iter().map(|pending| pending.base_generation));
+        }
         let dir = self.layout.root.join("generations");
         for e in std::fs::read_dir(&dir).map_err(|e| DataError::io(&dir, e))? {
             let p = e.map_err(|e| DataError::io(&dir, e))?.path();
@@ -498,6 +651,65 @@ pub struct ProfileListing {
     pub execution_id: Option<ExecutionId>,
     pub cleanup_reason: Option<String>,
     pub last_publication: Option<ProfilePublication>,
+    /// Interrupted runs whose history waits for its secrets. A count: a
+    /// listing never names a conversation.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub waiting_history_count: usize,
+    #[serde(skip)]
+    pub pending: Vec<PendingHistory>,
+}
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+/// Every profile below the data folder, whichever repository it belongs to,
+/// with its record as it reads now. What cannot be read safely is skipped and
+/// logged, so one damaged store never hides another.
+pub fn every_profile(paths: &DataPaths) -> Vec<(ProfileLayout, ProfileManifest)> {
+    let mut found = vec![];
+    for (key, repo) in children(&paths.repos_dir()) {
+        let boundary = repo.beneath(crate::data::settings_profile::AGENT_PROFILES_DIR);
+        for (agent, agent_dir) in children(&boundary) {
+            for (name, root) in children(&agent_dir) {
+                let (Ok(_), Ok(name)) = (AgentName::new(&agent), SettingsProfileName::parse(&name))
+                else {
+                    continue;
+                };
+                let read = check_existing_chain(&boundary, &root)
+                    .and_then(|()| read_manifest(&root.join("manifest.json")));
+                let manifest = match read {
+                    Ok(Some(manifest)) => manifest,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::warn!(profile = %root.display(), %error, "a settings profile cannot be read");
+                        continue;
+                    }
+                };
+                // The lease validates everything else.
+                if manifest.repository.key == key {
+                    let layout = ProfileLayout {
+                        repository: manifest.repository.clone(),
+                        agent: agent.clone(),
+                        name,
+                        boundary: boundary.clone(),
+                        root,
+                    };
+                    found.push((layout, manifest));
+                }
+            }
+        }
+    }
+    found
+}
+/// The named children of `dir`; none when it is absent or unreadable.
+fn children(dir: &TrustedBase) -> Vec<(String, TrustedBase)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
+    let names = entries.flatten().map(|entry| entry.file_name());
+    names
+        .filter_map(|name| name.into_string().ok())
+        .map(|name| (name.clone(), dir.beneath(name)))
+        .collect()
 }
 pub fn list_profiles(
     paths: &DataPaths,
@@ -545,6 +757,8 @@ pub fn list_profiles(
                 execution_id: None,
                 cleanup_reason: Some("manifest unreadable".into()),
                 last_publication: None,
+                waiting_history_count: 0,
+                pending: vec![],
             };
             if let Ok(Some(m)) = m {
                 if m.schema == 1
@@ -564,6 +778,9 @@ pub fn list_profiles(
                             .unwrap_or_default()
                     });
                     row.last_publication = m.last_publication;
+                    row.waiting_history_count =
+                        m.pending.iter().filter(|run| !run.published).count();
+                    row.pending = m.pending;
                 }
             }
             out.push(row);

@@ -201,7 +201,7 @@ fn sealed_legacy_and_remote_only_seal_are_read_only() {
         }
         assert_eq!(claim(&w), original);
         assert_eq!(w.calls("publish "), 0);
-        assert_eq!(w.calls("dispatch "), 5);
+        assert_eq!(w.ci_and_build_dispatches(), 5);
     }
 }
 

@@ -53,10 +53,13 @@ WORKDIR /workspace
 # can recover from transient curl failures without `curl ... | bash` muddling
 # pipefail semantics. If the installer ever places the launcher elsewhere, we
 # fall back to locating it and symlinking it into $HOME/.local/bin.
+# The installer starts claude once, which writes ~/.claude.json with a machine
+# and user ID. It is removed in the same step so that no image carries an ID
+# that every container made from it would share; claude writes a new one.
 RUN curl -fsSL --retry 5 --retry-delay 2 --retry-max-time 60 \
         https://claude.ai/install.sh -o /tmp/claude-install.sh \
     && bash /tmp/claude-install.sh \
-    && rm -f /tmp/claude-install.sh \
+    && rm -f /tmp/claude-install.sh "$HOME/.claude.json" \
     && if [ ! -e "$HOME/.local/bin/claude" ]; then \
            BIN="$(command -v claude 2>/dev/null || true)"; \
            if [ -z "$BIN" ]; then \

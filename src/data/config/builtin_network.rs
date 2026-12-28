@@ -21,8 +21,9 @@
 //! Guest loopback (`127.0.0.1`, `::1`, `localhost`) is always the guest's own
 //! loopback, never the host's. A host-local service (for example an MCP
 //! server listening on the host's `127.0.0.1:8765`) is reachable only when its
-//! TCP port is listed in `hostPorts`; the guest then dials
-//! [`HOST_ALIAS`]`:<port>` and the host-side stack connects to the host's
+//! TCP port is listed in `network.hostPorts` (or its deprecated spelling
+//! `hostPorts` in this block); the guest then dials [`HOST_NAME`]`:<port>`
+//! (or [`HOST_ALIAS`]) and the host-side stack connects to the host's
 //! loopback on that port. Every other host port stays refused.
 //!
 //! Layering: the global block is the ceiling a repository cannot raise. A
@@ -36,7 +37,10 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
-/// Name a guest dials to reach a host port listed in `hostPorts`.
+use super::host_access::{parse_host_ports, HOST_NAME};
+
+/// The builtin runtime's older name for the host. A guest reaches a port
+/// listed in `hostPorts` with it and with [`HOST_NAME`] alike.
 pub const HOST_ALIAS: &str = "host.builtin.internal";
 
 /// Most entries accepted in `allow` or `hostPorts`; each becomes a policy
@@ -81,7 +85,8 @@ pub struct BuiltinNetworkConfig {
     /// `*.example.com`. IP addresses and CIDRs are refused: name the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow: Option<Vec<String>>,
-    /// Host loopback TCP ports a guest may reach as `HOST_ALIAS:<port>`.
+    /// Host loopback TCP ports a guest may reach: the deprecated spelling of
+    /// `network.hostPorts`. The resolved block carries the winning list here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ports: Option<Vec<u16>>,
     /// Upstream resolvers the host-side DNS forwarder uses, as `IP` or
@@ -122,7 +127,7 @@ impl NetworkAllowEntry {
             None => (false, trimmed),
         };
         let lowered = name.trim_end_matches('.').to_ascii_lowercase();
-        if is_loopback_name(&lowered) || lowered == HOST_ALIAS {
+        if is_loopback_name(&lowered) || lowered == HOST_ALIAS || lowered == HOST_NAME {
             return Err(format!(
                 "{raw:?} names the guest's own loopback or the host alias; use hostPorts to \
                  authorise a host service"
@@ -201,28 +206,11 @@ impl BuiltinNetworkConfig {
                 Some(parsed)
             }
         };
-        let host_ports = match &self.host_ports {
-            None => None,
-            Some(ports) => {
-                if ports.len() > MAX_NETWORK_ENTRIES {
-                    return Err(format!(
-                        "hostPorts has {} entries; at most {MAX_NETWORK_ENTRIES} are supported",
-                        ports.len()
-                    ));
-                }
-                if ports.contains(&0) {
-                    return Err("hostPorts: port 0 is not a valid TCP port".into());
-                }
-                if ports.contains(&53) {
-                    return Err(
-                        "hostPorts: port 53 is reserved for the guest's DNS, which the host-side \
-                         forwarder answers"
-                            .into(),
-                    );
-                }
-                Some(ports.iter().copied().collect::<BTreeSet<_>>())
-            }
-        };
+        let host_ports = self
+            .host_ports
+            .as_deref()
+            .map(parse_host_ports)
+            .transpose()?;
         let nameservers = match &self.nameservers {
             None => None,
             Some(servers) => Some(
@@ -346,8 +334,8 @@ impl BuiltinNetworkConfig {
             Some(requested) => {
                 if let Some(port) = requested.iter().find(|p| !authorised.contains(p)) {
                     return Err(format!(
-                        "repo runtime.builtin.network.hostPorts port {port} is not authorised by the \
-                         global hostPorts"
+                        "repo network.hostPorts port {port} is not authorised by the global \
+                         network.hostPorts"
                     ));
                 }
                 requested.clone()
@@ -356,8 +344,8 @@ impl BuiltinNetworkConfig {
         };
         if mode == NetworkMode::None && !host_ports.is_empty() {
             return Err(
-                "runtime.builtin.network.hostPorts cannot be reached in mode \"none\" (no network device); \
-                 remove hostPorts or choose another mode"
+                "network.hostPorts cannot be reached in runtime.builtin.network.mode \"none\" (no \
+                 network device); remove hostPorts or choose another mode"
                     .into(),
             );
         }

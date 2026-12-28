@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Default)]
 pub struct NativeStream {
     inner: Arc<Mutex<State>>,
+    /// Holds the requested conversation's identity from when it is seen.
+    seen: Arc<tokio::sync::watch::Sender<Option<NativeSessionId>>>,
     pub mismatch: tokio_util::sync::CancellationToken,
 }
 #[derive(Default)]
@@ -44,6 +46,9 @@ impl NativeStream {
             {
                 self.mismatch.cancel();
             }
+            if !self.mismatch.is_cancelled() {
+                self.seen.send_replace(Some(id.clone()));
+            }
             state.identity = Some(id);
         }
         state.complete = o.completed;
@@ -57,6 +62,25 @@ impl NativeStream {
     }
     pub fn identity(&self) -> Option<NativeSessionId> {
         self.inner.lock().unwrap().identity.clone()
+    }
+    /// Resolves with the identity as soon as the provider reports it, so a
+    /// caller can store it while the run lives. Pending forever for a stream
+    /// that never reports one, or that reports another conversation first.
+    pub fn identified(
+        &self,
+    ) -> impl std::future::Future<Output = NativeSessionId> + Send + 'static {
+        let mut seen = self.seen.subscribe();
+        async move {
+            let id = seen
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|id| id.clone());
+            match id {
+                Some(id) => id,
+                None => std::future::pending().await,
+            }
+        }
     }
     /// The provider reported a failed terminal outcome.
     pub fn failed(&self) -> bool {

@@ -55,6 +55,7 @@ impl Fake {
             repo: "o/r".into(),
             checkout: sandbox.work(),
             program,
+            curl: "curl".into(),
             deadlines: Deadlines {
                 api: API,
                 transfer: TRANSFER,
@@ -365,4 +366,50 @@ fn a_helper_that_closed_its_output_does_not_outlive_a_completed_upload() {
         Duration::from_secs(5),
         || f.gone("helper").then_some(()),
     );
+}
+
+/// An image index is verified in the registry with the same signer, source
+/// and hosted-runner rules as a release asset.
+#[test]
+fn an_image_attestation_is_verified_by_digest_with_the_asset_rules() {
+    let f = Fake::new("release::gh::image_attestation");
+    let index = format!("sha256:{}", "a".repeat(64));
+    let commit = "2".repeat(40);
+    f.forge
+        .verify_image_attestation("ghcr.io/o/awman-codex", &index, "images.yml", &commit)
+        .unwrap();
+    let calls = f.calls();
+    let call = calls.last().unwrap().join(" ");
+    for part in [
+        format!("attestation verify oci://ghcr.io/o/awman-codex@{index}"),
+        "--signer-workflow o/r/.github/workflows/images.yml".into(),
+        format!("--source-digest {commit}"),
+        "--deny-self-hosted-runners".into(),
+    ] {
+        assert!(call.contains(&part), "{part}: {call}");
+    }
+}
+
+/// Texts of gh 2.89: the registry did not serve the image, or the trust root
+/// could not be fetched. Only a real verdict condemns the image.
+#[test]
+fn an_attestation_that_cannot_be_looked_up_is_not_an_invalid_one() {
+    let f = Fake::new("release::gh::image_attestation");
+    let verify = || {
+        f.forge
+            .verify_image_attestation("ghcr.io/o/i", "sha256:ab", "images.yml", "c")
+    };
+    for text in [
+        "failed to fetch remote image: Get https://ghcr.io/v2/: dial tcp: i/o timeout",
+        "failed to fetch remote image: unexpected status code 503 Service Unavailable",
+        "the provided token was denied access to the requested resource",
+        "error creating Sigstore verifier: no valid Sigstore verifiers could be initialized",
+    ] {
+        f.api(&format!("echo '{text}' >&2; exit 1"));
+        assert_eq!(verify().unwrap_err().code, "network", "{text}");
+    }
+    f.api("echo 'Error: verifying with issuer \"sigstore.dev\"' >&2; exit 1");
+    assert_eq!(verify().unwrap_err().code, "attestation-invalid");
+    f.api("echo '[]'");
+    verify().unwrap();
 }

@@ -21,6 +21,7 @@ use crate::command::{
     daemon_runtime::features::worker::{live_daemon_settings, WorkerShared},
 };
 use crate::data::{
+    command_cleanups::CommandCleanupStore,
     config::{daemon::WorkerSettings, work_servers::ClaimMode},
     wire::{List, ListQuery},
     worker::{
@@ -148,9 +149,8 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
             images::budgets(&self.settings()),
         )
     }
-    /// Join after the feature task stops: recovery's drop guard may schedule
-    /// cleanup even when that task is cancelled. Blocking cleanup cannot be
-    /// aborted and must release private state before shutdown completes.
+    /// Join after the feature task stops. Blocking cleanup cannot be aborted
+    /// and must release private state before shutdown completes.
     pub(crate) async fn finish_recovery_cleanup(&self) {
         let tasks = std::mem::take(&mut *self.recovery_cleanups.lock().unwrap());
         for task in tasks {
@@ -485,7 +485,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
                             .values()
                             .filter(|a| &a.server == name)
                         {
-                            active.control.fence();
+                            active.control.fence_revoked();
                         }
                     }
                 }
@@ -493,76 +493,96 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
         }
         Ok(())
     }
-    /// Recovery precedes the push pool's generic stale-row recovery. A pull
-    /// row must never be re-queued and executed without its original lease.
-    pub async fn recover(&self) -> Result<(), WorkerError> {
-        struct Cleanup<'a, F: ApiCommandFrontendFactory + 'static>(&'a PullController<F>);
-        impl<F: ApiCommandFrontendFactory + 'static> Drop for Cleanup<'_, F> {
-            fn drop(&mut self) {
-                let cleanup = self.0.cleanup_images();
-                self.0.recovery_cleanups.lock().unwrap().push(cleanup);
+    /// The leases that no process owns any more. Their commands have been ended
+    /// by `RestartRecovery`; here only the servers are still to be told.
+    fn ownerless_leases(&self) -> Result<Vec<(LeaseRecord, std::fs::File)>, WorkerError> {
+        let mut ownerless = Vec::new();
+        for record in self.leases.active()? {
+            let root = self.data_paths().root().to_path_buf();
+            if let Some(owner) = crate::data::worker::paths::try_lease_owner(&root, &record.id)? {
+                ownerless.push((record, owner));
             }
         }
-        let _cleanup = Cleanup(self);
-        // A feature restart first drains tasks from its prior generation;
-        // persisted recovery must not race a still-running lease owner.
-        self.stop_now().await;
-        self.refresh_servers().await?;
-        for mut record in self.leases.active()? {
-            let Some(_owner) =
-                crate::data::worker::paths::try_lease_owner(self.data_paths().root(), &record.id)?
-            else {
-                continue;
-            };
-            if let Some(job) = &record.job_id {
-                crate::command::commands::api_server::owned_runtime::stop_command_containers(
-                    self.shared.engines.runtime.clone(),
-                    job,
-                )
-                .await
-                .map_err(|e| WorkerError::Upstream(e.to_string()))?;
-                self.shared.store.complete_command(
-                    job,
-                    crate::data::command_status::CommandStatus::Cancelled,
-                    Some(130),
-                    None,
-                )?;
-            }
-            let session = self
-                .servers
-                .read()
-                .unwrap()
-                .get(&record.server)
-                .map(|entry| entry.session.clone());
-            record.state = LeaseState::Lost;
-            if record.expires_at > Utc::now() {
-                if let Some(session) = session {
-                    let reference = LeaseRef {
-                        server_lease_id: record.server_lease_id.clone(),
-                        epoch: record.epoch,
-                    };
-                    let recovery = runner::restart_release(&record);
-                    if session.release(&reference, &recovery).await.is_ok() {
-                        record.state = LeaseState::Released;
-                        record.release = Some(LeaseRelease {
-                            reason: recovery.reason,
-                            message: recovery.message,
-                        });
-                    }
+        Ok(ownerless)
+    }
+    /// Whether the server heard of it or not, the lease has ended here.
+    async fn release_ownerless(&self, mut record: LeaseRecord) -> Result<(), WorkerError> {
+        let session = self
+            .servers
+            .read()
+            .unwrap()
+            .get(&record.server)
+            .map(|entry| entry.session.clone());
+        record.state = LeaseState::Lost;
+        if record.expires_at > Utc::now() {
+            if let Some(session) = session {
+                let reference = LeaseRef {
+                    server_lease_id: record.server_lease_id.clone(),
+                    epoch: record.epoch,
+                };
+                let mut recovery = runner::restart_release(&record);
+                if self.cleanup_of(&record)?.is_some() {
+                    let message = recovery.message.get_or_insert_default();
+                    message.push_str("; the job's containers are not confirmed gone yet");
+                }
+                if session.release(&reference, &recovery).await.is_ok() {
+                    record.state = LeaseState::Released;
+                    record.release = Some(LeaseRelease {
+                        reason: recovery.reason,
+                        message: recovery.message,
+                    });
                 }
             }
-            record.ended_at = Some(Utc::now());
-            self.leases.update(&record)?;
+        }
+        record.ended_at = Some(Utc::now());
+        self.leases.update(&record)?;
+        Ok(())
+    }
+    fn cleanup_of(
+        &self,
+        record: &LeaseRecord,
+    ) -> Result<Option<crate::data::command_cleanups::CommandCleanup>, WorkerError> {
+        let job = record
+            .job_id
+            .as_deref()
+            .and_then(|job| crate::data::ids::CommandId::parse(job).ok());
+        Ok(match job {
+            Some(job) => CommandCleanupStore::new(self.shared.store.clone()).get(&job)?,
+            None => None,
+        })
+    }
+    /// Delete what ended leases left. A container that is not confirmed gone
+    /// keeps its lease's files until the next start.
+    fn remove_orphans(&self) -> Result<(), WorkerError> {
+        let mut kept = Vec::new();
+        for row in CommandCleanupStore::new(self.shared.store.clone()).list()? {
+            if let Some(lease) = self.leases.for_job(row.command_id.as_str())? {
+                kept.push(lease.id);
+            }
         }
         let root = crate::data::worker::paths::work_root(&self.data_paths(), &self.settings());
-        crate::engine::worker::lease_workspace::remove_orphaned_lease_dirs(&root, &[]);
+        crate::engine::worker::lease_workspace::remove_orphaned_lease_dirs(&root, &kept);
         if let Ok(resolver) =
             crate::data::fs::context_dirs::ContextDirResolver::from_env(self.shared.sessions.env())
         {
-            lease_context::remove_orphans(&resolver, &[]);
+            lease_context::remove_orphans(&resolver, &kept);
         }
-        self.cleanup_retired()?;
         Ok(())
+    }
+    /// What a start still owes for earlier leases, once the servers are
+    /// registered. Nothing here keeps the worker from starting.
+    async fn finish_earlier_leases(&self, ownerless: Vec<(LeaseRecord, std::fs::File)>) {
+        for (record, _owner) in ownerless {
+            let id = record.id.clone();
+            if let Err(error) = self.release_ownerless(record).await {
+                tracing::warn!(%error, lease = %id, "an earlier lease could not be ended");
+            }
+        }
+        if let Err(error) = self.remove_orphans() {
+            tracing::warn!(%error, "files of earlier leases were not deleted");
+        }
+        let cleanup = self.cleanup_images();
+        self.recovery_cleanups.lock().unwrap().push(cleanup);
     }
     fn cleanup_retired(&self) -> Result<(), WorkerError> {
         let links = LinkStore::new(&self.data_paths());
@@ -582,7 +602,10 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
         // A child token: a `shutdown` release stops claiming without
         // cancelling the whole worker feature (push included).
         *self.claim_stop.lock().unwrap() = stop.child_token();
-        self.accepting.store(true, Ordering::SeqCst);
+        let mut ownerless = Some(
+            self.ownerless_leases()
+                .map_err(|error| crate::engine::error::EngineError::Other(error.to_string()))?,
+        );
         self.shutting_down.store(false, Ordering::SeqCst);
         *self.drain_until.lock().unwrap() = None;
         self.registered_once.store(false, Ordering::SeqCst);
@@ -591,6 +614,10 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
             self.resume_after_drain(&stop);
             if let Err(error) = self.refresh_servers().await {
                 tracing::warn!(%error, "work server registration failed");
+            }
+            if let Some(ownerless) = ownerless.take() {
+                tokio::select! { biased; _ = stop.cancelled() => break, _ = self.finish_earlier_leases(ownerless) => {} }
+                self.accepting.store(true, Ordering::SeqCst);
             }
             self.registered_once.store(true, Ordering::SeqCst);
             if let Err(error) = self.cleanup_retired() {

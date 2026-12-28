@@ -29,6 +29,9 @@ pub const STATUS_SUPPORT_INSUFFICIENT: &str = "status_support_insufficient";
 pub const NATIVE_CAPABILITY_UNAVAILABLE: &str = "native_capability_unavailable";
 /// `--agent-session` names no exact saved conversation in the profile.
 pub const NATIVE_SESSION_NOT_FOUND: &str = "native_session_not_found";
+/// The interrupted run behind `--agent-session` cannot be proven free of
+/// secrets: a credential it used changed or is missing.
+pub const CREDENTIALS_CHANGED: &str = "credentials_changed";
 /// Another writer holds the profile, or it is still closing.
 pub const SETTINGS_PROFILE_BUSY: &str = "settings_profile_busy";
 /// The execution cannot accept the operation in its current state.
@@ -65,6 +68,7 @@ pub const ALL: &[&str] = &[
     STATUS_SUPPORT_INSUFFICIENT,
     NATIVE_CAPABILITY_UNAVAILABLE,
     NATIVE_SESSION_NOT_FOUND,
+    CREDENTIALS_CHANGED,
     SETTINGS_PROFILE_BUSY,
     AGENT_NOT_READY,
     STALE_EXECUTION,
@@ -95,7 +99,7 @@ mod tests {
                 "{code}"
             );
         }
-        assert_eq!(ALL.len(), 19);
+        assert_eq!(ALL.len(), 20);
         // Reused, not redefined.
         assert!(!seen.contains(crate::data::fs::api_db::failure_codes::CREDENTIALS_LOST));
         for reused in [

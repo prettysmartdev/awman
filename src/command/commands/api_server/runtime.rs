@@ -10,13 +10,14 @@ use std::time::Instant;
 
 use super::cancel::{CommandCanceller, TokenRegistry};
 use super::event_bus::EventBus;
-use super::owned_runtime::stop_command_containers;
 
 use super::WorkerConfig;
 use crate::command::daemon_api::session_snapshots::SessionSnapshotWork;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
+use crate::command::recovery::RestartRecovery;
 use crate::data::api_lifecycle_store::CommandLifecycleStore;
+use crate::data::command_cleanups::CommandCleanupStore;
 use crate::data::command_status::CommandStatus;
 use crate::data::fs::api_db::{CommandRecord, LabelOwner, SqliteSessionStore};
 use crate::data::fs::api_labels::Labels;
@@ -177,6 +178,8 @@ pub struct WorkerServices {
     /// Tokens of running commands, keyed by command id; registered by the
     /// worker that claimed each one.
     pub command_cancels: Arc<TokenRegistry>,
+    /// What a start does with the commands that were running.
+    pub recovery: Arc<RestartRecovery>,
     /// Tokens of in-progress session setups, keyed by session id; registered
     /// by the Layer 2 session lifecycle service.
     pub setup_cancels: Arc<TokenRegistry>,
@@ -385,86 +388,18 @@ impl WorkerServices {
             }
         }
 
-        // A completion recorded before the restart is what happened, so it goes
-        // first: a cancel accepted after it cannot change the published outcome,
-        // and the stale recovery below must not run the command a second time.
-        super::queue_worker::finalize_completed_from_sidecars(&store, &paths)
-            .map_err(CommandError::Data)?;
-        // WI 0070: started automation executions are finalized, never requeued.
-        super::queue_worker::recover_automation_executions(&store, &paths)
-            .map_err(CommandError::Data)?;
-
-        // A command that was asked to cancel before the restart is finalised
-        // as `cancelled` here, so the stale recovery below (which requeues
-        // every `running` row) never brings it back.
-        match lifecycle_store.finalize_interrupted_cancellations(&chrono::Utc::now().to_rfc3339()) {
-            Ok(cancelled) => {
-                for id in &cancelled {
-                    if let Err(error) =
-                        super::queue_worker::finalize_unowned_command(&store, &paths, id.as_str())
-                    {
-                        tracing::warn!(%error, %id, "Failed to publish recovered cancellation");
-                    }
-                }
-                if !cancelled.is_empty() {
-                    tracing::info!(
-                        count = cancelled.len(),
-                        "Finalised commands cancelled before the restart"
-                    );
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "Failed to finalise interrupted cancellations");
-                return Err(CommandError::Data(error));
-            }
-        };
-
-        // Stale command recovery: at startup, every command still in `running`
-        // is unequivocally stale — the worker that owned it died with the
-        // previous server process. Use a zero-second threshold so we recover all
-        // of them immediately rather than leaving recently-started ones stuck.
-        let recovered = match store.recover_stale_commands(0) {
-            Ok(recovered) => {
-                if !recovered.is_empty() {
-                    tracing::info!(
-                        count = recovered.len(),
-                        "Recovered stale running commands back to queued"
-                    );
-                }
-                recovered
-            }
-            Err(error) => {
-                tracing::warn!(%error, "Failed to recover stale commands");
-                Vec::new()
-            }
-        };
-
-        // Containers survive the daemon. Complete each interrupted
-        // cancellation by stopping what its command launched (and stop a
-        // requeued command's old containers before it runs again); every
-        // container is named after its command, so no other agent is hit.
-        let cancelled = lifecycle_store
-            .cancelled_command_ids()
-            .map_err(CommandError::Data)?;
-        for command_id in cancelled
-            .iter()
-            .map(|id| id.as_str())
-            .chain(recovered.iter().map(String::as_str))
-        {
-            match stop_command_containers(engines.runtime.clone(), command_id).await {
-                Ok(0) => {}
-                Ok(count) => {
-                    tracing::info!(
-                        command_id,
-                        count,
-                        "Stopped containers left by the previous daemon"
-                    )
-                }
-                Err(error) => {
-                    return Err(CommandError::from(error));
-                }
-            }
-        }
+        let command_cancels = Arc::new(TokenRegistry::new());
+        let recovery = Arc::new(
+            RestartRecovery::new(
+                store.clone(),
+                lifecycle_store.clone(),
+                paths.clone(),
+                engines.clone(),
+                command_cancels.clone(),
+            )
+            .map_err(CommandError::Data)?,
+        );
+        recovery.recover().map_err(CommandError::Data)?;
 
         reconcile_runs(&store, &lifecycle_store, &paths, &engines, &sessions);
         finish_drained_closes(&store, &paths, &engines, &sessions);
@@ -494,7 +429,8 @@ impl WorkerServices {
             bind_ip: config.bind_ip,
             port: config.port,
             lifecycle_store,
-            command_cancels: Arc::new(TokenRegistry::new()),
+            command_cancels,
+            recovery,
             setup_cancels: Arc::new(TokenRegistry::new()),
         })
     }
@@ -810,7 +746,60 @@ impl ApiSessionLifecycle {
         Ok(())
     }
 
+    /// What follows the end of a command: finish closing a draining session,
+    /// and close a `/v1/worker/runs` session asked to `close_on_finish` once
+    /// its command is terminal, `done`, `error` and `cancelled` alike. Both go
+    /// through [`Self::close`], so a remote clone is deleted exactly as
+    /// `DELETE /v1/worker/sessions/{id}` would.
+    pub async fn after_command(
+        &self,
+        lifecycle: &CommandLifecycleStore,
+        session_id: &str,
+        command: &crate::data::ids::CommandId,
+    ) -> Result<(), CommandError> {
+        let closing = self
+            .store
+            .get_session(session_id)?
+            .is_some_and(|session| session.status == SessionStatus::Closing);
+        // One that a restart queued again still has to run.
+        let waiting = has_command(&self.store, session_id, CommandStatus::Queued)?;
+        let run_finished = match lifecycle.run_for_command(command)? {
+            Some(run) if run.close_on_finish => self
+                .store
+                .get_command(command.as_str())?
+                .is_some_and(|command| !command.status.is_claimable()),
+            _ => false,
+        };
+        if (closing && !waiting) || run_finished {
+            self.close(session_id).await?;
+        }
+        Ok(())
+    }
+
+    /// awman's own close of a session whose work has ended.
     pub async fn close(&self, session_id: &str) -> Result<CloseOutcome, CommandError> {
+        self.close_when(session_id, |store| {
+            store.update_session_status(session_id, SessionStatus::Closing)
+        })
+        .await
+    }
+
+    /// A user's close, with the `epoch` of the owner lease that they hold. It
+    /// is checked together with the first write.
+    pub async fn close_for(
+        &self,
+        session_id: &str,
+        epoch: Option<u64>,
+    ) -> Result<CloseOutcome, CommandError> {
+        self.close_when(session_id, |store| store.begin_close(session_id, epoch))
+            .await
+    }
+
+    async fn close_when(
+        &self,
+        session_id: &str,
+        begin: impl FnOnce(&SqliteSessionStore) -> Result<bool, crate::data::error::DataError>,
+    ) -> Result<CloseOutcome, CommandError> {
         let session = match self.store.get_session(session_id)? {
             None => return Ok(CloseOutcome::NotFound),
             Some(session) if session.status == SessionStatus::Closed => {
@@ -833,8 +822,13 @@ impl ApiSessionLifecycle {
 
         // Step 1: mark closing before cancelling queued work, closing the
         // command-admission gate before a racing POST can enqueue another job.
-        self.store
-            .update_session_status(session_id, SessionStatus::Closing)?;
+        let begun = begin(&self.store).map_err(|error| match error {
+            crate::data::error::DataError::SessionLease(refusal) => refusal.into(),
+            error => CommandError::Data(error),
+        })?;
+        if !begun {
+            return Ok(CloseOutcome::Closed);
+        }
         // Step 2: cancel any queued jobs that entered before the gate closed.
         let cancelled = self.store.cancel_queued_for_session(session_id)?;
         // Cancelled before a worker owned them: their secrets go now.
@@ -851,8 +845,8 @@ impl ApiSessionLifecycle {
                 cancelled,
             });
         }
-        // Recovery owns the clone until cancelled teardown has finished,
-        // even though its command remains terminal and is never requeued.
+        // The clone stays until every container that could use it is gone and
+        // the teardown of a cancelled command has finished.
         if let Some(command_id) = self.pending_cleanup_command(session_id)? {
             return Ok(CloseOutcome::Draining {
                 running_command_id: command_id,
@@ -864,7 +858,13 @@ impl ApiSessionLifecycle {
         Ok(CloseOutcome::Closed)
     }
 
+    /// A command that ended, but whose containers are not confirmed gone or
+    /// whose teardown is still to come.
     fn pending_cleanup_command(&self, session_id: &str) -> Result<Option<String>, CommandError> {
+        let cleanups = CommandCleanupStore::new(self.store.clone());
+        if let Some(command) = cleanups.of_session(session_id)? {
+            return Ok(Some(command.to_string()));
+        }
         let rows =
             self.store
                 .list_commands_filtered(&crate::data::fs::api_db::CommandListFilter {
@@ -1071,7 +1071,7 @@ pub fn run_setup_error_result(setup_error: Option<&serde_json::Value>) -> String
 /// closed the way `ApiSessionLifecycle::close` finishes a close (remote clone
 /// deleted). Repeatable: every step is conditional on the current rows.
 fn reconcile_runs(
-    store: &SqliteSessionStore,
+    store: &Arc<SqliteSessionStore>,
     lifecycle_store: &CommandLifecycleStore,
     paths: &ApiPaths,
     engines: &Engines,
@@ -1130,6 +1130,14 @@ fn reconcile_runs(
             continue;
         }
         if !(run.close_on_finish && terminal) {
+            continue;
+        }
+        // Its last container may still use the clone. The session is closed
+        // once that is confirmed gone.
+        if !matches!(
+            CommandCleanupStore::new(store.clone()).of_session(run.session_id.as_str()),
+            Ok(None)
+        ) {
             continue;
         }
         close_finished_session(&session, store, engines, sessions);

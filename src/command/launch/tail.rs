@@ -8,7 +8,10 @@
 
 use crate::command::automation::controller::FinishedExecution;
 use crate::command::automation::launch::Exit;
-use crate::command::commands::launch_policy::settings_profile::{self, ProfileSession};
+use crate::command::commands::launch_policy::{
+    profile_recovery,
+    settings_profile::{self, ProfileSession},
+};
 use crate::command::commands::session_worktree::{report_kept_session_worktree, SessionWorktree};
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
@@ -18,7 +21,7 @@ use crate::data::fs::agent_profiles::{PublicationStatus, TurnStateAtExit};
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::project::lease::ProjectUseLease;
 use crate::data::session::AgentName;
-use crate::data::settings_profile::SettingsProfileName;
+use crate::data::settings_profile::{NativeSessionId, SettingsProfileName};
 use crate::engine::agent_output::native_observation::NativeStream;
 
 use super::{SessionLaunch, SessionLaunchFrontend, SessionLaunchOutcome};
@@ -116,6 +119,15 @@ impl LaunchTail {
         )
     }
 
+    /// Keep the native session identity in the profile's record from when it
+    /// is seen, so a crash after it cannot lose which conversation ran.
+    pub fn observe_identity(&mut self, id: &NativeSessionId) -> Result<(), CommandError> {
+        match self.profile.as_mut() {
+            Some(profile) => profile.observe_native_session(id.clone()),
+            None => Ok(()),
+        }
+    }
+
     /// Marks the prelaunch worktrees as owned by a started container.
     pub fn launch_marker(&self) -> LaunchMarker {
         self.prelaunch
@@ -128,12 +140,26 @@ impl LaunchTail {
     pub fn bind_instance(
         &mut self,
         instance: &dyn crate::engine::agent_runtime::AgentInstance,
+        engines: &Engines,
+        session: &crate::data::session::Session,
+        git_identity: &[(String, String)],
     ) -> Result<(), CommandError> {
         if let Some(profile) = self.profile.as_mut() {
-            profile.bind_redaction(instance.output_redaction())?;
+            profile.bind_git_identity(git_identity)?;
+            let caller = profile_recovery::caller_values(engines, session);
+            profile.bind_run_redaction(instance.output_redaction(), &caller)?;
             profile.bind_resource(&instance.handle_preview().name)?;
         }
         Ok(())
+    }
+
+    /// The runtime is asked for the container next: keep that first, so that
+    /// recovery looks for a container that a crash leaves behind.
+    pub fn launch_attempted(&mut self) -> Result<(), CommandError> {
+        match self.profile.as_mut() {
+            Some(profile) => profile.launch_attempted(),
+            None => Ok(()),
+        }
     }
 
     pub async fn finish(

@@ -41,7 +41,8 @@ mod run;
 mod tail;
 
 pub(crate) use build::{
-    build_agent, build_agent_checked, build_agent_gated, BufferedLaunchReports, BuildRequest,
+    build_agent, build_agent_checked, build_agent_gated, build_workflow_agent,
+    BufferedLaunchReports, BuildRequest,
 };
 pub use build::{ContainerIdentity, LaunchReportFrontend, LaunchReports};
 pub use flags::SessionLaunchFlags;
@@ -360,7 +361,7 @@ async fn start(
     // Cancelled while the build ran: the build was not interrupted (its
     // result was owned here until it settled); nothing starts.
     let instance = gated(gate, &intent.label(), frontend)?;
-    tail.bind_instance(instance.as_ref())?;
+    tail.bind_instance(instance.as_ref(), engines, &session, &run_opts.grant_env)?;
     frontend.write_message(launching_message(engines));
     Ok(Started {
         instance,

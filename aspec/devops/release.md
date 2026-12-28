@@ -7,11 +7,12 @@ make release                        # Linux host from the saved Git value
 make release LINUX_HOST=user@host   # Linux host named on this invocation
 ```
 
-It starts the hosted CI gate and the four asset builds together, runs the
-four required native checks on exact attested bytes (two on this Mac, two on
-the Linux host), seals one draft release, asks once for confirmation, then
-lands the release commit on `main`, tags it, publishes the draft and verifies
-the public bytes anonymously. The inventory is the same for every attempt:
+It starts the hosted CI gate, the four asset builds and the build of the default
+agent images together, runs the four required native checks on exact attested
+bytes (two on this Mac, two on the Linux host), seals one draft release, asks
+once for confirmation, then lands the release commit on `main`, tags it, tags
+the images, publishes the draft and verifies the public bytes and images
+anonymously. The inventory is the same for every attempt:
 `LINUX_HOST` and the saved value only name the Linux destination, and neither
 adds or removes a check. After any stop, the recovery is the same command
 again, with the same `LINUX_HOST` and `DECIDED_AT` if the attempt was started
@@ -37,6 +38,11 @@ were taken and what remains unmeasured are recorded in
   build-provenance attestation naming `release.yml` and R. The same bytes are
   smoke-tested on their hosted OS, uploaded to the draft, re-read before
   publication and downloaded anonymously afterwards.
+- Every image that `ci/agent-images.toml` publishes is built once at R for
+  `linux/amd64` and `linux/arm64`, tested on both, pushed **by digest without a
+  tag**, attested and sealed. Only after the Git tag exists does its
+  `vX.Y.Z` tag point at the sealed digest. See
+  [Default agent images](#default-agent-images).
 - Exactly four checks run on real hosts, all required, with no waiver flag and
   no selection: the signed offline boot plus persisted-state upgrade of the
   macOS asset and the Apple Containers smoke on the Mac, and the offline KVM
@@ -45,15 +51,16 @@ were taken and what remains unmeasured are recorded in
   sealing. A blocked check never falls back to another runtime or another host,
   and a later invocation never drops or adds a check.
 - Publication evidence is **sealed** before confirmation: `SHA256SUMS`,
-  `release-evidence.json` and `seal.json` freeze every asset digest, the CI run,
-  the native results, the commit, tree and plan. The confirmation, the tag
+  `release-evidence.json` and `seal.json` freeze every asset digest, every image
+  digest, the CI run, the native results, the commit, tree and plan. The confirmation, the tag
   message and the published release all name the same seal digest.
 - R is validated first and landed unchanged: fast-forward when `main` has not
   moved, otherwise a server-side merge commit. There is no squash, so the tag
   points at exactly the commit whose bytes were built and booted. Unrelated
   movement of `main` is tolerated; a merge conflict or a change to the
   publication policy blocks with a named reason.
-- A published tag and published assets are never moved, replaced or deleted. A
+- A published tag, published assets and the `vX.Y.Z` tag of an image are never
+  moved, replaced or deleted. A
   bad release is superseded by a new version.
 - Nothing runs an agent on a host. The boot, Apple Containers and Docker checks
   run a synthetic agent only inside a guest or container started by the exact
@@ -103,9 +110,13 @@ Tenet 4, not missing infrastructure treated as success.
   (`publication-policy-denied`). The login must also be able to read the
   branch rules and tag rulesets: unreadable or hidden rule data is
   `publication-policy-unknown`, never treated as unrestricted.
-- `origin` is the canonical repository. `release.yml` and the current `ci.yml`
-  are active on the default branch. This is one-time rollout work, not a
-  per-release step.
+- `origin` is the canonical repository. `release.yml`, `images.yml`,
+  `images-tag.yml` and the current `ci.yml` are active on the default branch.
+  This is one-time rollout work, not a per-release step.
+- Every image package exists on `ghcr.io`, is public and has at least one tagged
+  version ([one-time setup](#one-time-package-setup)). Preflight reads each one
+  without a login (`github.image-packages`) and stops with
+  `image-package-unavailable` otherwise.
 - The reviewed fixture pins in `ci/gates.toml` are published, including the
   architecture-specific amd64 guest fixture. A pin still marked pending blocks
   with `pin-pending`; nothing substitutes a locally built fixture. A maintainer
@@ -248,7 +259,7 @@ not touched, and publication or verification of sealed checks needs no finished
 native host. Source, version and ref admission comes first and is unchanged; the
 exercised admission completes before a new claim, source push or dispatch, and
 its report digest is kept in the journal. Command bounds are unchanged (tools
-and services 20 s, GitHub 120 s, host supervisor 60 s, SSH connect 8 s, pinned
+and services 20 s, GitHub and the anonymous image package reads 120 s each, host supervisor 60 s, SSH connect 8 s, pinned
 download 900 s per input) and the exercise budgets are
 those listed above. The advisory `github.runner-capacity` read is bounded to 30 s
 in total; it never blocks, is never readiness or exact CI evidence, and a failure
@@ -450,8 +461,12 @@ used as the socket root.
 ```sh
 make release [VERSION=vX.Y.Z] [LINUX_HOST=user@host] [YES=1] \
              [SUPERSEDE=1] [TAKEOVER=<owner-id>] [REHEARSE=1] \
-             [DECIDED_AT=<RFC 3339 time>] [REHEARSAL_REPO=<owner/repo>]
+             [DECIDED_AT=<RFC 3339 time>] [REHEARSAL_REPO=<owner/repo>] \
+             [WITHOUT_IMAGES=<image>,...]
 ```
+
+`WITHOUT_IMAGES` is for one case only: an image that failed in this attempt; see
+[Releasing without an image](#releasing-without-an-image).
 
 `DECIDED_AT` records the release decision, taken before version, notes and
 documentation preparation, for example `DECIDED_AT=2026-12-01T09:00:00Z`. The
@@ -494,19 +509,132 @@ an hour.
 
 | Phase | What happens |
 |---|---|
-| preflight | Admit the checkout (branch, clean, version, notes, no existing tag or release, base ancestry), then the shared [exercised admission](#admission-scope) of the unfinished obligations: tools, GitHub capabilities, workflows, both hosts, Apple Containers, Docker, pins and the minimal exercises (Apple lifecycle and KVM access). Cached readiness may serve a still-valid exercise. |
+| preflight | Admit the checkout (branch, clean, version, notes, no existing Git tag, release or image version tag, base ancestry), then the shared [exercised admission](#admission-scope) of the unfinished obligations: tools, GitHub capabilities, workflows, the public image packages, both hosts, Apple Containers, Docker, pins and the minimal exercises (Apple lifecycle and KVM access). Cached readiness may serve a still-valid exercise. |
 | pin | Pin R, its tree, the release plan bytes, policy digest and Linux destination, then create the remote ownership claim. |
 | push | Push R to `release/vX.Y.Z`, never forced. |
-| dispatch | Start the CI `release` gate (or reuse authenticated passing evidence for exactly R) and the four asset builds, each with a durable idempotency key. |
-| collect | Verify CI evidence; per asset verify the attested bytes, the build record and the native kit. One automatic rerun of a classified infrastructure failure per item: a lost runner, or a failed step that the workflow at R defines as transport (checkout, toolchain setup, artifact upload/download, attestation); any other failed step is a product failure. Native checks start as soon as their inputs verify. |
+| dispatch | Start the CI `release` gate (or reuse authenticated passing evidence for exactly R), the four asset builds and one `images.yml` run at R, each with a durable idempotency key. |
+| collect | Verify CI evidence; per asset verify the attested bytes, the build record and the native kit; per image verify the attested record, then read the pushed digest without a login and verify its attestation with the operator's `gh` login. One automatic rerun of a classified infrastructure failure per item: a lost runner, or a failed step that the workflow at R defines as transport (checkout, toolchain setup, artifact upload/download, attestation, and for images the builder setup, the download of the SBOM tool, the registry login and the push by digest); any other failed step is a product failure. In the image run, a job that needs a failed job is not judged: it fails because of the first one. Native checks start as soon as their inputs verify. |
 | native | Finish the four native checks and verify their raw results. |
-| seal | Re-authenticate the retained hosted evidence (verified CI record, every `build.json` and asset digest; missing files are recovered from the pinned run and artifact IDs, never rebuilt), and the native results, then create or adopt the owned draft, upload and reconcile the assets, write the seal. |
-| confirm | Print the summary and ask for `y`. `YES=1` answers it. |
+| seal | Re-authenticate the retained hosted evidence (verified CI record, every `build.json` and asset digest, every image record; missing files are recovered from the pinned run and artifact IDs, never rebuilt), and the native results, then create or adopt the owned draft, upload and reconcile the assets, write the seal. |
+| confirm | Require a passed [dry run](#default-agent-images) of `images-tag.yml` on this seal, then print the summary and ask for `y`. `YES=1` answers it. |
 | land | Fast-forward or server-side merge R into `main`. |
-| tag | Create the annotated tag `vX.Y.Z` at R carrying the seal digest. |
+| tag | Create the annotated tag `vX.Y.Z` at R carrying the seal digest, then dispatch `images-tag.yml` at that tag, which points each image's `vX.Y.Z` tag at its sealed digest, and read every tag back anonymously. |
 | publish | Turn the draft into the latest release. |
-| verify | Download every asset anonymously, compare to the seal, `SHA256SUMS` and attestations, write the receipt. |
+| verify | Download every asset anonymously, compare to the seal, `SHA256SUMS` and attestations; read every image's version tag anonymously, compare it to the seal and verify its attestation; write the receipt. |
 | cleanup | Remove kits, the controller checkout and verification copies. |
+
+### Default agent images
+
+`ci/agent-images.toml` lists the images. The release handles all of them or
+stops. The operator may then leave out a failed agent image by name; see
+[Releasing without an image](#releasing-without-an-image).
+
+1. *Build* (`dispatch`, `collect`): one `images.yml` run in `release` mode at R
+   builds, tests, pushes by digest and attests every image. Its
+   `image-record-<name>` artifact is evidence only after the release command has
+   checked its identity, commit, version, mode, platforms and digests, and that
+   `images.yml` at R attested it. Nothing is tagged.
+2. *Seal*: `seal.json` lists each image (name, repository, index digest,
+   per-platform digests, agent, agent version, whether it was pushed), and
+   `release-evidence.json` keeps the records. The 14-day evidence limit applies.
+3. *Dry run* (start of `confirm`): `images-tag.yml` at R with `dry_run` does
+   everything except the tagging, on this seal: it reads `seal.json` from the
+   release-state branch the command names (`state_branch`), compares its digest
+   with the one the command sends (`seal_sha256`), logs in to the registry, and
+   checks that every pushed digest is served and attested and that no version tag
+   already names another digest. A tagging run ignores both inputs. There is no Git tag yet, so this is the last moment at which a
+   broken tagging job costs nothing. A passed run is kept for that seal. A
+   rehearsal runs it at the end of `seal`.
+4. *Tag* (after the annotated Git tag, before the draft becomes public): one
+   `images-tag.yml` run, dispatched at the Git tag so that a deleted release
+   branch does not matter. It accepts only a dispatch at the release commit, a Git
+   tag at that commit and a `seal.json` on the release-state branch whose digest
+   is the one in the tag message, and tags only what that seal lists. Every sealed
+   digest must have a provenance attestation of `images.yml` for R before the
+   first tag is written. A tag that
+   already names the sealed digest is a no-op; one that names another digest is
+   refused. The command waits up to 30 minutes, then reads every tag back
+   without a login.
+5. *Verify*: the receipt lists every image that was read back.
+
+An attempt whose plan predates the images has no image obligation and keeps the
+requirements it was created with.
+
+No rehearsal, on the canonical or a disposable repository, pushes, tags or reads
+the real packages: `images.yml` runs in `rehearse` mode, which builds, tests and
+records the images only. The dry run of `images-tag.yml` then covers the build of
+its tool, the seal on the state branch and the login, but no digest: the seal
+says that no image was pushed.
+
+#### Releasing without an image
+
+A vendor's installer can be down for longer than a release can wait. After the
+stop `image-build-failed` (or `build-infrastructure`, once the automatic rerun
+has failed too) the operator may name the failed images:
+
+```sh
+make release VERSION=vX.Y.Z WITHOUT_IMAGES=awman-codex   # plus the other options of the recovery line
+```
+
+- The choice is always explicit. The stop message names the option, but the
+  command it prints does not contain it, and `YES=1` alone never implies it.
+- Only an agent image whose build, test or acceptance check failed in the finished
+  image run of this attempt can be named. The command refuses
+  (`without-images-refused`) a name that is not in the plan, `awman-base`, an
+  image that passed, an image that was accepted and only could not be pushed or
+  attested, a run that has not finished, and a sealed attempt.
+- Every image that is missing must be named; otherwise nothing is left out.
+- The choice belongs to one attempt. It is recorded in the journal and the claim
+  as `images_left_out` (name, repository, reason, time), so a resume does not need
+  the option again. A new attempt, `SUPERSEDE=1` included, starts with all
+  images and refuses the option until its own image run has failed.
+- The seal, `release-evidence.json` and the receipt carry the same list. The
+  confirmation, `release-status` and the timing report name the image. A seal
+  without the list has the same bytes as before the option existed.
+- A recorded choice is not taken back within the attempt. To include the image
+  after all, use `SUPERSEDE=1` before the seal. After it, answer `n` at the
+  confirmation and [abandon](#status-abandon-and-doctor) the attempt.
+
+The image follows when its installer works again:
+
+```sh
+make release-image VERSION=vX.Y.Z IMAGE=awman-codex
+```
+
+1. It requires a published release whose annotated Git tag matches the seal on
+   the release-state branch, and a name in that seal's `images_left_out`.
+   Everything else is `late-image-refused`.
+2. It dispatches `images.yml` in `release` mode at the Git tag for this image
+   only. Its base is built again in the same run and is not published.
+3. It checks the record, the anonymous read of the digest and the attestation as
+   a release does, then writes `late-image-<name>.json` to the release-state
+   branch: name, repository, version, commit, index and platform digests, agent
+   version and run. The file is written once; a different digest is refused.
+4. It dispatches `images-tag.yml` at the Git tag with `late_image`. The job takes
+   the digest from that file, only for a name that the seal left out, and only
+   with an attestation of `images.yml` for the release commit. Then the command
+   reads the tag back without a login.
+
+After any stop, run the same command again. It finds its runs and the recorded
+digest; a build is used again for 7 days while nothing is recorded. The
+nightly comparison of release tags accepts a missing tag only for a name that the seal left
+out, and compares a late tag with its file.
+
+#### One-time package setup
+
+Once per image, by a maintainer, after the workflows are on the default branch.
+A newly listed agent needs the same before the next release.
+
+1. Dispatch `images.yml` in `nightly` mode. The first push creates each package,
+   private.
+2. Make every package public (package settings, **Change visibility**). The
+   organization must allow public packages.
+3. Check that this repository has the **Admin** role under **Manage Actions
+   access** of each package. Pushing needs only write; the nightly
+   [clean-up](cicd.md#agent-image-workflows) deletes versions and needs Admin.
+
+Preflight cannot tell a missing package from a private one, and does not prove
+that the workflow may write to it.
 
 ### Homebrew tap
 
@@ -524,7 +652,7 @@ release; the next scheduled run retries the update.
 ### The publication confirmation
 
 Before the irreversible steps the command prints one summary: version, R,
-landing mode, the four asset digests with attestation status, CI evidence (reused
+landing mode, the four asset digests with attestation status, each image with its version tag, digest and agent version, CI evidence (reused
 or new), each of the four native results with its host, the seal digest, the age and result of the latest `main` and nightly
 CI as **advisory** lines (they never block), and elapsed time. Type `y` to continue. Any other answer stops with `not-confirmed`; run
 the command again to be asked again. `YES=1` skips the question for
@@ -599,6 +727,11 @@ Copy a ledger you want to keep before `release-abandon`, which deletes it.
 |---|---|
 | Laptop slept, command interrupted or killed | Nothing; polling resumes against the pinned runs. |
 | Classified hosted infrastructure failure | The failed job on retained inputs, automatically once. |
+| An image build or its test failed | Nothing was tagged. If a service or a vendor's installer was down, re-run the failed jobs of the image run on GitHub, then run the same command: it picks up the new attempt. If the installer stays down, release [without that image](#releasing-without-an-image). If the recipe or its test is wrong, fix it, commit and use `SUPERSEDE=1`. |
+| Stopped after `WITHOUT_IMAGES` was accepted | Nothing. The choice is recorded; the same command without the option continues. |
+| `make release-image` stopped | Run it again. An unfinished run is awaited; a recorded image is not built again, only tagged. |
+| The dry run of the tagging job failed | Nothing is public yet. The same command dispatches a new dry run. If the workflow itself is wrong, the sealed attempt cannot be superseded: [abandon](#status-abandon-and-doctor) it, fix the workflow and release from the new commit. |
+| Stopped while tagging the images | An unfinished `images-tag.yml` run is awaited, not sent again. After a failed one, a new run writes only the missing tags. The draft stays private until all are correct. |
 | Host unreachable or lost mid-check | Only that host's unfinished checks after the host is back; a passed result is reused. Cleanup authenticates and stops the recorded remote worker before removing its claimed resources. |
 | A native check is BLOCKED | That check, once the prerequisite is repaired. Its earlier evidence directory is kept (suffix `-rejected-` or `-blocked-`). |
 | Interrupted during an Apple or Docker smoke | A native run that is still alive or has finished is adopted; otherwise the check's recorded objects are removed and verified before it runs again. |
@@ -612,15 +745,19 @@ Copy a ledger you want to keep before `release-abandon`, which deletes it.
 | Upload timed out, interrupted or its response lost | Reads the draft back first; a complete, identical asset is adopted, and only an owned incomplete upload is deleted and sent again before the seal. See [Uploads](#uploads). |
 | Tag created, publish failed | Publish only; the tag is untouched. |
 | Published, verification failed on the network | Verification only. |
+| Published, but an image is missing or private (`verify-unavailable`) | The message names the package. Make it public again, then run the same command. Evidence age and policy are no longer checked: nothing more is written. |
 | `main` moved | Unrelated movement: fast-forward or merge. A conflict or publication-policy change stops with a single named blocker. |
 | State directory lost | Rebuilt from the remote claim and seal; ownership is never invented. A sealed attempt recovers its evidence records and their original completion times from the sealed `release-evidence.json`, so their age is never reset. |
 | Receipt, tag annotation or public assets lost after publication | Completed `tag`, `publish` and `verify` are re-probed: a bound receipt and the sealed public assets are required, otherwise read-only verification runs again or the command stops with the named defect. |
 
 A **product failure** (`ci-failed`, `build-failed`, `native-failed`,
-invalid evidence, `verify-mismatch`) is final for that
+invalid evidence including `image-evidence-invalid`, `verify-mismatch`,
+`image-tag-foreign`) is final for that
 evidence: fix the cause, commit and run `make release SUPERSEDE=1` to start a new **unsealed** attempt at the new
 commit. Rerunning until green is not a policy. A sealed or tagged identity
-cannot be superseded; choose a new version.
+cannot be superseded; choose a new version. The one exception is
+`image-build-failed`: vendors' installers are outside awman's control, so its
+failed jobs may be re-run at the same commit, or the image may be left out.
 
 ### Uploads
 
@@ -693,6 +830,17 @@ prerequisite, confirm with `make release-doctor` (add `EXERCISE=1` for the bound
 | `network` during an upload | Check connectivity and run the same command; the draft is read back before anything is sent again. |
 | `upload-conflict` | Inspect the draft. A completed, foreign, duplicate or unrecognised-state asset is never replaced by the release. |
 | `seal-mismatch` | The sealed release changed: an asset is missing, extra, incomplete or different, the release was moved to another tag, or its ownership marker was removed. Do not publish it; choose a new version. |
+| `workflow-missing` | Merge the named workflow to the default branch. |
+| `image-package-unavailable` | The message names each package and its settings page. Create and publish it as in the [one-time setup](#one-time-package-setup). |
+| `image-build-failed` (FAILED) | A build, test or publishing step of the image run failed. Re-run its failed jobs on GitHub if the cause was outside awman; otherwise fix it and use `SUPERSEDE=1`. To release without the image for now, add `WITHOUT_IMAGES=<image>`. |
+| `without-images-refused` | The message says why a name cannot be [left out](#releasing-without-an-image). Drop it and run the command again. |
+| `late-image-refused` | `make release-image` was used for an image that the published release did not leave out, or another digest is already recorded. Nothing was tagged. |
+| `late-image-build-failed` (FAILED) | The late image failed to build or test. Wait for the installer and run `make release-image` again. A recipe that must change needs a new version: the Git tag's source is fixed. |
+| `late-image-tag-failed` | The tagging run of a late image failed. Inspect the named run, then run `make release-image` again. |
+| `image-tag-check-failed` | The dry run of `images-tag.yml` failed or GitHub refused it. Inspect the named run; nothing irreversible has happened. |
+| `image-tag-failed` | Some version tags are missing after the tagging run, or could not be read. Inspect the named `images-tag.yml` run and the package's Actions access, then run the same command. |
+| `image-tag-foreign` (FAILED) | A version tag names a digest this release did not seal. It is never overwritten; find out who wrote it and choose a new version. |
+| `image-evidence-invalid` (FAILED) | A record, digest or attestation of an image is missing or wrong. Before the seal, fix the cause and use `SUPERSEDE=1`; afterwards choose a new version. |
 | `linux-host-changed` | Run the command in the recovery line with the attempt's original destination, or `SUPERSEDE=1` before the seal to change it. |
 | a `fixture-ownership` message in the native `runner.log` | Names reserved for the run were already present, or the reservation did not match. Inspect the runtime before retrying. |
 
@@ -707,7 +855,8 @@ If a second clone or machine holds the attempt (`attempt-locked`,
 `state-foreign`), stop the other owner and run `make release TAKEOVER=<owner-id>`
 using the id the message names. Operator-side release code can be repaired from
 another checkout and resumed because the state refers to R by commit; bugs in
-`release.yml` or the native kit are part of R and need a new commit.
+`release.yml`, the image workflows or the native kit are part of R and need a new
+commit.
 
 Evidence is valid for 14 days (the plan may lower it). Every required item
 must carry its completion time; expired or age-unknown evidence stops with
@@ -719,7 +868,8 @@ read-only verification of an already published release ignores expiry.
 The publication-policy check fetches the current `main` into the controller
 clone and compares the policy at exactly that commit, again after landing (a
 server-side merge may absorb a concurrent policy change). A fetch failure is
-infrastructure (`network`), not a policy verdict.
+infrastructure (`network`), not a policy verdict. The policy includes the image
+list and both image workflows.
 
 ## Status, abandon and doctor
 
@@ -730,7 +880,8 @@ make release-abandon VERSION=vX.Y.Z   # delete this attempt's own draft, claim a
 ```
 
 `release-status` shows each phase, the first error with its recovery, each
-of the four native outcomes with its host and reason, and the age and result of the latest
+of the four native outcomes with its host and reason, each image (`pending`,
+`pushed; version tag pending`, `tagged`, `verified`, `built` in a rehearsal, `pending` with the image run, or `LEFT OUT` with the reason and the command that adds it later), the dry run of the tagging job, and the age and result of the latest
 `main` and nightly gates. A native check with no result yet,
 including one not started or still running, is also listed as BLOCKED; read the
 first error and its logs before repairing a service. A published release without a
@@ -742,6 +893,7 @@ and a timing summary over the whole state-root lineage, so a current COMPLETE
 never hides older gaps. Readiness is not candidate evidence and is shown as
 such. `release-abandon` is refused
 once the tag exists and never deletes a draft or claim it does not own. It
+leaves images pushed by digest to the nightly clean-up: they have no tag. It
 deletes the attempt's timing ledger with the rest of its state, so
 [copy it first](release-measurements.md#collecting-real-samples) if the attempt
 is a timing sample.
@@ -838,7 +990,9 @@ For each sample the text report also names the version, commit and generation,
 the stops in order, invocation, attempt and retry counts, admission, hosted queue/build/download/CI, host checks and each
 check, seal/upload, publish/anonymous verification, pauses, recovery, the time
 to the last stop, and whether this one release met the under-60-minute and
-45-minute normal-path targets. Phase groups are the union of their intervals and
+45-minute normal-path targets. A release with images adds one `images:` line:
+build run, tagging and anonymous verification. A release that left images out
+names them on a line of its own. Phase groups are the union of their intervals and
 overlap one another: never add them. `unknown` means unavailable, not zero.
 Per-job queue and run times and artifact transfers are in
 `samples[].components` of the JSON output. The report required after a release
@@ -861,7 +1015,8 @@ make release REHEARSE=1            # layer 2: real GitHub and hosts, no publicat
 `release-rehearse` drives the production state machine against a directory
 standing in for GitHub and scripted hosts, injecting one fault at a time:
 unreachable host, killed command, transient and product CI failures, lost
-responses, partial uploads, moved `main`, tag and verify retries, a second
+responses, partial uploads, moved `main`, tag and verify retries, failed, private,
+unrecorded or partly tagged agent images, a second
 owner and incomplete evidence, plus Apple and Docker cases such as blocked,
 failed, timed-out, interrupted, tampered, short or stale results, a changed
 Linux destination, retained schema 1 attempts, an upload that times out (alone or followed by a
@@ -881,8 +1036,8 @@ Rerunning an abandoned rehearsal on the same commit and version adopts its
 earlier hosted runs; use a new commit when the builds must run again, as a timing
 sample requires. It pushes to a `rehearsal/<nonce>` branch, uses a separate claim,
 builds a draft, then stops before landing and deletes its draft. It can never
-land, tag or publish (`rehearsal-refused`). It needs `release.yml` and the
-current `ci.yml` on the default branch. It measures prepublication work only.
+land, tag or publish (`rehearsal-refused`). It needs `release.yml`,
+`images.yml`, `images-tag.yml` and the current `ci.yml` on the default branch. It measures prepublication work only.
 
 ```sh
 git config --local awman.release.rehearsalRepos <owner/repo>   # explicit authorization
@@ -936,6 +1091,42 @@ a release without blocking it:
 - Native results are produced on operator machines and are not Actions
   attestations; build provenance of every asset is. This matches the existing
   trust root: the operator's login already tags and publishes.
+- GitHub's registry cannot make a tag immutable. The workflows refuse to move a
+  `vX.Y.Z` image tag, but anyone with write access to a package could. The
+  nightly compares every release tag with its seal and fails on a difference, on
+  missing evidence and on a version tag that no seal names; it detects such a
+  change but does not prevent it. Users who pin a digest are unaffected.
+- Images are tagged just before the release becomes public, so for a short time,
+  or longer if publication stops there, version tags exist without a release.
+- The dry run cannot prove everything the tagging job does after the Git tag:
+  writing a tag, reading the Git tag, and being dispatched at a tag instead of a
+  branch. If one of these is broken, the Git tag exists while the draft stays
+  private, and the workflow at the tag cannot change. A changed package
+  permission is repaired and the command repeated; a defect in the workflow
+  needs a new version.
+- `images.yml` refuses a nightly off the default branch, but the check is part of
+  the file. Anyone who may push a branch and dispatch workflows can edit it there
+  and push or tag an image. Unedited, a `release` dispatch from a branch pushes an
+  untagged digest only. Attestations name the commit, branch and workflow, and
+  the release accepts only R's.
+- `ghcr.io` and the vendors' installers are required during a release. The agent
+  version of an unpinned agent is whatever its installer served that day; the
+  seal records it.
+- A release that left an image out has no version tag for that agent until
+  `make release-image` has run; nothing reminds the maintainer except the nightly's
+  note and `release-status`. The release notes do not mention it unless the
+  maintainer adds it.
+- A late image is built from the release's source, but at a later time: its base is
+  rebuilt then and is not the released `awman-base` digest, and its agent is the version
+  served that day.
+- The file that names a late digest is not bound to the Git tag, because the seal
+  is older. Someone who can write the state branch could name another digest
+  there, but only one that `images.yml` attested for the release commit, and only
+  for a name that the seal left out.
+- `make release-image` has no lock and no timing ledger. Two operators may both
+  build; the first recorded digest wins. An untagged digest is subject to the
+  nightly clean-up, so a recorded late image should be tagged soon. A nightly that runs between the
+  record and the tag reports the tag as missing once.
 - The Linux host, Apple Containers and Docker are required dependencies. An unavailable one retains valid work and publication waits.
 
 Not weakened: no host agent execution, no credential sent to the Linux host, no
@@ -947,5 +1138,7 @@ names.
 Anyone can verify an asset with
 `gh attestation verify <file> --repo prettysmartdev/awman --signer-workflow prettysmartdev/awman/.github/workflows/release.yml`
 and compare it with the release's `SHA256SUMS`; see
-[docs/11-runtimes.md](../../docs/11-runtimes.md).
+[docs/11-runtimes.md](../../docs/11-runtimes.md). Images are verified with
+`images.yml` as the signer; see
+[docs/04-security-and-isolation.md](../../docs/04-security-and-isolation.md#verifying-a-default-image).
 

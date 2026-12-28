@@ -57,6 +57,7 @@ fn launch(
     } else {
         runtime.build_phase_step_in(
             &PhaseStepContainerSpec {
+                host_access: false,
                 private_git: None,
                 builtin_launch: Some(launch),
                 image: tag,
@@ -183,11 +184,22 @@ pub async fn run(
             .into_iter()
             .next()
             .ok_or("no running phase")?;
-        runtime.stop(&handle).map_err(|e| e.to_string())?;
-        runtime.stop(&handle).map_err(|e| e.to_string())?;
-        let stopped = runtime.list_stopped().map_err(|e| e.to_string())?;
-        if !stopped.iter().any(|h| h.id == handle.id) {
-            return Err("stopped instance was removed".into());
+        for _ in 0..2 {
+            runtime
+                .stop(
+                    &handle,
+                    &awman::engine::agent_runtime::StopRequest::graceful(),
+                )
+                .and_then(|stop| stop.into_result())
+                .map_err(|e| e.to_string())?;
+        }
+        let left = awman::engine::agent_runtime::AgentRuntimeEngine::list_all_with_name_prefix(
+            runtime,
+            &handle.name,
+        )
+        .map_err(|e| e.to_string())?;
+        if !left.is_empty() {
+            return Err("stopped instance was not removed".into());
         }
         runtime
             .remove_container(&handle.id)

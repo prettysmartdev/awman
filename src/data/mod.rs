@@ -17,6 +17,7 @@ pub mod clock;
 pub mod checkout_allocation;
 pub mod checkout_paths;
 pub mod cleanup;
+pub mod command_cleanups;
 pub mod command_status;
 pub mod config;
 pub mod context;

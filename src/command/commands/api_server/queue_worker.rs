@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use super::cancel::TokenRegistry;
 use super::event_bus::EventBus;
+use super::owned_runtime::CommandContainers;
 use super::push_back::{
     capture_baseline, publish_after_success, PushBackContext, PushBackError, PushBackOutcome,
     PushEventSink,
@@ -13,8 +14,11 @@ use super::push_back::{
 use super::runtime::ApiSessionLifecycle;
 use crate::command::daemon_api::session_snapshots::SessionSnapshotWork;
 use crate::command::dispatch::{CommandOutcome, Dispatch, Engines};
+use crate::command::error::CommandError;
+use crate::command::session_leases::{cancelled_by_lease, SessionLeases};
 use crate::data::api_lifecycle_store::CommandLifecycleStore;
-use crate::data::command_status::{CommandCompletion, CommandStatus};
+use crate::data::command_cleanups::{CleanupReason, CommandCleanupStore};
+use crate::data::command_status::{CancelReason, CancelRequest, CommandCompletion, CommandStatus};
 use crate::data::execution_event::{
     CommandStatusKind, EventPayload, PhaseStatusKind, StepStatusKind, FIRST_ATTEMPT,
 };
@@ -24,13 +28,19 @@ use crate::data::fs::api_db::{
     SqliteSessionStore,
 };
 use crate::data::fs::api_paths::ApiPaths;
+use crate::data::ids::CommandId;
 use crate::data::session_manager::SessionManager;
-use crate::data::session_status::SessionStatus;
+use crate::engine::agent_runtime::StopRequest;
+use crate::engine::lease::LeaseFence;
 
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounded row-write attempts for one completion; the sidecar covers the rest.
 const COMPLETION_WRITE_ATTEMPTS: usize = 3;
 const COMPLETION_WRITE_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How soon a teardown notices that its session has another owner, and what
+/// one try to end its containers may take then.
+const LEASE_END_POLL: Duration = Duration::from_millis(100);
+const LEASE_END_KILL_BUDGET: Duration = Duration::from_secs(2);
 
 pub(crate) async fn wait_for_output_drains(event_bus: &EventBus, command_id: &str) {
     if !event_bus.wait_output_drained(OUTPUT_DRAIN_TIMEOUT).await {
@@ -362,7 +372,7 @@ impl QueuedCommandResult {
         })
     }
 
-    fn cancelled(self, requested_at: &str) -> Self {
+    fn cancelled(self, request: &CancelRequest) -> Self {
         self.map_result(|result| {
             let stage = result
                 .failure
@@ -370,15 +380,15 @@ impl QueuedCommandResult {
                 .map(|f| f.stage.clone())
                 .unwrap_or_else(|| "step".into());
             result.outcome = Some(CommandStatusKind::Cancelled);
-            result.failure = Some(failure(&stage, failure_codes::CANCELLED, "cancelled", None));
+            result.failure = Some(request.reason.failure(&stage));
             // The one session rule: an agent's own nonzero exit is kept, a
             // clean or missing one becomes the cancelled exit code.
             result.exit_code = Some(crate::engine::agent_runtime::session::session_exit_code_of(
                 result.exit_code.filter(|code| *code != 0),
                 true,
             ));
-            result.error = Some("cancelled".into());
-            result.cancelled_at = Some(requested_at.into());
+            result.error = Some(request.reason.message().into());
+            result.cancelled_at = Some(request.requested_at.clone());
             // Preserve WI 0135's legacy cancellation fields.
             result.error_status = None;
             result.stage = None;
@@ -436,6 +446,42 @@ impl QueuedCommandResult {
         command: &CommandRecord,
         sender: &super::event_bus::EventBusSender,
     ) {
+        // The one point that decides between this result and the end of the
+        // command's lease: whichever is recorded first stands.
+        let id = CommandId::parse(&command.id).expect("persisted command id");
+        let mut sealed = store.seal_completion(&id);
+        for _ in 1..COMPLETION_WRITE_ATTEMPTS {
+            if sealed.is_ok() {
+                break;
+            }
+            tokio::time::sleep(COMPLETION_WRITE_RETRY_DELAY).await;
+            sealed = store.seal_completion(&id);
+        }
+        match sealed {
+            Ok(None) => {}
+            Ok(Some(ended)) if self.status != CommandStatus::Cancelled => {
+                let ended = CancelRequest {
+                    requested_at: chrono::Utc::now().to_rfc3339(),
+                    reason: ended,
+                };
+                let this = Self {
+                    exit_code: self.exit_code,
+                    status: self.status,
+                    result_json: self.result_json.clone(),
+                };
+                return Box::pin(
+                    this.cancelled(&ended)
+                        .publish(store, paths, command, sender),
+                )
+                .await;
+            }
+            Ok(Some(_)) => {}
+            // The end of a lease can't be written now either. The sidecar
+            // still keeps the result, so that no restart runs this again.
+            Err(error) => {
+                tracing::error!(%error, command_id = %command.id, "Failed to fix a command's completion");
+            }
+        }
         if sender.redaction().is_empty() {
             self.publish_redacted(store, paths, command, sender).await;
             return;
@@ -582,134 +628,183 @@ pub(crate) fn recover_automation_executions(
     store: &SqliteSessionStore,
     paths: &ApiPaths,
 ) -> Result<Vec<String>, crate::data::error::DataError> {
-    use crate::data::command_status::{CommandCompletion, CommandStatus};
     let automation = crate::data::automation_store::AutomationStore::from_store(store);
     for execution in automation.list_recoverable()? {
         if execution.pending_events.is_none() || automation.lease_held(&execution.execution_id)? {
             continue;
         }
         let _authority = automation.acquire_lease(&execution.execution_id)?;
-        let command = store
-            .get_command(execution.command_id.as_str())?
-            .ok_or_else(|| {
-                crate::data::error::DataError::Other("missing command for pending lifecycle".into())
-            })?;
-        CommandLogWriter::recover_lifecycle(paths, &command, &automation)?;
+        let Some(command) = store.get_command(execution.command_id.as_str())? else {
+            tracing::error!(command_id = %execution.command_id, execution = %execution.execution_id, "An execution names a command that is not stored; it is skipped");
+            continue;
+        };
+        unless_database(
+            CommandLogWriter::recover_lifecycle(paths, &command, &automation),
+            &execution.command_id,
+        )?;
     }
     let commands = crate::command::automation::ExecutionController::recover(&automation)
         .map_err(crate::data::error::DataError::Other)?;
     let mut finalized = Vec::new();
     for id in commands {
-        let command = store.get_command(id.as_str())?.ok_or_else(|| {
-            crate::data::error::DataError::Other("missing command for recovered execution".into())
-        })?;
-        if command.status != CommandStatus::Running {
-            continue;
-        }
-        if let Some(execution) = automation.current_execution(&id)? {
-            if automation.profile_cleanup_pending(&execution.execution_id)? {
-                automation.finish_profile_cleanup(&execution.execution_id, false)?;
+        let recovered = finalize_automation_command(store, paths, &automation, &id);
+        match unless_database(recovered, &id)? {
+            Some(Finalized::Now) => finalized.push(id.as_str().to_owned()),
+            Some(Finalized::WriteLost) => {
+                return Err(crate::data::error::DataError::Other(
+                    "recovered automation command finalization lost its compare-and-swap".into(),
+                ))
             }
-        }
-        let execution = automation.current_execution(&id)?;
-        let assurance = Some(
-            execution
-                .as_ref()
-                .and_then(|e| e.final_assurance.clone())
-                .ok_or_else(|| {
-                    crate::data::error::DataError::Other(
-                        "missing frozen assurance for recovered execution".into(),
-                    )
-                })?,
-        );
-        let end_failure = execution.as_ref().and_then(|e| e.end_failure.clone());
-        let lost_message = "awman stopped while this execution was running; it was finalized without replay (use an explicit native resume to continue)";
-        let cancelled = end_failure
-            .as_ref()
-            .is_some_and(|f| f.code == crate::command::automation::admission::codes::CANCELLED)
-            || store.with_conn(|c| {
-                Ok(c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM command_cancellations WHERE command_id=?)",
-                    [id.as_str()],
-                    |r| r.get::<_, bool>(0),
-                )?)
-            })?;
-        // The last turn's confirmed answer, from the durable rows only.
-        let final_message = match &execution {
-            Some(e) if command.subcommand == "exec prompt" => {
-                let mut cursor = None;
-                let mut turns = Vec::new();
-                loop {
-                    let page = automation.list_turns(&id, cursor.as_deref(), Some(200))?;
-                    turns.extend(page.items);
-                    match page.next_cursor {
-                        Some(next) => cursor = Some(next),
-                        None => break,
-                    }
-                }
-                turns.retain(|t| t.execution_id == e.execution_id);
-                crate::command::automation::results::final_message(&turns)
-            }
-            _ => None,
-        };
-        // The provider's exit died with the process: the one automation
-        // exit rule decides from the cancellation and the failure.
-        let exit_code = crate::command::automation::launch::automation_exit_code(
-            crate::command::automation::launch::ProviderExit::Unknown,
-            cancelled,
-            end_failure.is_some(),
-        );
-        let (status, kind, failure_record) = match &end_failure {
-            _ if cancelled => (CommandStatus::Cancelled, CommandStatusKind::Aborted, None),
-            None => (CommandStatus::Done, CommandStatusKind::Done, None),
-            Some(f) => (
-                CommandStatus::Error,
-                CommandStatusKind::Error,
-                Some(failure(
-                    crate::data::fs::api_db::failure_stages::STEP,
-                    crate::data::agent_failure::ALL
-                        .iter()
-                        .copied()
-                        .find(|known| *known == f.code)
-                        .unwrap_or(f.code.as_str()),
-                    if f.code == crate::data::agent_failure::EXECUTION_LOST {
-                        lost_message
-                    } else {
-                        &f.message
-                    },
-                    None,
-                )),
-            ),
-        };
-        let result = CommandResult {
-            outcome: Some(kind),
-            exit_code: Some(exit_code),
-            error: failure_record.as_ref().map(|f| f.message.clone()),
-            failure: failure_record,
-            automation: assurance,
-            final_message,
-            outputs: Some(crate::data::fs::command_outputs::summarize_output_dir(
-                &paths.command_output_dir(&command.session_id, &command.id),
-            )),
-            ..CommandResult::default()
-        };
-        let completion = CommandCompletion {
-            attempt: command.attempt,
-            status,
-            exit_code,
-            result_json: serde_json::to_string(&result).expect("typed command result"),
-            finished_at: chrono::Utc::now().to_rfc3339(),
-        };
-        if store.finalize_running_command(id.as_str(), &completion)? {
-            finalize_unowned_command(store, paths, id.as_str())?;
-            finalized.push(id.as_str().to_owned());
-        } else {
-            return Err(crate::data::error::DataError::Other(
-                "recovered automation command finalization lost its compare-and-swap".into(),
-            ));
+            Some(Finalized::NotDue) | None => {}
         }
     }
     Ok(finalized)
+}
+
+/// `None` for a failure that concerns only this command: it is logged, and the
+/// others are still recovered. An unusable database stops everything.
+pub(crate) fn unless_database<T>(
+    result: Result<T, crate::data::error::DataError>,
+    command: &CommandId,
+) -> Result<Option<T>, crate::data::error::DataError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error @ crate::data::error::DataError::Sqlite(_)) => Err(error),
+        Err(error) => {
+            tracing::error!(command_id = %command, %error, "A command could not be recovered from its records");
+            Ok(None)
+        }
+    }
+}
+
+/// What became of a command whose execution has ended.
+enum Finalized {
+    Now,
+    /// It is not stored any more, or has its end already.
+    NotDue,
+    /// The database did not take the write, though nobody else owns the row.
+    WriteLost,
+}
+
+fn finalize_automation_command(
+    store: &SqliteSessionStore,
+    paths: &ApiPaths,
+    automation: &crate::data::automation_store::AutomationStore,
+    id: &CommandId,
+) -> Result<Finalized, crate::data::error::DataError> {
+    use crate::data::command_status::{CommandCompletion, CommandStatus};
+    let Some(command) = store.get_command(id.as_str())? else {
+        tracing::error!(command_id = %id, "An execution names a command that is not stored; it is skipped");
+        return Ok(Finalized::NotDue);
+    };
+    if command.status != CommandStatus::Running {
+        return Ok(Finalized::NotDue);
+    }
+    if let Some(execution) = automation.current_execution(id)? {
+        if automation.profile_cleanup_pending(&execution.execution_id)? {
+            automation.finish_profile_cleanup(&execution.execution_id, false)?;
+        }
+    }
+    let execution = automation.current_execution(id)?;
+    let assurance = Some(
+        execution
+            .as_ref()
+            .and_then(|e| e.final_assurance.clone())
+            .ok_or_else(|| {
+                crate::data::error::DataError::Other(
+                    "missing frozen assurance for recovered execution".into(),
+                )
+            })?,
+    );
+    let end_failure = execution.as_ref().and_then(|e| e.end_failure.clone());
+    let lost_message = "awman stopped while this execution was running; it was finalized without replay (use an explicit native resume to continue)";
+    let request = store.with_conn(|conn| CancelRequest::read(conn, id))?;
+    let cancelled = end_failure
+        .as_ref()
+        .is_some_and(|f| f.code == crate::command::automation::admission::codes::CANCELLED)
+        || request.is_some();
+    // The last turn's confirmed answer, from the durable rows only.
+    let final_message = match &execution {
+        Some(e) if command.subcommand == "exec prompt" => {
+            let mut cursor = None;
+            let mut turns = Vec::new();
+            loop {
+                let page = automation.list_turns(id, cursor.as_deref(), Some(200))?;
+                turns.extend(page.items);
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            turns.retain(|t| t.execution_id == e.execution_id);
+            crate::command::automation::results::final_message(&turns)
+        }
+        _ => None,
+    };
+    // The provider's exit died with the process: the one automation
+    // exit rule decides from the cancellation and the failure.
+    let exit_code = crate::command::automation::launch::automation_exit_code(
+        crate::command::automation::launch::ProviderExit::Unknown,
+        cancelled,
+        end_failure.is_some(),
+    );
+    let (status, kind, failure_record) = match &end_failure {
+        _ if cancelled => (
+            CommandStatus::Cancelled,
+            CommandStatusKind::Aborted,
+            request
+                .filter(|request| request.reason.is_lease_end())
+                .map(|request| {
+                    request
+                        .reason
+                        .failure(crate::data::fs::api_db::failure_stages::STEP)
+                }),
+        ),
+        None => (CommandStatus::Done, CommandStatusKind::Done, None),
+        Some(f) => (
+            CommandStatus::Error,
+            CommandStatusKind::Error,
+            Some(failure(
+                crate::data::fs::api_db::failure_stages::STEP,
+                crate::data::agent_failure::ALL
+                    .iter()
+                    .copied()
+                    .find(|known| *known == f.code)
+                    .unwrap_or(f.code.as_str()),
+                if f.code == crate::data::agent_failure::EXECUTION_LOST {
+                    lost_message
+                } else {
+                    &f.message
+                },
+                None,
+            )),
+        ),
+    };
+    let result = CommandResult {
+        outcome: Some(kind),
+        exit_code: Some(exit_code),
+        error: failure_record.as_ref().map(|f| f.message.clone()),
+        failure: failure_record,
+        automation: assurance,
+        final_message,
+        outputs: Some(crate::data::fs::command_outputs::summarize_output_dir(
+            &paths.command_output_dir(&command.session_id, &command.id),
+        )),
+        ..CommandResult::default()
+    };
+    let completion = CommandCompletion {
+        attempt: command.attempt,
+        status,
+        exit_code,
+        result_json: serde_json::to_string(&result).expect("typed command result"),
+        finished_at: chrono::Utc::now().to_rfc3339(),
+    };
+    if store.finalize_running_command(id.as_str(), &completion)? {
+        finalize_unowned_command(store, paths, id.as_str())?;
+        Ok(Finalized::Now)
+    } else {
+        Ok(Finalized::WriteLost)
+    }
 }
 
 /// Read the terminal event from the same row the status route serves. The row
@@ -737,7 +832,7 @@ pub(crate) fn terminal_payload(command: &CommandRecord) -> EventPayload {
 
 /// Finish a command which never had a worker (setup failed, queued cancel),
 /// or repair its final pair at startup. No active bus exists for such a row.
-pub(super) fn finalize_unowned_command(
+pub(crate) fn finalize_unowned_command(
     store: &SqliteSessionStore,
     paths: &ApiPaths,
     id: &str,
@@ -829,22 +924,22 @@ pub(super) fn finalize_unowned_command(
 
 /// Startup: apply terminal sidecars left by the previous daemon. A `running`
 /// row finalizes from its sidecar instead of being requeued, and a sidecar whose
-/// row is already terminal is removed without changing the row. Returns how many
-/// rows were finalized. Every other row is still processed, but any error is
-/// returned afterwards and refuses startup: the requeue that follows would run a
-/// command that may already have finished a second time.
+/// row is already terminal is removed without changing the row.
+///
+/// One that cannot be read or applied is set aside, and its command is returned:
+/// it may already have finished, so the caller must end it without running it
+/// again. Only an error of the database is returned as one.
 pub(crate) fn finalize_completed_from_sidecars(
     store: &SqliteSessionStore,
     paths: &ApiPaths,
-) -> Result<usize, crate::data::error::DataError> {
+) -> Result<Vec<CommandId>, crate::data::error::DataError> {
     let commands = store.list_commands_filtered(&crate::data::fs::api_db::CommandListFilter {
         session_id: None,
         status: None,
         labels: &[],
         limit: i64::MAX,
     })?;
-    let mut finalized = 0;
-    let mut failures = Vec::new();
+    let mut unknown = Vec::new();
     for command in commands {
         let (session_id, id) = (&command.session_id, &command.id);
         match command.status {
@@ -861,28 +956,32 @@ pub(crate) fn finalize_completed_from_sidecars(
                     store,
                     terminal_payload(&command),
                 ) {
+                    // The row stands; the next start tries the log again.
                     tracing::error!(%error, session_id, command_id = id, "Failed to append terminal events");
-                    failures.push(error.to_string());
                     continue;
                 }
                 remove_applied_sidecar(paths, session_id, id);
             }
             CommandStatus::Running => match finalize_running_from_sidecar(store, paths, &command) {
-                Ok(true) => finalized += 1,
-                Ok(false) => {}
+                Ok(_) => {}
+                Err(error @ crate::data::error::DataError::Sqlite(_)) => return Err(error),
                 Err(error) => {
-                    tracing::error!(%error, session_id, command_id = id, "Failed to apply completion sidecar");
-                    failures.push(error.to_string());
+                    tracing::error!(%error, session_id, command_id = id, "Failed to apply completion sidecar; the command ends as lost");
+                    match paths.set_command_completion_aside(session_id, id) {
+                        Ok(aside) => {
+                            tracing::warn!(session_id, command_id = id, path = %aside.display(), "Kept the completion sidecar aside")
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, session_id, command_id = id, "Failed to set the completion sidecar aside")
+                        }
+                    }
+                    unknown.push(CommandId::parse(id).expect("persisted command id"));
                 }
             },
             _ => {}
         }
     }
-    if failures.is_empty() {
-        Ok(finalized)
-    } else {
-        Err(crate::data::error::DataError::Other(failures.join("; ")))
-    }
+    Ok(unknown)
 }
 
 /// Finalize a `running` row nobody owns from its sidecar, returning whether the
@@ -1028,6 +1127,7 @@ pub struct QueueWorker<F: ApiCommandFrontendFactory> {
     /// `None` reads `engines.global_config`.
     daemon_settings: Option<DaemonSettingsSource>,
     snapshots: Option<Arc<SessionSnapshotWork>>,
+    leases: Option<Arc<SessionLeases>>,
 }
 
 /// Reads the current `daemon` settings.
@@ -1052,35 +1152,65 @@ pub struct QueueWorkerDeps<F: ApiCommandFrontendFactory> {
     pub cancels: Arc<TokenRegistry>,
 }
 
-impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
-    /// Finish cancelled teardown before starting the normal worker pool.
-    pub async fn recover_cancelled_cleanup(
-        &self,
-    ) -> Result<(), crate::command::error::CommandError> {
-        // One record that cannot be recovered (for example, a named project
-        // that was edited or deleted since) must not block recovery of the
-        // later ones (security review L21). The first failure is returned.
-        let mut first_error = None;
-        for id in self.lifecycle_store.cancelled_command_ids()? {
-            if let Err(error) = self.recover_cancelled_one(&id).await {
-                tracing::warn!(command = %id.as_str(), %error, "cancelled cleanup recovery failed");
-                first_error.get_or_insert(error);
+/// Wait until the session is not the command's any more, then let the teardown
+/// launch nothing and end the containers that it has, for as long as it goes
+/// on. A session without an owner can get one, too: that is recorded with the
+/// command.
+async fn end_teardown_with_lease(
+    requests: CommandLifecycleStore,
+    runtime: Arc<dyn crate::engine::agent_runtime::AgentRuntimeEngine>,
+    id: CommandId,
+    lease: Option<LeaseFence>,
+    halt: tokio_util::sync::CancellationToken,
+) {
+    loop {
+        let ended = lease.as_ref().is_some_and(|l| l.fence_reason().is_some())
+            || requests
+                .cancel_request(&id)
+                .is_ok_and(|r| r.is_some_and(|r| r.reason.is_lease_end()));
+        if ended {
+            halt.cancel();
+            let request = StopRequest::kill(LEASE_END_KILL_BUDGET);
+            let containers = CommandContainers::of(id.as_str());
+            if let Err(error) = containers.stop(runtime.clone(), request).await {
+                tracing::warn!(command_id = %id, %error, "Failed to stop a teardown whose lease has ended");
             }
         }
-        first_error.map_or(Ok(()), Err)
+        tokio::time::sleep(LEASE_END_POLL).await;
     }
+}
 
-    async fn recover_cancelled_one(
+impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
+    /// Run the teardown that a cancelled command still owes, if any. The
+    /// caller has seen that the command's containers are gone. It runs only
+    /// while its session is still the command's: `LeaseLost` if that ended
+    /// meanwhile.
+    pub(crate) async fn finish_cancelled_teardown(
         &self,
         id: &crate::data::ids::CommandId,
     ) -> Result<(), crate::command::error::CommandError> {
         let Some(cmd) = self.store.get_command(id.as_str())? else {
             return Ok(());
         };
+        if cmd.status != CommandStatus::Cancelled {
+            return Ok(());
+        }
         let Some(cleanup) = self
             .paths
             .read_command_cleanup(&cmd.session_id, id.as_str())?
         else {
+            return Ok(());
+        };
+        // After the end of a lease the workspace is the next owner's.
+        let lease = match self.permit(&cmd) {
+            Ok(_) if self.lease_end_recorded(id)? => None,
+            Ok(lease) => Some(lease),
+            Err(CommandError::LeaseLost | CommandError::LeaseRequired) => None,
+            Err(error) => return Err(error),
+        };
+        let Some(lease) = lease else {
+            self.paths
+                .remove_command_cleanup(&cmd.session_id, id.as_str())?;
             return Ok(());
         };
         let session = self.sessions.get_by_key(&cmd.session_id).ok_or_else(|| {
@@ -1101,11 +1231,25 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
             &self.store,
         );
         let mut engines = self.engines.clone();
-        engines.runtime = Arc::new(super::owned_runtime::CommandOwnedRuntime::new(
-            Arc::clone(&engines.runtime),
-            id.as_str(),
-        ));
-        crate::command::commands::exec_workflow::finish_cancelled_cleanup(
+        let halt = tokio_util::sync::CancellationToken::new();
+        engines.runtime = Arc::new(
+            super::owned_runtime::CommandOwnedRuntime::new(
+                Arc::clone(&engines.runtime),
+                id.as_str(),
+            )
+            .with_lease(lease.clone())
+            .with_halt(halt.clone())
+            .with_runtime_record(CommandCleanupStore::new(self.store.clone()), id.clone()),
+        );
+        let _ends_with_lease =
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(end_teardown_with_lease(
+                self.lifecycle_store.clone(),
+                self.engines.runtime.clone(),
+                id.clone(),
+                lease,
+                halt.clone(),
+            )));
+        let finished = crate::command::commands::exec_workflow::finish_cancelled_cleanup(
             &engines,
             &session,
             cleanup,
@@ -1113,15 +1257,24 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                 frontend,
             )),
         )
-        .await?;
+        .await;
+        if halt.is_cancelled() || self.lease_end_recorded(id)? {
+            self.paths
+                .remove_command_cleanup(&cmd.session_id, id.as_str())?;
+            return Err(CommandError::LeaseLost);
+        }
+        finished?;
         // Recovery only finishes teardown for an already-cancelled row.
         // Its private bus is intentionally neither published nor logged;
         // restarting sequence zero must not append duplicate event ids.
         self.paths
             .remove_command_cleanup(&cmd.session_id, id.as_str())?;
-        self.post_execution_check(&cmd.session_id, id.as_str())
-            .await;
         Ok(())
+    }
+
+    fn lease_end_recorded(&self, id: &CommandId) -> Result<bool, CommandError> {
+        let request = self.lifecycle_store.cancel_request(id)?;
+        Ok(request.is_some_and(|request| request.reason.is_lease_end()))
     }
 
     pub fn new(worker_id: String, deps: QueueWorkerDeps<F>) -> Self {
@@ -1149,6 +1302,7 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
             cancels: deps.cancels,
             daemon_settings: None,
             snapshots: None,
+            leases: None,
         }
     }
 
@@ -1170,12 +1324,37 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         self
     }
 
-    /// Read the live `daemon` settings when a command starts (WI 0141).
+    /// Without it, a command that names a lease does not run.
+    pub fn with_leases(mut self, leases: Arc<SessionLeases>) -> Self {
+        self.leases = Some(leases);
+        self
+    }
+
+    /// The live lease that a claimed command runs under, if its session has
+    /// one, or why it must not run.
+    fn permit(&self, command: &CommandRecord) -> Result<Option<LeaseFence>, CommandError> {
+        let epoch = command.lease_epoch.map(|epoch| epoch as u64);
+        match &self.leases {
+            Some(leases) => leases.permit(&command.session_id, epoch),
+            None if epoch.is_none() => Ok(None),
+            None => Err(CommandError::LeaseLost),
+        }
+    }
+
+    /// Why the command is cancelled now, if it is: a request, or the end of
+    /// its lease, whether that is recorded yet or not.
+    fn cancelled_by(&self, id: &CommandId, lease: &Option<LeaseFence>) -> Option<CancelRequest> {
+        let recorded = self.lifecycle_store.cancel_request(id).ok().flatten();
+        let ended = || lease.as_ref()?.fence_reason().map(cancelled_by_lease);
+        recorded.or_else(ended)
+    }
+
     pub fn with_snapshots(mut self, work: Arc<SessionSnapshotWork>) -> Self {
         self.snapshots = Some(work);
         self
     }
 
+    /// Read the live `daemon` settings when a command starts (WI 0141).
     pub fn with_daemon_settings(mut self, source: DaemonSettingsSource) -> Self {
         self.daemon_settings = Some(source);
         self
@@ -1236,10 +1415,10 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
     pub async fn run_until(self, stop: tokio_util::sync::CancellationToken) {
         for session in self.sessions.list().await {
             if let Err(error) =
-                crate::command::commands::launch_policy::settings_profile::reconcile_repository(
-                    &session,
-                    self.engines.runtime.clone(),
+                crate::command::commands::launch_policy::profile_recovery::ProfileRecovery::new(
+                    &self.engines,
                 )
+                .reconcile_repository(&session)
                 .await
             {
                 tracing::warn!(%error,"profile startup reconciliation remains pending");
@@ -1309,7 +1488,7 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         let secret_id =
             crate::data::ids::CommandId::parse(&command_id).expect("persisted command id");
         // Cancellation wins the claim race even if queued secrets were retired.
-        if let Ok(Some(requested)) = self.lifecycle_store.cancel_requested_at(&secret_id) {
+        if let Ok(Some(requested)) = self.lifecycle_store.cancel_request(&secret_id) {
             cancel.cancel();
             let completion = QueuedCommandResult::new(
                 &Err(crate::command::error::CommandError::Aborted),
@@ -1319,6 +1498,46 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
             self.finish_without_log(&cmd, completion).await;
             return;
         }
+        // Asked when the command was sent, and again here: its lease may have
+        // ended or changed hands while it waited.
+        let lease = match self.permit(&cmd) {
+            Ok(lease) => lease,
+            Err(error) => {
+                cancel.cancel();
+                let ended = matches!(error, CommandError::LeaseLost | CommandError::LeaseRequired);
+                let mut completion =
+                    QueuedCommandResult::new(&Err(error), &Ok(PushBackOutcome::NotConfigured))
+                        .map_result(|r| {
+                            if let Some(failure) = &mut r.failure {
+                                failure.stage = "preflight".into();
+                            }
+                        });
+                if ended {
+                    let reason = self
+                        .leases
+                        .as_ref()
+                        .zip(cmd.lease_epoch)
+                        .map_or(CancelReason::LeaseLost, |(leases, epoch)| {
+                            leases.why_ended(&cmd.session_id, epoch as u64)
+                        });
+                    completion = completion.cancelled(&CancelRequest {
+                        requested_at: chrono::Utc::now().to_rfc3339(),
+                        reason,
+                    });
+                }
+                self.finish_without_log(&cmd, completion).await;
+                return;
+            }
+        };
+        // Everything that the command does stops with its lease.
+        let _stops_with_lease = lease.as_ref().map(|lease| {
+            let (fenced, cancel) = (lease.fenced(), cancel.clone());
+            let stop = tokio::spawn(async move {
+                fenced.cancelled().await;
+                cancel.cancel();
+            });
+            tokio_util::task::AbortOnDropHandle::new(stop)
+        });
         let command_secrets = match self
             .lifecycle_store
             .secret_names(&secret_id)
@@ -1377,15 +1596,15 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
 
         // A cancel recorded before this worker owned the command (it lost the
         // race with the claim) still applies.
-        let cancel_requested_at = self
+        let cancel_requested = self
             .lifecycle_store
-            .cancel_requested_at(
+            .cancel_request(
                 &crate::data::ids::CommandId::parse(&command_id)
                     .expect("validated persisted resource id"),
             )
             .ok()
             .flatten();
-        if cancel_requested_at.is_some() {
+        if cancel_requested.is_some() {
             cancel.cancel();
         }
 
@@ -1406,8 +1625,8 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                         failure.code = failure_codes::INVALID_QUEUE_RECORD.into();
                     }
                 });
-                if let Some(requested_at) = &cancel_requested_at {
-                    completion = completion.cancelled(requested_at);
+                if let Some(request) = &cancel_requested {
+                    completion = completion.cancelled(request);
                 }
                 self.finish_without_log(&cmd, completion).await;
                 return;
@@ -1519,6 +1738,13 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         // The API frontend supplies the presentation adapter through its
         // factory; Layer 2 owns everything around command execution.
         let state_writer = CommandStateWriter::new(self.paths.clone(), &session_id, &command_id);
+        // A re-queued command continues what its interrupted attempt left:
+        // its own worktree and its saved workflow steps.
+        let state_writer = if cmd.attempt > FIRST_ATTEMPT {
+            state_writer.continuing()
+        } else {
+            state_writer
+        };
         let interaction = self.interaction_for(&cmd);
         let job_interaction = interaction.interaction;
         // A lease prompt body stays private session input: `exec prompt`
@@ -1635,12 +1861,17 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                 .ephemeral_secrets
                 .with_container_git_socket(container_git_socket.clone()),
         );
-        engines.runtime = Arc::new(
+        let owned_runtime = Arc::new(
             super::owned_runtime::CommandOwnedRuntime::new(
                 Arc::clone(&engines.runtime),
                 &command_id,
             )
+            .with_runtime_record(
+                CommandCleanupStore::new(self.store.clone()),
+                secret_id.clone(),
+            )
             .with_output_writer(state_writer.clone())
+            .with_lease(lease.clone())
             .with_owner(crate::data::terminal::TerminalOwnerInfo {
                 owner: crate::data::terminal::TerminalOwner::Command(
                     crate::data::ids::CommandId::parse(&command_id).expect("stored command id"),
@@ -1651,6 +1882,7 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                 allow_remote_input: cmd.allow_remote_input,
             }),
         );
+        engines.runtime = owned_runtime.clone();
         // A pushed inline work item (WI 0147) rides on a per-command copy of
         // the session, so it never leaks into the session's next command. A
         // staging directory that cannot be read back is a hard error: the
@@ -1812,10 +2044,12 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         let handle = tokio::runtime::Handle::current();
         let command_path = subcommand.clone();
         let span = tracing::Span::current();
+        let running = self.cancels.enter(&command_id);
         let job = std::thread::Builder::new()
             .name("awman-command".into())
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
+                let _running = running;
                 let _span = span.enter();
                 let outcome = handle.block_on(
                     std::panic::AssertUnwindSafe(async move {
@@ -1868,13 +2102,7 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         // Push already in flight cannot be undone; a cancel received while
         // it runs still determines the final command status below.
         let cancelled_before_push = if command_succeeded_for_push(&result) {
-            self.lifecycle_store
-                .cancel_requested_at(
-                    &crate::data::ids::CommandId::parse(&command_id)
-                        .expect("validated persisted resource id"),
-                )
-                .ok()
-                .flatten()
+            self.cancelled_by(&secret_id, &lease)
         } else {
             None
         };
@@ -1885,10 +2113,19 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                     (Err(error), _) | (Ok(_), Err(error)) => Err(error),
                     (Ok(baseline), Ok(mut ctx)) => {
                         ctx.work_item_source = work_item_source.clone();
-                        ctx.noted = self.snapshots.as_ref().and_then(|work| {
-                            let (git, transport) = (&self.engines.git_engine, &ctx.transport);
-                            work.push_note(&self.store, &record, git, transport, &push_cancel)
-                        });
+                        ctx.noted = self.snapshots.as_ref().zip(self.leases.as_ref()).and_then(
+                            |(work, leases)| {
+                                let (git, transport) = (&self.engines.git_engine, &ctx.transport);
+                                work.push_note(
+                                    &self.store,
+                                    leases,
+                                    &record,
+                                    git,
+                                    transport,
+                                    &push_cancel,
+                                )
+                            },
+                        );
                         publish_after_success(
                             (*self.engines.git_engine).clone(),
                             record,
@@ -1929,13 +2166,10 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                 .with_worktree(state_writer.kept_worktree());
         // An accepted cancellation wins until the terminal row is published,
         // including a request received during automatic push-back.
-        if let Some(requested_at) = &cancelled_before_push {
-            completion = completion.cancelled(requested_at);
-        } else if let Ok(Some(requested_at)) = self.lifecycle_store.cancel_requested_at(
-            &crate::data::ids::CommandId::parse(&command_id)
-                .expect("validated persisted resource id"),
-        ) {
-            completion = completion.cancelled(&requested_at);
+        if let Some(request) = &cancelled_before_push {
+            completion = completion.cancelled(request);
+        } else if let Some(request) = self.cancelled_by(&secret_id, &lease) {
+            completion = completion.cancelled(&request);
         }
         // This runs before post_execution_check can remove a remote clone.
         let canonical_path = crate::command::dispatch::catalogue::CommandCatalogue::get()
@@ -1975,11 +2209,8 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         });
         // Git collection and output summarization can take time; observe a
         // cancellation accepted during either before publishing the row.
-        if let Ok(Some(requested_at)) = self.lifecycle_store.cancel_requested_at(
-            &crate::data::ids::CommandId::parse(&command_id)
-                .expect("validated persisted resource id"),
-        ) {
-            completion = completion.cancelled(&requested_at);
+        if let Some(request) = self.cancelled_by(&secret_id, &lease) {
+            completion = completion.cancelled(&request);
         }
         if let Some(post) = &self.lease_post_process {
             let result = read_command_result(&completion.result_json).expect("serialized result");
@@ -2037,11 +2268,23 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         // Cleanup has finished. Retire its recovery recipe before publishing
         // the terminal row; a crash after this point needs no repeated cleanup.
         // A cancelled run that skipped teardown beside an agent it could not
-        // stop keeps the recipe, and the next start finishes that teardown.
+        // stop keeps the recipe, and its teardown runs once the agent is gone.
         if state_writer.cleanup_kept() {
-            tracing::warn!(%command_id, "Cancelled teardown is kept for the next start");
+            tracing::warn!(%command_id, "Cancelled teardown waits for its agent to be gone");
         } else if let Err(error) = self.paths.remove_command_cleanup(&session_id, &command_id) {
             tracing::warn!(%error, "Failed to retire command cleanup recipe");
+        }
+        // A stop can fail without this command knowing, so nothing else starts
+        // in the session before its containers are seen to be gone. That has to
+        // be recorded before the terminal row opens the session.
+        let may_be_left = status == CommandStatus::Cancelled
+            || state_writer.cleanup_kept()
+            || owned_runtime.may_have_left_one(!success)
+            || self.profile_cleanup_pending(&secret_id);
+        if may_be_left && !self.hold_session(&secret_id).await {
+            self.leave_to_recovery(&cmd, &completion, &event_bus.sender());
+            self.cleanup_event_bus(&command_id).await;
+            return;
         }
         context_finish
             .publish(
@@ -2091,6 +2334,68 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         if retired.is_err() {
             tracing::warn!(command_id = %command_id, "project admission retained pending owned cleanup");
         }
+    }
+
+    /// Whether the agent of one of the command's executions was not seen to end.
+    fn profile_cleanup_pending(&self, id: &CommandId) -> bool {
+        let automation = crate::data::automation_store::AutomationStore::from_store(&self.store);
+        CommandCleanupStore::new(self.store.clone())
+            .executions(id)
+            .and_then(|executions| {
+                for execution in &executions {
+                    if automation.profile_cleanup_pending(execution)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .unwrap_or(true)
+    }
+
+    /// Whether the session is held until the command's containers are gone.
+    async fn hold_session(&self, id: &CommandId) -> bool {
+        let cleanups = CommandCleanupStore::new(self.store.clone());
+        for attempt in 1..=COMPLETION_WRITE_ATTEMPTS {
+            let Err(error) = cleanups.insert(id, CleanupReason::StopNotConfirmed) else {
+                return true;
+            };
+            tracing::error!(command_id = %id, attempt, %error, "Failed to record that a command's containers may be left");
+            tokio::time::sleep(COMPLETION_WRITE_RETRY_DELAY).await;
+        }
+        false
+    }
+
+    /// Keep the command `running`, which holds its session, until a restart
+    /// recovers it: from the completion that is written here, if that works.
+    fn leave_to_recovery(
+        &self,
+        cmd: &CommandRecord,
+        completion: &QueuedCommandResult,
+        sender: &super::event_bus::EventBusSender,
+    ) {
+        sender
+            .lifecycle_publisher()
+            .abort("the command's cleanup could not be recorded");
+        let mut result = read_command_result(&completion.result_json).expect("serialized result");
+        // An automation run is recovered from its own records.
+        if result.automation.is_none() {
+            sender.redaction().redact_result(&mut result);
+            let redacted = QueuedCommandResult {
+                exit_code: completion.exit_code,
+                status: completion.status,
+                result_json: serde_json::to_string(&result).expect("typed command result"),
+            };
+            if let Err(error) = self.paths.write_command_completion(
+                &cmd.session_id,
+                &cmd.id,
+                &redacted.sidecar(cmd.attempt),
+            ) {
+                tracing::error!(command_id = %cmd.id, %error, "Failed to write completion sidecar");
+            }
+        }
+        crate::command::automation::controller::global()
+            .release_leases(&CommandId::parse(&cmd.id).expect("persisted command id"));
+        sender.require_recovery();
     }
 
     /// Bounds of this command's push-back: its cancellation token and its
@@ -2197,40 +2502,29 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         });
     }
 
-    /// Finish closing a draining session, and close a `/v1/worker/runs` session
-    /// asked to `close_on_finish` once its run command (`command_id`) is
-    /// terminal — `done`, `error` and `cancelled` alike. Both go through the
-    /// one `ApiSessionLifecycle::close`, so a remote clone is deleted exactly
-    /// as `DELETE /v1/worker/sessions/{id}` would.
+    /// [`ApiSessionLifecycle::after_command`], once the settings profiles of
+    /// the session were looked at.
     async fn post_execution_check(&self, session_id: &str, command_id: &str) {
         if let Some(session) = self.sessions.get_by_key(session_id) {
             let snapshot = session.read().await.clone();
             if let Err(error) =
-                crate::command::commands::launch_policy::settings_profile::reconcile_repository(
-                    &snapshot,
-                    self.engines.runtime.clone(),
+                crate::command::commands::launch_policy::profile_recovery::ProfileRecovery::new(
+                    &self.engines,
                 )
+                .reconcile_repository(&snapshot)
                 .await
             {
                 tracing::warn!(%error,"profile completion reconciliation remains pending");
             }
         }
 
-        let closing = match self.store.get_session(session_id) {
-            Ok(session) => session.is_some_and(|s| s.status == SessionStatus::Closing),
-            Err(error) => {
-                tracing::error!(session_id, command_id, %error, "Failed to read session after command");
-                false
-            }
-        };
-        let run_finished = matches!(
-            self.lifecycle_store.run_for_session(&crate::data::ids::WorkerSessionId::parse(session_id).expect("validated persisted resource id")),
-            Ok(Some(ref run)) if run.close_on_finish && run.command_id.as_str() == command_id
-        );
-        if closing || run_finished {
-            if let Err(error) = self.lifecycle.close(session_id).await {
-                tracing::error!(worker_id = %self.worker_id, %error, session_id, "Failed to finish closing session");
-            }
+        let id = crate::data::ids::CommandId::parse(command_id).expect("persisted command id");
+        if let Err(error) = self
+            .lifecycle
+            .after_command(&self.lifecycle_store, session_id, &id)
+            .await
+        {
+            tracing::error!(worker_id = %self.worker_id, %error, session_id, "Failed to finish closing session");
         }
     }
 }
@@ -2472,7 +2766,10 @@ mod cancelled_result_tests {
             &Ok(PushBackOutcome::NotConfigured),
         )
         .map_result(|result| result.exit_code = exit_code)
-        .cancelled("2026-01-01T00:00:00Z");
+        .cancelled(&CancelRequest {
+            requested_at: "2026-01-01T00:00:00Z".into(),
+            reason: crate::data::command_status::CancelReason::Requested,
+        });
         let result = read_command_result(&completion.result_json).unwrap();
         (completion, result)
     }

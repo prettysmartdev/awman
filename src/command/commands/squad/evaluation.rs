@@ -129,10 +129,69 @@ pub struct ResolvedLeader {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunPool {
     pub leader: ResolvedLeader,
-    pub section: String,
+    offered: crate::command::commands::workflow_preflight::OfferedAgents,
     pub agents: Vec<String>,
     /// Where the leader came from, named on a refusal of a configured one.
     origin: LeaderOrigin,
+}
+
+impl RunPool {
+    async fn check_credentials(
+        &mut self,
+        engines: &Engines,
+        session: &Session,
+        admitted_definitions: &crate::command::commands::workflow_admission::AdmittedDefinitions,
+        env_passthrough: &[String],
+        sink: &mut dyn UserMessageSink,
+    ) -> Result<(), CommandError> {
+        let Some(monitor) = engines
+            .credential_monitor
+            .as_ref()
+            .filter(|_| session.effective_config().auth_refresh().enabled)
+        else {
+            return Ok(());
+        };
+        let options = crate::engine::agent::AgentRunOptions {
+            env_passthrough: Some(env_passthrough.to_vec()),
+            command_secrets: engines.command_secrets(),
+            ..Default::default()
+        };
+        for (name, definition) in admitted_definitions.iter() {
+            if crate::engine::auth::keychain::refreshable_spec_for(name).is_none() {
+                continue;
+            }
+            let credentials = engines
+                .auth_engine
+                .resolve_agent_auth_for(session, name, definition)?;
+            if !matches!(
+                credentials.delivery,
+                crate::engine::auth::CredentialDelivery::File(_)
+            ) || crate::command::launch::credentials::provider_env(session, name, &options)
+            {
+                continue;
+            }
+            let source = monitor.clone();
+            let checked = name.clone();
+            let health =
+                crate::command::launch::off_executor(move || Ok(source.credential_state(&checked)))
+                    .await?;
+            if let Err(reason) = health {
+                let error =
+                    crate::command::launch::credentials::auth_error(name, &reason.to_string());
+                if self.leader.agent.eq_ignore_ascii_case(name.as_str()) {
+                    return Err(error.into());
+                }
+                sink.write_message(UserMessage {
+                    level: MessageLevel::Warning,
+                    text: format!("Omitting {name} from the task pool. {error}"),
+                });
+                self.agents
+                    .retain(|a| !a.eq_ignore_ascii_case(name.as_str()));
+                self.offered.exclude(name.as_str());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Give a failed run the reason from its verdict file, when the leader wrote
@@ -425,22 +484,22 @@ impl LocalTaskEvaluator {
             }
             available.sort();
         }
-        let offered = agents_section_for_leader(&dynamic, &available)?;
-        for warning in offered.warnings {
+        let mut offered = agents_section_for_leader(&dynamic, &available)?;
+        for warning in offered.warnings.drain(..) {
             sink.write_message(UserMessage {
                 level: MessageLevel::Warning,
                 text: warning,
             });
         }
         let mut agents = vec![leader.agent.clone()];
-        for name in offered.agents {
-            if !agents.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
-                agents.push(name);
+        for name in &offered.agents {
+            if !agents.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+                agents.push(name.clone());
             }
         }
         Ok(RunPool {
             leader,
-            section: offered.section,
+            offered,
             agents,
             origin,
         })
@@ -600,10 +659,9 @@ impl LocalTaskEvaluator {
 
         // The leader and the agents it is offered, once: the listing it sees
         // and the pool admitted and prepared below are the one list.
-        let pool = self
+        let mut pool = self
             .run_pool(request, &session, &image_source, &mut sink)
             .await?;
-        let agents_section = pool.section.clone();
         let leader = pool.leader.clone();
         let agent = AgentName::new(leader.agent.clone()).map_err(CommandError::Data)?;
         let generated_path = request.task_dir.join("workflow.toml");
@@ -611,7 +669,7 @@ impl LocalTaskEvaluator {
         // leader picks its generated workflow's step agents from the listing
         // it was shown, so each is admitted and has its image before the
         // leader runs.
-        let pool_agents = pool.agents.clone();
+        let pool_agents = &pool.agents;
 
         // Lease images, set on the session by image preparation below,
         // change nothing admission or context resolution reads, so both use
@@ -680,6 +738,18 @@ impl LocalTaskEvaluator {
         )?;
         admission.check_host_settings(&admit).await?;
         let collected = admission.collected_overlays()?;
+        // Read only after admission. Expired credentials can still rotate
+        // via the live leader lease or the ordinary workflow step guard.
+        let admitted_definitions = admission.admitted_definitions();
+        pool.check_credentials(
+            &self.engines,
+            &session,
+            &admitted_definitions,
+            &collected.env_passthrough,
+            &mut sink,
+        )
+        .await?;
+        let pool_agents = pool.agents.clone();
         // The leader's admitted definition (WI 0142): its policy, project
         // preflight and every build come from this one snapshot.
         let leader_definition = definitions.take(&agent)?;
@@ -852,7 +922,7 @@ impl LocalTaskEvaluator {
                 .as_ref()
                 .map(|p| p.primary_cwd().to_str().expect("validated guest path"))
                 .unwrap_or(crate::data::workspace::WORKSPACE_GUEST_PATH),
-            &agents_section,
+            &pool.offered.section,
             &overlay_inventory(collected),
             &format!("{RUN_DIR_CONTAINER_PATH}/{VERDICT_FILE_NAME}"),
             request.guidance.as_deref(),
@@ -863,7 +933,6 @@ impl LocalTaskEvaluator {
         let prompt = with_prerequisite_summary(prompt, &self.engines, &session, task);
         let leader_ssh_directories = collected.ssh_directories.clone();
         let collected_overlays = collected.clone();
-        let admitted_definitions = admission.admitted_definitions();
 
         // The shared command starts with the images prepared above. Its
         // leader, repairs, and generated workflow use the same frontend.

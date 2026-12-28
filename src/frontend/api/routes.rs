@@ -24,6 +24,7 @@ use crate::command::commands::api_server::session_setup::BusSessionSetupPresente
 use crate::command::commands::api_server::{CancelOutcome, CloseOutcome, SetupReadiness};
 use crate::command::session_create::SessionCreateRequest;
 use crate::data::command_status::CommandStatus;
+use crate::data::command_status::OnRestart;
 use crate::data::execution_event::{EventCursor, ExecutionEvent};
 use crate::data::fs::api_db::SessionCommandAdmission;
 use crate::data::fs::api_db::SessionRecord;
@@ -92,6 +93,12 @@ struct CreateSessionRequest {
     project: Option<crate::data::project::ProjectLaunchRef>,
     #[serde(default)]
     snapshots: Option<crate::data::workspace_snapshot::SessionSnapshots>,
+    /// The agents whose images setup prepares (absent = the default agent).
+    #[serde(default)]
+    agents: Option<Vec<String>>,
+    /// Create the session with an owner lease (daemon's user only).
+    #[serde(default)]
+    lease: Option<LeaseRequest>,
     #[serde(default)]
     labels: Labels,
     /// WI 0145: decoded before the generic body by `git_auth::SessionBody`.
@@ -130,6 +137,12 @@ pub struct SessionResponse {
     /// As the session's creator sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshots: Option<crate::data::workspace_snapshot::SessionSnapshots>,
+    /// As the session's creator sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agents: Option<Vec<String>>,
+    /// The last owner lease of the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease: Option<LeaseView>,
     #[serde(default)]
     #[serde(deserialize_with = "crate::command::daemon_api::worker::stored_labels")]
     labels: Labels,
@@ -175,6 +188,7 @@ impl From<SessionRecord> for SessionResponse {
     fn from(s: SessionRecord) -> Self {
         Self {
             setup: None,
+            lease: None,
             context_key: s.context_key,
             id: crate::data::ids::WorkerSessionId::parse(&s.id).expect("stored session id"),
             workdir: s.workdir,
@@ -192,6 +206,7 @@ impl From<SessionRecord> for SessionResponse {
             merge_refs: s.merge_refs,
             push: s.push,
             snapshots: s.snapshots,
+            agents: s.agents,
             git_auth: s
                 .git_auth_kind
                 .map(|kind| serde_json::json!({ "kind": kind })),
@@ -210,6 +225,10 @@ struct CreateCommandRequest {
     interaction: Option<crate::data::config::daemon::Interaction>,
     subcommand: String,
     args: Vec<String>,
+    #[serde(default)]
+    on_restart: Option<OnRestart>,
+    #[serde(default)]
+    lease_epoch: Option<serde_json::Number>,
     #[serde(default)]
     labels: Labels,
     /// An inline work item for `exec prompt` / `exec workflow`: staged
@@ -277,6 +296,12 @@ pub struct CommandResponse {
     /// WI 0143: whether `/awman/output` was actually mounted, once known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outputs_mounted: Option<bool>,
+    /// As the command's sender set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    on_restart: Option<OnRestart>,
+    /// `pending` while the command's containers are not confirmed gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleanup_status: Option<crate::data::automation::CleanupStatus>,
 }
 
 /// Capabilities a client can detect without parsing the version. Append only.
@@ -290,6 +315,9 @@ struct CreateRunRequest {
     close_on_finish: bool,
 }
 
+use crate::command::commands::api_server::runtime::CancelSessionError;
+use crate::command::error::CommandError;
+use crate::command::session_leases::{LeaseRequest, LeaseView};
 use crate::frontend::api::error::ApiError;
 
 impl From<CreateCommandRequest> for CommandSubmission {
@@ -297,6 +325,8 @@ impl From<CreateCommandRequest> for CommandSubmission {
         Self {
             secrets: body.secrets.0,
             allow_remote_input: body.allow_remote_input,
+            on_restart: body.on_restart,
+            lease_epoch: body.lease_epoch,
             subcommand: body.subcommand,
             args: body.args,
             labels: body.labels,
@@ -334,6 +364,14 @@ fn admission_error(error: AdmissionError, session_id: &str) -> Response {
                 "session_id": session_id,
                 "hint": "Session is shutting down and no longer accepts commands."
             }))
+        }
+        AdmissionError::Session(SessionCommandAdmission::CleanupPending) => {
+            ApiError::from_command_error(&crate::command::error::CommandError::SessionCleanupPending).with_details(
+                serde_json::json!({
+                    "session_id": session_id,
+                    "hint": "Try again later, or use another session."
+                }),
+            )
         }
         AdmissionError::Session(SessionCommandAdmission::Closed) => {
             ApiError::session_not_found(format!("Session '{}' is closed", session_id))
@@ -384,8 +422,15 @@ fn internal_error(message: &str) -> Response {
 }
 
 fn session_response(state: &AppState, row: SessionRecord) -> Response {
+    let lease = match state.leases.view(&row.id) {
+        Ok(lease) => lease,
+        Err(_) => return internal_error("Failed to read the session's lease"),
+    };
     match state.store.labels_for(LabelOwner::Session, &row.id) {
-        Ok(labels) => Json(SessionResponse::new(state, row, labels)).into_response(),
+        Ok(labels) => {
+            let session = SessionResponse::new(state, row, labels);
+            Json(SessionResponse { lease, ..session }).into_response()
+        }
         Err(_) => internal_error("Failed to read session labels"),
     }
 }
@@ -425,6 +470,52 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Peer {
                 .get::<super::local::OwnerAuthenticated>()
                 .is_some(),
         ))
+    }
+}
+
+/// The listener gate's one decision whether a request reached the owner's own
+/// listener directly. Without it, it did not.
+#[derive(Clone, Copy)]
+struct SentDirectly;
+
+/// Who sent a request.
+struct Sender(crate::data::daemon_state::CommandRequestContext);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Sender {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        use crate::data::daemon_state::{CommandListener, CommandRequestContext};
+        let recorded = &parts.extensions;
+        let listener = recorded.get::<CommandListener>().copied();
+        let trace_parent = parts.headers.get("traceparent");
+        let mut context = CommandRequestContext::from_header(
+            listener.unwrap_or(CommandListener::Network),
+            trace_parent.and_then(|v| v.to_str().ok()),
+        );
+        context.profile_owner = matches!(recorded.get::<Principal>(), Some(Principal::Owner));
+        context.direct = recorded.get::<SentDirectly>().is_some();
+        context.listener_name = recorded.get::<ReceivingListener>().map(|r| r.0.clone());
+        Ok(Self(context))
+    }
+}
+
+/// `?epoch=`: the owner lease that the caller holds.
+#[derive(Deserialize)]
+struct LeaseQuery {
+    epoch: Option<String>,
+}
+
+impl LeaseQuery {
+    fn number(&self) -> RouteResult<Option<serde_json::Number>> {
+        let epoch = self.epoch.as_deref();
+        epoch
+            .map(serde_json::from_str::<serde_json::Number>)
+            .transpose()
+            .map_err(|_| Box::new(bad_request("epoch must be a whole number")))
     }
 }
 
@@ -477,6 +568,10 @@ fn command_response(
         automation,
         origin: job.origin,
         outputs_mounted: job.outputs_mounted,
+        on_restart: c.on_restart,
+        cleanup_status: c
+            .cleanup_pending
+            .then_some(crate::data::automation::CleanupStatus::Pending),
         allow_remote_input: c.allow_remote_input,
         listener: c.listener.clone(),
         listener_name: c.listener_name.clone(),
@@ -620,11 +715,13 @@ async fn handle_list_commands(
 
 async fn handle_cancel_command(
     State(state): State<Arc<AppState>>,
+    Sender(caller): Sender,
     peer: Peer,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match worker::commands_cancel(
         &state,
+        &caller,
         &crate::data::ids::CommandId::parse(&id).expect("route validated command id"),
     )
     .await
@@ -659,6 +756,9 @@ async fn handle_cancel_command(
                 .into_response(),
             Err(_) => internal_error("Invalid stored cancellation timestamp"),
         },
+        Err(CancelSessionError::Cancel(error @ CommandError::LeaseOwnerOnly)) => {
+            ApiError::from_command_error(&error).into_response()
+        }
         Err(error) => {
             tracing::error!(?error, command_id = %id, "Command cancellation failed");
             internal_error(&error.to_string())
@@ -1240,6 +1340,20 @@ pub const ROUTES: &[RouteSpec] = &[
         capability: None,
     },
     RouteSpec {
+        method: "PUT",
+        path: "/v1/worker/sessions/{id}/lease",
+        op: Operation::WorkerSessionsLeasePut,
+        local_only: true,
+        capability: Some("session_leases"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/v1/worker/sessions/{id}/lease",
+        op: Operation::WorkerSessionsLeaseDelete,
+        local_only: true,
+        capability: Some("session_leases"),
+    },
+    RouteSpec {
         method: "POST",
         path: "/v1/worker/snapshots/release",
         op: Operation::WorkerSnapshotsRelease,
@@ -1536,11 +1650,13 @@ pub fn build_router_for_listener(api: Arc<DaemonApi>, policy: ListenerPolicy) ->
                     let origin_or_forwarded = request.headers().contains_key("origin")
                         || request.headers().contains_key("forwarded")
                         || request.headers().contains_key("x-forwarded-for");
-                    if (matches!(&policy, ListenerPolicy::Network { .. })
-                        || foreign_origin
-                        || origin_or_forwarded)
-                        && spec.op.owner_local_automation()
-                    {
+                    let direct = matches!(&policy, ListenerPolicy::Local)
+                        && !foreign_origin
+                        && !origin_or_forwarded;
+                    if direct {
+                        request.extensions_mut().insert(SentDirectly);
+                    }
+                    if !direct && spec.op.owner_local_automation() {
                         return ApiError::request_forbidden(
                             "this operation is available only to the local owner",
                         )
@@ -1554,9 +1670,7 @@ pub fn build_router_for_listener(api: Arc<DaemonApi>, policy: ListenerPolicy) ->
                     let mut resident_route = false;
                     if spec.op.owner() == Feature::Engine {
                         use axum::RequestExt;
-                        let owner = !foreign_origin
-                            && !origin_or_forwarded
-                            && matches!(policy, ListenerPolicy::Local)
+                        let owner = direct
                             && matches!(
                                 request.extensions().get::<Principal>(),
                                 Some(Principal::Owner)
@@ -1721,6 +1835,8 @@ fn worker_route(op: Operation, filter: MethodFilter) -> MethodRouter<Arc<AppStat
             axum::routing::on(filter, crate::frontend::api::outputs::handle_get_output)
         }
         Operation::WorkerRunsCreate => axum::routing::on(filter, handle_create_run),
+        Operation::WorkerSessionsLeasePut => axum::routing::on(filter, handle_claim_lease),
+        Operation::WorkerSessionsLeaseDelete => axum::routing::on(filter, handle_release_lease),
         Operation::WorkerSnapshotsRelease => axum::routing::on(filter, handle_release_snapshots),
         Operation::WorkerSessionsSnapshotsTake => axum::routing::on(filter, handle_take_snapshot),
         Operation::WorkerSessionsSnapshotsGet => axum::routing::on(filter, handle_get_snapshot),
@@ -1864,9 +1980,8 @@ async fn handle_workdirs(
 
 async fn handle_create_session(
     axum::Extension(principal): axum::Extension<Principal>,
-    receiving: Option<axum::Extension<ReceivingListener>>,
+    Sender(context): Sender,
     State(state): State<Arc<AppState>>,
-    axum::Extension(listener): axum::Extension<crate::data::daemon_state::CommandListener>,
     headers: HeaderMap,
     input: Result<Json<super::git_auth::SessionBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
@@ -1874,12 +1989,6 @@ async fn handle_create_session(
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
-    let mut context = crate::data::daemon_state::CommandRequestContext::from_header(
-        listener,
-        headers.get("traceparent").and_then(|v| v.to_str().ok()),
-    );
-    context.listener_name = receiving.map(|r| r.0 .0);
-    context.profile_owner = matches!(principal, Principal::Owner);
     let st = &state;
     with_idempotency(
         &state,
@@ -1901,9 +2010,8 @@ async fn handle_create_session(
 
 async fn handle_create_run(
     axum::Extension(principal): axum::Extension<Principal>,
-    receiving: Option<axum::Extension<ReceivingListener>>,
+    Sender(context): Sender,
     State(state): State<Arc<AppState>>,
-    axum::Extension(listener): axum::Extension<crate::data::daemon_state::CommandListener>,
     headers: HeaderMap,
     input: Result<
         Json<super::command_secrets::RequestBody<true>>,
@@ -1918,12 +2026,6 @@ async fn handle_create_run(
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
-    let mut context = crate::data::daemon_state::CommandRequestContext::from_header(
-        listener,
-        headers.get("traceparent").and_then(|v| v.to_str().ok()),
-    );
-    context.listener_name = receiving.map(|r| r.0 .0);
-    context.profile_owner = matches!(principal, Principal::Owner);
     let st = &state;
     let canonical = value.to_string();
     with_idempotency(
@@ -1956,6 +2058,36 @@ async fn handle_create_run(
         },
     )
     .await
+}
+
+async fn handle_claim_lease(
+    State(state): State<Arc<AppState>>,
+    AxumPath(session): AxumPath<String>,
+    input: Result<Json<LeaseRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let request = match input {
+        Ok(Json(request)) => request,
+        Err(error) => return bad_request(error.body_text()),
+    };
+    match state.leases.claim(&session, &request) {
+        Ok(answer) => Json(answer).into_response(),
+        Err(error) => admission_error(error, &session),
+    }
+}
+
+async fn handle_release_lease(
+    State(state): State<Arc<AppState>>,
+    AxumPath(session): AxumPath<String>,
+    Query(query): Query<LeaseQuery>,
+) -> Response {
+    let epoch = match query.number() {
+        Ok(epoch) => epoch,
+        Err(response) => return *response,
+    };
+    match worker::sessions_lease_release(&state, &session, epoch.as_ref()) {
+        Ok(answer) => Json(answer).into_response(),
+        Err(error) => admission_error(error, &session),
+    }
 }
 
 type SnapshotBody =
@@ -2044,6 +2176,8 @@ async fn create_submission(
             git_auth: body.git_auth.0,
             project: body.project,
             snapshots: body.snapshots,
+            agents: body.agents,
+            lease: body.lease,
         },
         labels: body.labels,
     };
@@ -2096,11 +2230,17 @@ async fn handle_list_sessions(
                 Ok(labels) => labels,
                 Err(_) => return internal_error("Failed to read session labels"),
             };
+            let mut leases = match state.leases.views() {
+                Ok(leases) => leases,
+                Err(_) => return internal_error("Failed to read session leases"),
+            };
             let list: Vec<SessionResponse> = sessions
                 .into_iter()
                 .map(|s| {
                     let labels = labels.remove(&s.id).unwrap_or_default();
-                    SessionResponse::new(&state, s, labels)
+                    let lease = leases.remove(&s.id);
+                    let session = SessionResponse::new(&state, s, labels);
+                    SessionResponse { lease, ..session }
                 })
                 .collect();
             keyed_response(list, &query.page, |v| v.id.as_str())
@@ -2133,8 +2273,14 @@ async fn handle_get_session(
 
 async fn handle_close_session(
     State(state): State<Arc<AppState>>,
+    Sender(caller): Sender,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<LeaseQuery>,
 ) -> Response {
+    let epoch = match query.number() {
+        Ok(epoch) => epoch,
+        Err(response) => return *response,
+    };
     let closing_readiness = || -> RouteResult<SessionResponse> {
         match state.store.get_session(&id) {
             Ok(Some(row)) => Ok(SessionResponse::new(&state, row, Labels::empty())),
@@ -2143,7 +2289,9 @@ async fn handle_close_session(
     };
     match worker::sessions_delete(
         &state,
+        &caller,
         &crate::data::ids::WorkerSessionId::parse(&id).expect("route validated session id"),
+        epoch.as_ref(),
     )
     .await
     {
@@ -2198,6 +2346,12 @@ async fn handle_close_session(
             Ok(Some(session)) => session_response(&state, session),
             _ => StatusCode::NO_CONTENT.into_response(),
         },
+        Err(
+            error @ (CommandError::LeaseRequired
+            | CommandError::LeaseLost
+            | CommandError::LeaseOwnerOnly
+            | CommandError::InvalidRequest(_)),
+        ) => ApiError::from_command_error(&error).into_response(),
         Err(error) => {
             tracing::error!(%error, session_id = %id, "Failed to close session");
             ApiError::internal("Failed to clean up remote session directory").into_response()
@@ -2207,9 +2361,8 @@ async fn handle_close_session(
 
 async fn handle_create_command(
     axum::Extension(principal): axum::Extension<Principal>,
-    receiving: Option<axum::Extension<ReceivingListener>>,
+    Sender(context): Sender,
     State(state): State<Arc<AppState>>,
-    axum::Extension(listener): axum::Extension<crate::data::daemon_state::CommandListener>,
     headers: HeaderMap,
     input: Result<
         Json<super::command_secrets::RequestBody<false>>,
@@ -2221,12 +2374,6 @@ async fn handle_create_command(
             Ok(body) => body,
             Err(error) => return error.into_response(),
         };
-    let mut context = crate::data::daemon_state::CommandRequestContext::from_header(
-        listener,
-        headers.get("traceparent").and_then(|v| v.to_str().ok()),
-    );
-    context.listener_name = receiving.map(|r| r.0 .0);
-    context.profile_owner = matches!(principal, Principal::Owner);
     let mut body: CreateCommandRequest = match serde_json::from_value(value.clone()) {
         Ok(body) => body,
         Err(error) => return bad_request(error.to_string()),
@@ -2671,9 +2818,39 @@ struct ResourceQuery {
     status: Option<String>,
     page: crate::data::wire::ListQuery,
 }
+/// Who sent the request, as the listener gate and authentication recorded it.
+/// Anything they did not record is not the local owner.
+struct Caller(crate::data::terminal::ViewerIdentity);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Caller {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        use crate::data::daemon_state::{CommandListener, RequestOrigin};
+        let recorded = &parts.extensions;
+        Ok(Self(crate::data::terminal::ViewerIdentity {
+            principal: recorded
+                .get::<Principal>()
+                .cloned()
+                .unwrap_or(Principal::ApiKey { id: String::new() }),
+            listener: recorded
+                .get::<CommandListener>()
+                .copied()
+                .unwrap_or(CommandListener::Network),
+            origin: recorded.get::<RequestOrigin>().copied().unwrap_or_default(),
+            ..crate::data::terminal::ViewerIdentity::local()
+        }))
+    }
+}
+
 async fn resource_handler(
     State(api): State<Arc<DaemonApi>>,
     axum::Extension(op): axum::Extension<Operation>,
+    Caller(viewer): Caller,
+    directly: Option<axum::Extension<SentDirectly>>,
     params: Option<AxumPath<HashMap<String, String>>>,
     Query(pairs): Query<Vec<(String, String)>>,
     body: axum::body::Bytes,
@@ -2744,7 +2921,18 @@ async fn resource_handler(
         };
     }
     match op {
-        Operation::CoreStatus => command!(core::status(&api).await),
+        Operation::CoreStatus => {
+            // What a status shows only to the owner is not for a web page or
+            // for whoever is behind a proxy.
+            let viewer = match directly {
+                Some(_) => viewer,
+                None => crate::data::terminal::ViewerIdentity {
+                    origin: Default::default(),
+                    ..viewer
+                },
+            };
+            command!(core::status(&api, &viewer).await)
+        }
         Operation::CoreShutdown => {
             Json(serde_json::json!({"pid": core::request_shutdown(&api)})).into_response()
         }

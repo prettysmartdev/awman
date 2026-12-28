@@ -141,10 +141,20 @@ impl AgentRuntimeEngine for InertRuntime {
     fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
         Ok(vec![])
     }
+    fn list_all_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
+    fn list_all_with_label(&self, _: &str, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
     fn stats(&self, _: &AgentHandle) -> Result<AgentStats, EngineError> {
         panic!("prerequisite checkpoints must not read stats")
     }
-    fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+    fn stop(
+        &self,
+        _: &AgentHandle,
+        _: &awman::engine::agent_runtime::StopRequest,
+    ) -> Result<awman::engine::agent_runtime::StopOutcome, EngineError> {
         panic!("prerequisite checkpoints must not stop an agent")
     }
     fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
@@ -1103,8 +1113,8 @@ prompt = "work"
 
 /// The evaluator's actual workflow frontend interface, with a structured
 /// message stream we can inspect across the production command handoff.
-struct WorkflowFrontends {
-    bus: Arc<awman::command::commands::api_server::event_bus::EventBus>,
+pub(super) struct WorkflowFrontends {
+    pub(super) bus: Arc<awman::command::commands::api_server::event_bus::EventBus>,
 }
 impl awman::command::commands::squad::evaluation::SquadRunFrontends for WorkflowFrontends {
     fn run_frontend(

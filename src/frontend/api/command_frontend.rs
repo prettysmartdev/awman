@@ -236,6 +236,23 @@ impl ApiDispatchFrontend {
         self.interaction.is_some_and(|d| !d.is_headless())
     }
 
+    /// The answer for a worktree that is already there. A command that a
+    /// restart re-queued resumes the worktree its own interrupted attempt
+    /// made; any other worktree gets the API's fail-closed default.
+    fn existing_worktree(&self, path: &Path) -> ExistingWorktreeDecision {
+        let own = self
+            .state_writer
+            .as_ref()
+            .and_then(|writer| writer.earlier_attempt())
+            .and_then(|earlier| earlier.worktree.as_deref())
+            .is_some_and(|worktree| worktree == path);
+        if own {
+            ExistingWorktreeDecision::Resume
+        } else {
+            self.headless.existing_worktree()
+        }
+    }
+
     /// Mirror workflow snapshots into the command directory for API polling.
     pub fn with_state_writer(mut self, writer: CommandStateWriter) -> Self {
         self.state_writer = Some(writer);
@@ -1538,18 +1555,18 @@ impl WorktreeLifecycleFrontend for ApiDispatchFrontend {
 
     fn ask_existing_worktree(
         &mut self,
-        _path: &Path,
+        path: &Path,
         _branch: &str,
     ) -> Result<ExistingWorktreeDecision, CommandError> {
-        Ok(self.headless.existing_worktree())
+        Ok(self.existing_worktree(path))
     }
 
     fn existing_worktree_after_resume(
         &mut self,
-        _path: &Path,
+        path: &Path,
         _branch: &str,
     ) -> Result<ExistingWorktreeDecision, CommandError> {
-        Ok(self.headless.existing_worktree())
+        Ok(self.existing_worktree(path))
     }
 
     fn report_worktree_created(&mut self, path: &Path, branch: &str) {
@@ -2016,6 +2033,20 @@ impl ExecWorkflowCommandFrontend for ApiDispatchFrontend {
         Ok(self.headless.workflow_resume(prompt))
     }
 
+    fn continues_interrupted_run(&self) -> bool {
+        self.state_writer
+            .as_ref()
+            .and_then(|writer| writer.earlier_attempt())
+            .is_some_and(|earlier| earlier.workflow_progress)
+    }
+
+    fn continues_own_worktree(&self) -> bool {
+        self.state_writer
+            .as_ref()
+            .and_then(|writer| writer.earlier_attempt())
+            .is_some_and(|earlier| earlier.worktree.is_some())
+    }
+
     fn notify_dynamic_workflow_resume_unavailable(
         &mut self,
         work_item: &str,
@@ -2222,6 +2253,7 @@ mod phase_capture_tests {
                 literal_env: Default::default(),
                 overlays: vec![],
                 builtin_launch: None,
+                host_access: false,
             },
         );
         let (output, path) = tokio::task::spawn_blocking(move || {

@@ -90,6 +90,9 @@ pub const CAPABILITIES: &[&str] = &[
     "session_git_auth",
     // `snapshots` on session creation, and the snapshot routes below a session.
     "workspace_snapshots",
+    // `PUT`/`DELETE /v1/worker/sessions/{id}/lease`, `lease` on session create
+    // and `lease_epoch` on commands. Older daemons ignore those fields.
+    "session_leases",
     // WI 0145: `secrets` on command submission, injected for `env(NAME)`
     // overlays, redacted from events/results, `secrets_lost` after restart.
     "command_secrets",

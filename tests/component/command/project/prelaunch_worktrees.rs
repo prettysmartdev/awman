@@ -334,11 +334,21 @@ impl AgentRuntimeEngine for FailingRuntime {
     fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
         Ok(vec![])
     }
+    fn list_all_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
+    fn list_all_with_label(&self, _: &str, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
     fn stats(&self, _: &AgentHandle) -> Result<AgentStats, EngineError> {
         unreachable!()
     }
-    fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
-        Ok(())
+    fn stop(
+        &self,
+        _: &AgentHandle,
+        _: &awman::engine::agent_runtime::StopRequest,
+    ) -> Result<awman::engine::agent_runtime::StopOutcome, EngineError> {
+        Ok(awman::engine::agent_runtime::StopOutcome::Gone)
     }
     fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
         unreachable!()

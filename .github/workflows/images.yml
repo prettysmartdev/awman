@@ -1,0 +1,646 @@
+# Default agent images: build, test, attest and publish (ci/agent-images.toml).
+#
+# Three modes:
+#
+#   nightly   the 04:41 UTC schedule, or a manual dispatch. Builds every image
+#             from this commit with the newest agent version, tests it, and
+#             only then moves `nightly`. An image that fails keeps its old
+#             `nightly`; the others go on and the run is red.
+#   release   dispatched by `make release` at the release commit. Pushes each
+#             tested image BY DIGEST ONLY. No tag is written here: the release
+#             command seals the digests and `images-tag.yml` writes `vX.Y.Z`
+#             after the confirmation. With `image`, only that agent image: one
+#             that a published release left out (`make release-image`).
+#   rehearse  as release, but nothing is pushed anywhere.
+#
+# Build and test jobs hold no write permission. Only `publish` (and the
+# nightly `cleanup`) may write packages, with the job's own token: there is no
+# stored secret. `publish` takes only archives whose SHA-256 `accept` reported
+# as a job output, checks their contents again itself and makes the SBOMs from
+# them. The pull-request check of the same build is images-check.yml, which
+# cannot publish.
+name: Images
+run-name: images ${{ inputs.mode || 'nightly' }} ${{ inputs.version }} ${{ inputs.key }}
+
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: nightly, release or rehearse
+        type: choice
+        options: [nightly, release, rehearse]
+        default: nightly
+      version:
+        description: Release version (vX.Y.Z); release and rehearse only
+        type: string
+        required: false
+      commit:
+        description: Full release commit SHA; must be the dispatched ref's head
+        type: string
+        required: false
+      key:
+        description: Idempotency key of the release attempt (set by the command)
+        type: string
+        required: false
+      image:
+        description: Build only this agent image; release only
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+# One nightly at a time, scheduled or by hand: two would move the same tags.
+concurrency:
+  group: ${{ (inputs.mode || 'nightly') == 'nightly' && 'images-nightly' || format('images-{0}-{1}', inputs.mode, inputs.key || github.run_id) }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  MODE: ${{ inputs.mode || 'nightly' }}
+  # BuildKit, pinned: v0.35.2
+  BUILDKIT_IMAGE: moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      agents: ${{ steps.plan.outputs.agents }}
+      images: ${{ steps.plan.outputs.images }}
+      version: ${{ steps.plan.outputs.version }}
+      created: ${{ steps.plan.outputs.created }}
+    steps:
+      - name: The dispatched ref must be the release commit
+        if: ${{ env.MODE != 'nightly' }}
+        env:
+          COMMIT: ${{ inputs.commit }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          [ "$GITHUB_SHA" = "$COMMIT" ] || { echo "dispatched at $GITHUB_SHA, not $COMMIT" >&2; exit 1; }
+          [[ "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be vX.Y.Z" >&2; exit 1; }
+      # A schedule always runs on the default branch; a dispatch may not. This
+      # stops a mistake, not somebody who may edit this file on a branch.
+      - name: A nightly is published from the default branch only
+        if: ${{ env.MODE == 'nightly' && github.event_name == 'workflow_dispatch' }}
+        env:
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "a nightly runs on the default branch, not on $REF" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)
+        with:
+          toolchain: "1.94.0"
+      - name: Which images, and one version and build date for all of them
+        id: plan
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          ONLY_IMAGE: ${{ inputs.image }}
+        run: |
+          plan=$(cargo run --locked --quiet -p xtask -- images plan)
+          if [ -n "$ONLY_IMAGE" ]; then
+            [ "$MODE" = release ] || { echo "one image alone is built for a release only" >&2; exit 1; }
+            plan=$(jq -ce --arg i "$ONLY_IMAGE" \
+              'select(any(.agents[]; . == $i)) | .agents = [$i] | .images |= map(select(.name == $i))' <<<"$plan") \
+              || { echo "$ONLY_IMAGE is not a published agent image" >&2; exit 1; }
+          fi
+          echo "agents=$(jq -c .agents <<<"$plan")" >> "$GITHUB_OUTPUT"
+          echo "images=$(jq -c '[.images[].name]' <<<"$plan")" >> "$GITHUB_OUTPUT"
+          if [ "$MODE" = nightly ]; then
+            echo "version=nightly-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+          fi
+          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          cargo run --locked --quiet -p xtask -- images check >> "$GITHUB_STEP_SUMMARY"
+
+  base:
+    name: Build awman-base (${{ matrix.platform.arch }})
+    needs: plan
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)
+        with:
+          toolchain: "1.94.0"
+      - name: Pinned builder
+        run: docker buildx create --name awman-images --driver docker-container --driver-opt "image=$BUILDKIT_IMAGE" --use
+      - name: Build, test in the image and export
+        env:
+          IMAGE_VERSION: ${{ needs.plan.outputs.version }}
+          CREATED: ${{ needs.plan.outputs.created }}
+        run: |
+          cargo run --locked --quiet -p xtask -- images build --image awman-base --out "$RUNNER_TEMP/out" \
+            --version "$IMAGE_VERSION" --commit "$GITHUB_SHA" --created "$CREATED"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-awman-base-${{ matrix.platform.arch }}
+          path: |
+            ${{ runner.temp }}/out/awman-base.tar
+            ${{ runner.temp }}/out/awman-base.platform.json
+          if-no-files-found: error
+          retention-days: 14
+
+  agent:
+    name: Build ${{ matrix.image }} (${{ matrix.platform.arch }})
+    needs: [plan, base]
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.agents) }}
+        platform:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)
+        with:
+          toolchain: "1.94.0"
+      - name: The base this run built
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-awman-base-${{ matrix.platform.arch }}
+          path: ${{ runner.temp }}/out
+      - name: Pinned builder
+        run: docker buildx create --name awman-images --driver docker-container --driver-opt "image=$BUILDKIT_IMAGE" --use
+      - name: Build, test in the image and export
+        env:
+          IMAGE: ${{ matrix.image }}
+          IMAGE_VERSION: ${{ needs.plan.outputs.version }}
+          CREATED: ${{ needs.plan.outputs.created }}
+        run: |
+          cargo run --locked --quiet -p xtask -- images build --image "$IMAGE" --out "$RUNNER_TEMP/out" \
+            --base "$RUNNER_TEMP/out/awman-base" \
+            --version "$IMAGE_VERSION" --commit "$GITHUB_SHA" --created "$CREATED"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.image }}-${{ matrix.platform.arch }}
+          path: |
+            ${{ runner.temp }}/out/${{ matrix.image }}.tar
+            ${{ runner.temp }}/out/${{ matrix.image }}.platform.json
+          if-no-files-found: error
+          retention-days: 14
+
+  # awman's own import checks, on the exact archives that will be pushed. One
+  # job per architecture compiles the test once and runs it per image, so one
+  # refused image does not hide the others.
+  accept:
+    name: awman accepts the images (${{ matrix.platform.arch }})
+    needs: [plan, base, agent]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 45
+    # Image name to SHA-256, one output per architecture: only the matrix leg
+    # of that architecture sets it. An output cannot be written by another job
+    # of this run; an artifact could be.
+    outputs:
+      accepted_amd64: ${{ steps.accept.outputs.accepted_amd64 }}
+      accepted_arm64: ${{ steps.accept.outputs.accepted_arm64 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)
+        with:
+          toolchain: "1.94.0"
+      - name: Every image this architecture built
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*-${{ matrix.platform.arch }}
+          path: ${{ runner.temp }}/built
+      - name: Run awman's image checks on each archive
+        id: accept
+        env:
+          IMAGES: ${{ needs.plan.outputs.images }}
+          ARCH: ${{ matrix.platform.arch }}
+        run: |
+          cargo xtask test install-runner
+          accepted='{}'
+          status=0
+          for image in $(jq -r '.[]' <<<"$IMAGES"); do
+            tar="$RUNNER_TEMP/built/image-$image-$ARCH/$image.tar"
+            if [ ! -f "$tar" ]; then
+              echo "::error::$image ($ARCH) was not built" | tee -a "$GITHUB_STEP_SUMMARY"
+              status=1
+              continue
+            fi
+            one="$RUNNER_TEMP/one/$image"
+            mkdir -p "$one"
+            ln "$tar" "$one/$image.tar"
+            if AWMAN_TEST_HOST_RESOURCES="agent-images=$one" \
+                bash tools/ci-test-home.sh cargo xtask test run --suite boundary-agent-images \
+                --evidence-dir "$RUNNER_TEMP/evidence/$image"; then
+              sha=$(sha256sum "$tar" | cut -d ' ' -f 1)
+              accepted=$(jq -c --arg i "$image" --arg s "$sha" '. + {($i): $s}' <<<"$accepted")
+              echo "accepted: $image ($ARCH)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::awman refused $image ($ARCH)" | tee -a "$GITHUB_STEP_SUMMARY"
+              status=1
+            fi
+          done
+          # Written also when an image was refused: the others are published.
+          echo "accepted_$ARCH=$accepted" >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Test evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: accept-evidence-${{ matrix.platform.arch }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
+          retention-days: 30
+
+  publish:
+    name: Publish ${{ matrix.image }}
+    needs: [plan, base, agent, accept]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    env:
+      IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)
+        with:
+          toolchain: "1.94.0"
+      # Compiled before this job logs in anywhere, and without the variables
+      # that could ask for an identity token.
+      - name: Build the publishing tool
+        run: |
+          env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL cargo build --locked --quiet -p xtask
+          echo "XTASK=$PWD/target/debug/xtask" >> "$GITHUB_ENV"
+      - name: The tested amd64 archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ matrix.image }}-amd64
+          path: ${{ runner.temp }}/amd64
+      - name: The tested arm64 archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ matrix.image }}-arm64
+          path: ${{ runner.temp }}/arm64
+      # `assemble` takes the archives only with these hashes, and judges the
+      # unpacked bytes itself before it joins them. An image that awman did not
+      # accept on both architectures has no hash and stops here.
+      - name: Check the accepted archives, join the platforms and write the record
+        id: record
+        env:
+          IMAGE_VERSION: ${{ needs.plan.outputs.version }}
+          CREATED: ${{ needs.plan.outputs.created }}
+          ACCEPTED_AMD64: ${{ needs.accept.outputs.accepted_amd64 }}
+          ACCEPTED_ARM64: ${{ needs.accept.outputs.accepted_arm64 }}
+        run: |
+          sha() { jq -er --arg i "$IMAGE" '.[$i] // empty' <<<"$1" || { echo "$IMAGE ($2) was not accepted by awman" >&2; return 1; }; }
+          amd64=$(sha "$ACCEPTED_AMD64" amd64)
+          arm64=$(sha "$ACCEPTED_ARM64" arm64)
+          "$XTASK" images assemble --image "$IMAGE" \
+            --from "$RUNNER_TEMP/amd64" --sha256 "$amd64" --from "$RUNNER_TEMP/arm64" --sha256 "$arm64" \
+            --out "$RUNNER_TEMP/pub" \
+            --mode "$MODE" --version "$IMAGE_VERSION" --commit "$GITHUB_SHA" --created "$CREATED"
+          record="$RUNNER_TEMP/pub/image.json"
+          {
+            echo "repository=$(jq -r .repository "$record")"
+            echo "index=$(jq -r .index "$record")"
+            echo "amd64=$(jq -r '.platforms["linux/amd64"]' "$record")"
+            echo "arm64=$(jq -r '.platforms["linux/arm64"]' "$record")"
+          } >> "$GITHUB_OUTPUT"
+      # From the folders that `assemble` unpacked and checked, before the login.
+      - name: Pinned SBOM tool
+        env:
+          # From syft_1.57.2_checksums.txt of that release.
+          SYFT_VERSION: "1.57.2"
+          SYFT_SHA256: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
+        run: |
+          mkdir -p "$RUNNER_TEMP/syft"
+          curl -fsSL --retry 5 --retry-delay 2 -o "$RUNNER_TEMP/syft.tar.gz" \
+            "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          echo "$SYFT_SHA256  $RUNNER_TEMP/syft.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$RUNNER_TEMP/syft.tar.gz" -C "$RUNNER_TEMP/syft" syft
+      - name: SBOM of each platform
+        env:
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+          # Packages and licences, without per-file records: an attested
+          # document has a size limit, and this keeps well below it.
+          SYFT_FILE_METADATA_SELECTION: none
+        run: |
+          mkdir -p "$RUNNER_TEMP/sbom"
+          for arch in amd64 arm64; do
+            env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+              "$RUNNER_TEMP/syft/syft" scan "oci-dir:$RUNNER_TEMP/pub/$arch" \
+              --source-name "$IMAGE" -o "spdx-json=$RUNNER_TEMP/sbom/$arch.spdx.json"
+            jq -e '.spdxVersion == "SPDX-2.3" and (.packages | length > 100)' "$RUNNER_TEMP/sbom/$arch.spdx.json" >/dev/null \
+              || { echo "the $arch SBOM is empty or of another version" >&2; exit 1; }
+          done
+      - name: Registry login with this job's token
+        if: ${{ env.MODE != 'rehearse' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+      - name: Did anything change since the current nightly
+        id: decide
+        run: |
+          if [ "$MODE" = nightly ]; then
+            "$XTASK" images nightly-decide --record "$RUNNER_TEMP/pub/image.json" \
+              2> >(tee -a "$GITHUB_STEP_SUMMARY" >&2) >> "$GITHUB_OUTPUT"
+          elif [ "$MODE" = release ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Push by digest
+        if: ${{ steps.decide.outputs.publish == 'true' }}
+        run: |
+          "$XTASK" images push --record "$RUNNER_TEMP/pub/image.json" \
+            --layout "$RUNNER_TEMP/pub/$IMAGE"
+      - name: Attest the image
+        if: ${{ steps.decide.outputs.publish == 'true' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.record.outputs.repository }}
+          subject-digest: ${{ steps.record.outputs.index }}
+          push-to-registry: true
+      - name: Attest the amd64 SBOM
+        if: ${{ steps.decide.outputs.publish == 'true' }}
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ steps.record.outputs.repository }}
+          subject-digest: ${{ steps.record.outputs.amd64 }}
+          sbom-path: ${{ runner.temp }}/sbom/amd64.spdx.json
+          push-to-registry: true
+      - name: Attest the arm64 SBOM
+        if: ${{ steps.decide.outputs.publish == 'true' }}
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ steps.record.outputs.repository }}
+          subject-digest: ${{ steps.record.outputs.arm64 }}
+          sbom-path: ${{ runner.temp }}/sbom/arm64.spdx.json
+          push-to-registry: true
+      - name: Attest the record
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/pub/image.json
+      - name: Move nightly, after everything else
+        if: ${{ env.MODE == 'nightly' && steps.decide.outputs.publish == 'true' }}
+        run: |
+          "$XTASK" images tag-nightly --record "$RUNNER_TEMP/pub/image.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The record
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-record-${{ matrix.image }}
+          path: ${{ runner.temp }}/pub/image.json
+          if-no-files-found: error
+          retention-days: 90
+
+  # Old nightlies and what nothing refers to any more. Never what a release
+  # tag reaches: the plan starts from what must stay and deletes nothing when
+  # it cannot build that list (xtask/src/images/cleanup.rs).
+  cleanup:
+    name: Clean up ${{ matrix.image }}
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (inputs.mode || 'nightly') == 'nightly' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Two clean-ups of one package would shift each other's listing.
+    concurrency:
+      group: images-cleanup-${{ matrix.image }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)
+        with:
+          toolchain: "1.94.0"
+      # Compiled before this job has a token in its environment.
+      - name: Build the tool
+        run: |
+          cargo build --locked --quiet -p xtask
+          echo "XTASK=$PWD/target/debug/xtask" >> "$GITHUB_ENV"
+      - name: Remove old nightlies
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          IMAGE: ${{ matrix.image }}
+          OWNER: ${{ github.repository_owner }}
+          OWNER_TYPE: ${{ github.event.repository.owner.type }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          user=()
+          [ "$OWNER_TYPE" != User ] || user=(--user)
+          "$XTASK" images cleanup --image "$IMAGE" --owner "$OWNER" "${user[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # A release tag on an image never moves. The registry cannot enforce that,
+  # so every night compares each `vX.Y.Z` image tag with the digest that
+  # release sealed (seal.json on its state branch, which must hash to the seal
+  # line of the annotated Git tag). It starts from the published releases, and
+  # from the first one with images on a missing branch, seal or tag fails
+  # (xtask/src/images/audit.rs). Reads only.
+  release-tags:
+    name: Release tags still name their sealed digests
+    if: ${{ (inputs.mode || 'nightly') == 'nightly' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)
+        with:
+          toolchain: "1.94.0"
+      # Compiled before this job has a token in its environment.
+      - name: Build the tool
+        run: |
+          cargo build --locked --quiet -p xtask
+          echo "XTASK=$PWD/target/debug/xtask" >> "$GITHUB_ENV"
+      - name: Collect releases, annotated tags and seals
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dir="$RUNNER_TEMP/releases"
+          mkdir -p "$dir/tags" "$dir/seals" "$dir/late"
+          # An error of the API ends the step: only a complete answer counts.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | .tag_name' > "$dir/all"
+          { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' "$dir/all" || true; } > "$dir/published"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --force origin \
+            'refs/tags/v*:refs/tags/v*' 'refs/heads/awman-release-state/v*:refs/awman/release-state/v*'
+          # From here on everything is local: what is not there does not exist.
+          # A version without its file is judged by the next step.
+          git for-each-ref --format='%(refname:lstrip=2) %(objecttype)' 'refs/tags/v*' > "$dir/refs"
+          while read -r version type; do
+            [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$type" = tag ]] || continue
+            git cat-file tag "refs/tags/$version" > "$dir/tags/$version"
+          done < "$dir/refs"
+          git for-each-ref --format='%(refname:lstrip=3)' 'refs/awman/release-state/v*' > "$dir/states"
+          while read -r version; do
+            [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+            if git cat-file -e "refs/awman/release-state/$version:seal.json" 2>/dev/null; then
+              git cat-file blob "refs/awman/release-state/$version:seal.json" > "$dir/seals/$version"
+            fi
+            # Images that followed a release which left them out.
+            git ls-tree --name-only "refs/awman/release-state/$version" > "$dir/files"
+            while read -r file; do
+              [[ "$file" =~ ^late-image-[a-z0-9-]+\.json$ ]] || continue
+              mkdir -p "$dir/late/$version"
+              git cat-file blob "refs/awman/release-state/$version:$file" > "$dir/late/$version/$file"
+            done < "$dir/files"
+          done < "$dir/states"
+      - name: Compare each release tag with its sealed digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          "$XTASK" images check-release-tags --releases "$RUNNER_TEMP/releases" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+  verdict:
+    name: verdict
+    needs: [plan, base, agent, accept, publish, cleanup, release-tags]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Every image has a record, or the run is red and names it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+          IMAGES: ${{ needs.plan.outputs.images }}
+        run: |
+          status=0
+          [ -n "$IMAGES" ] || { echo "FAIL: no plan" | tee -a "$GITHUB_STEP_SUMMARY" >&2; exit 1; }
+          # The listing is read up to three times: an API hiccup must not turn a good run red.
+          names=""
+          for attempt in 1 2 3; do
+            if names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].name'); then break; fi
+            [ "$attempt" != 3 ] || { echo "FAIL: could not list this run's artifacts" | tee -a "$GITHUB_STEP_SUMMARY" >&2; exit 1; }
+            sleep 10
+          done
+          for image in $(jq -r '.[]' <<<"$IMAGES"); do
+            if grep -qx "image-record-$image" <<<"$names"; then
+              echo "ok: $image" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "FAIL: $image was not built, tested and recorded; its published tags are unchanged" | tee -a "$GITHUB_STEP_SUMMARY" >&2
+              status=1
+            fi
+          done
+          # The records are artifacts, which any job of this run could write;
+          # the results of the jobs are not.
+          for job in plan base agent accept publish cleanup release-tags; do
+            result="$(jq -r --arg j "$job" '.[$j].result' <<<"$NEEDS")"
+            case "$job" in cleanup | release-tags) [ "$MODE" = nightly ] || continue ;; esac
+            if [ "$result" != success ]; then
+              echo "FAIL: $job: $result" | tee -a "$GITHUB_STEP_SUMMARY" >&2
+              status=1
+            fi
+          done
+          exit "$status"
+
+  # A scheduled nightly that fails for the same image two nights running
+  # opens one issue for that image, or adds to the open one; the night it
+  # passes again closes it. The only job that may write issues.
+  report:
+    name: Report an image that keeps failing
+    needs: [plan, verdict]
+    if: ${{ always() && github.event_name == 'schedule' && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - name: Open, update or close one issue per image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGES: ${{ needs.plan.outputs.images }}
+          WORKFLOW: images.yml
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          records() { gh api "$repo/actions/runs/$1/artifacts?per_page=100" --jq '.artifacts[].name'; }
+          now=$(records "$GITHUB_RUN_ID")
+          # The scheduled run before this one.
+          previous=$(gh api "$repo/actions/workflows/$WORKFLOW/runs?event=schedule&status=completed&per_page=5" \
+            --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID)][0].id // empty")
+          before=""
+          [ -z "$previous" ] || before=$(records "$previous")
+          for image in $(jq -r '.[]' <<<"$IMAGES"); do
+            title="Nightly image $image keeps failing"
+            number=$(gh api "$repo/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+              --jq "[.[] | select(.pull_request == null and .title == \"$title\")][0].number // empty")
+            if grep -qx "image-record-$image" <<<"$now"; then
+              if [ -n "$number" ]; then
+                gh api -X POST "$repo/issues/$number/comments" -f body="The nightly passed again for \`$image\`: $run_url" >/dev/null
+                gh api -X PATCH "$repo/issues/$number" -f state=closed >/dev/null
+              fi
+              continue
+            fi
+            body="The nightly build of \`$image\` failed on $(date -u +%F): $run_url
+
+          Its \`nightly\` tag was not moved and still names the last build that passed."
+            if [ -n "$number" ]; then
+              gh api -X POST "$repo/issues/$number/comments" -f body="$body" >/dev/null
+            elif [ -n "$previous" ] && ! grep -qx "image-record-$image" <<<"$before"; then
+              gh api -X POST "$repo/issues" -f title="$title" -f body="$body" >/dev/null
+            fi
+          done

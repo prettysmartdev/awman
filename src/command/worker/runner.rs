@@ -2,9 +2,11 @@
 use super::*;
 use crate::command::commands::api_server::{
     event_bus::{EventBus, EventBusSender},
+    owned_runtime::{CommandContainers, CommandStops},
     queue_worker::{LeasePostProcess, QueueWorker, QueueWorkerDeps},
 };
 use crate::data::{
+    command_cleanups::CleanupReason,
     execution_event::{CommandStatusKind, EventPayload, ExecutionEvent},
     fs::api_db::{CommandFailure, CommandResult},
     session::{Session, SessionOpenOptions, SessionType},
@@ -76,6 +78,19 @@ pub(super) fn secret_redaction(
     redaction
 }
 
+/// A stop of the job's containers was not confirmed: keep trying.
+pub(super) fn hold_until_gone(
+    store: &Arc<crate::data::fs::api_db::SqliteSessionStore>,
+    job_id: &str,
+) {
+    let job = crate::data::ids::CommandId::parse(job_id).expect("generated job id");
+    if let Err(error) =
+        CommandCleanupStore::new(store.clone()).insert(&job, CleanupReason::StopNotConfirmed)
+    {
+        tracing::error!(%error, id = %job_id, "failed to record the cleanup of a lease");
+    }
+}
+
 /// Restart never re-executes a lease; a durable name marker identifies lost values.
 pub(super) fn restart_release(record: &LeaseRecord) -> ReleaseRequest<CommandResult> {
     if record.secret_names.is_empty() {
@@ -119,19 +134,20 @@ struct FencedApi {
 }
 impl FencedApi {
     fn check(&self) -> RunResult<()> {
-        if self.control.may_report() && !self.session.is_revoked() {
+        if self.session.is_revoked() {
+            self.control.fence_revoked();
+        }
+        if self.control.may_report() {
             Ok(())
         } else {
-            self.control.fence();
             Err(WorkerEngineError::LeaseLost)
         }
     }
     fn observe<T>(&self, result: RunResult<T>) -> RunResult<T> {
-        if matches!(
-            &result,
-            Err(WorkerEngineError::LeaseLost | WorkerEngineError::LinkRevoked)
-        ) {
-            self.control.fence();
+        match &result {
+            Err(WorkerEngineError::LeaseLost) => self.control.fence(),
+            Err(WorkerEngineError::LinkRevoked) => self.control.fence_revoked(),
+            _ => {}
         }
         result
     }
@@ -615,7 +631,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
             let monitor_session = session.clone();
             let monitor_done = active.done.clone();
             let revocation = tokio::spawn(async move {
-                tokio::select! { _ = monitor_session.revoked().cancelled_owned() => monitor_active.control.fence(), _ = monitor_done.cancelled() => {} }
+                tokio::select! { _ = monitor_session.revoked().cancelled_owned() => monitor_active.control.fence_revoked(), _ = monitor_done.cancelled() => {} }
             });
             let timeout_done = active.done.clone();
             let timeout_control = active.control.clone();
@@ -659,7 +675,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
                 finish.release.clone()
             };
             if session.is_revoked() {
-                active.control.fence();
+                active.control.fence_revoked();
             }
             redaction.redact_result(&mut result);
             let request = request.map(|(reason, message)| {
@@ -1068,14 +1084,19 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
             None
         };
         let stop_containers = || async {
-            if let Err(error) =
-                crate::command::commands::api_server::owned_runtime::stop_command_containers(
+            // The run itself ends its phase containers, and may already be in
+            // the teardown that this cancel started.
+            if let Err(error) = CommandContainers::of(&job_id)
+                .agents_only()
+                .stop(
                     self.shared.engines.runtime.clone(),
-                    &job_id,
+                    crate::engine::agent_runtime::StopRequest::graceful(),
                 )
                 .await
+                .and_then(CommandStops::into_result)
             {
                 tracing::error!(%error, id = %job_id, "failed to stop cancelled command containers");
+                hold_until_gone(&self.shared.store, &job_id);
                 // The work server must not take the workspace as free,
                 // whoever cancelled the job.
                 let mut finish = active.finish.lock().unwrap();
@@ -1181,14 +1202,23 @@ async fn terminal_report(
     session: &WspSession,
     report: impl std::future::Future<Output = RunResult<()>>,
 ) -> RunResult<()> {
-    if !control.may_report() || session.is_revoked() {
-        control.fence();
+    let may_report = || {
+        if session.is_revoked() {
+            control.fence_revoked();
+        }
+        control.may_report()
+    };
+    if !may_report() {
         return Err(WorkerEngineError::LeaseLost);
     }
     tokio::select! {
         biased;
-        _ = async { loop { if !control.may_report() || session.is_revoked() { control.fence(); break; } tokio::time::sleep(Duration::from_millis(10)).await; } } => Err(WorkerEngineError::LeaseLost),
-        result = report => { if !control.may_report() || session.is_revoked() { control.fence(); Err(WorkerEngineError::LeaseLost) } else { result } },
+        _ = control.lease_fence().ended() => Err(WorkerEngineError::LeaseLost),
+        _ = session.revoked().cancelled_owned() => {
+            control.fence_revoked();
+            Err(WorkerEngineError::LeaseLost)
+        }
+        result = report => if may_report() { result } else { Err(WorkerEngineError::LeaseLost) },
     }
 }
 
@@ -1227,29 +1257,10 @@ pub(super) async fn drain_events(
     mut events: tokio::task::JoinHandle<RunResult<u64>>,
     control: &HeartbeatControl,
 ) -> Result<(), String> {
-    let mut expiry = control.expiry_watch();
-    let fenced = control.fenced();
-    loop {
-        let remaining = (*expiry.borrow_and_update() - Utc::now())
-            .to_std()
-            .unwrap_or_default();
-        tokio::select! {
-            biased;
-            _ = fenced.cancelled() => break,
-            _ = tokio::time::sleep(remaining) => { control.fence(); break; },
-            result = &mut events => return result.map_err(|e| e.to_string())?.map(|_| ()).map_err(|e| e.to_string()),
-            changed = expiry.changed() => {
-                if changed.is_err() {
-                    tokio::select! {
-                        biased;
-                        _ = fenced.cancelled() => {},
-                        _ = tokio::time::sleep(remaining) => control.fence(),
-                        result = &mut events => return result.map_err(|e| e.to_string())?.map(|_| ()).map_err(|e| e.to_string()),
-                    }
-                    break;
-                }
-            },
-        }
+    tokio::select! {
+        biased;
+        _ = control.lease_fence().ended() => {}
+        result = &mut events => return result.map_err(|e| e.to_string())?.map(|_| ()).map_err(|e| e.to_string()),
     }
     events.abort();
     let _ = events.await;
