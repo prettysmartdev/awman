@@ -25,6 +25,9 @@ from = "debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512
 # Limits are about 25% above the sizes measured on linux/amd64 on 2026-12-27
 # (base 288, codex 484, opencode 366, opencode-v2 410, claude 449).
 max_compressed_mib = 360
+# Licence texts that software in the base ships without; added under
+# /usr/share/licenses/awman-base/ by the image build.
+notices = "base"
 # What the image test proves is present and runs (docs/11-runtimes.md lists the same).
 tools = [
   "git", "git-lfs", "gh", "ssh",

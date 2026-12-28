@@ -160,7 +160,7 @@ template has no entry, and when `images-check.yml` differs from `images.yml`.
 | Job of `images.yml` | Does | Writes |
 |---|---|---|
 | plan | validates the inputs and the commit, lists the images | nothing |
-| base, agent | build each image once per platform on a native hosted runner, test it from the inside, export it as an OCI layout archive and check that from the host | nothing |
+| base, agent | build each image once per platform on a native hosted runner, test it from the inside, export it as an OCI layout archive, run the offline test again on the exported digest and check the export from the host | nothing |
 | accept | runs `boundary-agent-images` ([testing.md](testing.md#default-agent-images)) on each archive and reports the SHA-256 of each accepted one as a job output (`accepted_amd64`, `accepted_arm64`), which no other job can overwrite as it could an artifact | nothing |
 | publish | hashes the archives against those outputs, unpacks them itself, checks configuration and layers again without running anything from the image (`xtask/src/images/inspect.rs`), joins both platforms, makes one SBOM per platform with a checksum-pinned `syft`, pushes by digest, attests the image, the SBOMs and the record, then moves the nightly tags | `packages`, `id-token`, `attestations` |
 | cleanup | removes old versions (nightly only) | `packages` |

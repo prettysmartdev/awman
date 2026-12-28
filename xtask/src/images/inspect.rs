@@ -364,7 +364,10 @@ fn scan_layers(p: &oci::Platform, rules: &Rules) -> Result<Vec<String>> {
             format!("sha256:{}", sha256_file(&file)?) == *digest,
             "layer {digest} does not match its digest"
         );
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(file)?));
+        // A gzip file may have several members. Container runtimes read all of
+        // them, so a reader that stops after the first would miss files.
+        let mut archive =
+            tar::Archive::new(flate2::read::MultiGzDecoder::new(fs::File::open(file)?));
         for entry in archive.entries()? {
             let mut entry = entry?;
             let path = normal(&entry.path()?.to_string_lossy());
@@ -649,6 +652,44 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    /// Container runtimes read every member of a gzip layer, so the check must.
+    #[test]
+    fn a_file_in_a_later_gzip_member_is_found() {
+        use std::io::Write;
+        let tar = |files: &[(&str, u32, &str)]| {
+            let mut tar = tar::Builder::new(Vec::new());
+            for (path, mode, body) in files {
+                let mut h = tar::Header::new_gnu();
+                h.set_mode(*mode);
+                h.set_size(body.len() as u64);
+                tar.append_data(&mut h, path, body.as_bytes()).unwrap();
+            }
+            tar.into_inner().unwrap()
+        };
+        let accounts = good_accounts();
+        let text = |i: usize| std::str::from_utf8(&accounts[i].body).unwrap();
+        let first = tar(&[
+            ("etc/passwd", 0o644, text(0)),
+            ("etc/shadow", 0o640, text(1)),
+        ]);
+        let second = tar(&[("usr/bin/rootshell", 0o4755, "x")]);
+        // Without the two zero blocks that end the first archive.
+        let gz = |bytes: &[u8]| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(bytes).unwrap();
+            gz.finish().unwrap()
+        };
+        let layer = [gz(&first[..first.len() - 1024]), gz(&second)].concat();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut p = layout(tmp.path(), "amd64", config(), &accounts);
+        let digest = format!("sha256:{}", crate::release::util::sha256(&layer));
+        fs::write(oci::blob_path(tmp.path(), &digest).unwrap(), &layer).unwrap();
+        p.layers = vec![(digest, layer.len() as u64)];
+        let err = check(&p, &rules(&allowed(), &[])).unwrap_err();
+        assert!(format!("{err:#}").contains("/usr/bin/rootshell"), "{err:#}");
     }
 
     #[test]

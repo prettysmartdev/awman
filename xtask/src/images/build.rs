@@ -96,19 +96,44 @@ pub fn render(template: &str, image: &Image, list: &ImageList) -> Result<String>
         "\n\n# ── Added by `cargo xtask images build` ──\nFROM awman-image AS awman-published\n",
     );
     if image.notices.is_some() {
-        text.push_str("COPY --from=awman-notices / /usr/share/licenses/awman-agent/\n");
+        text.push_str(&format!(
+            "COPY --from=awman-notices / {}/\n",
+            notices_target(image)
+        ));
     }
-    text.push_str("\nFROM awman-published AS awman-verify\n");
+    text.push_str(&verify_stages("awman-published", image, true));
+    Ok(text)
+}
+
+/// Where an image keeps the licence texts awman adds. An agent image has its
+/// own folder beside the one it inherits from the base.
+fn notices_target(image: &Image) -> &'static str {
+    match image.agent {
+        Some(_) => "/usr/share/licenses/awman-agent",
+        None => "/usr/share/licenses/awman-base",
+    }
+}
+
+/// The stages that test `from` as the user an agent runs as, and hand the
+/// results out. The offline part has no network.
+fn verify_stages(from: &str, image: &Image, installers: bool) -> String {
+    let mut text = format!("\nFROM {from} AS awman-verify\n");
     if image.agent.is_none() {
         // The base ends as root for `FROM` users; agents run on it as awman.
         text.push_str("USER awman\nENV HOME=/home/awman\nWORKDIR /workspace\n");
     }
     text.push_str(
-        "RUN --network=none --mount=type=bind,from=awman-checks,target=/awman-checks \\\n    bash /awman-checks/verify.sh offline\n\
-         RUN --mount=type=bind,from=awman-checks,target=/awman-checks \\\n    bash /awman-checks/verify.sh installers\n\n\
-         FROM scratch AS awman-report\nCOPY --from=awman-verify /tmp/awman-verify/ /\n",
+        "RUN --network=none --mount=type=bind,from=awman-checks,target=/awman-checks \\\n    bash /awman-checks/verify.sh offline\n",
     );
-    Ok(text)
+    if installers {
+        text.push_str(
+            "RUN --mount=type=bind,from=awman-checks,target=/awman-checks \\\n    bash /awman-checks/verify.sh installers\n",
+        );
+    }
+    text.push_str(
+        "\nFROM scratch AS awman-report\nCOPY --from=awman-verify /tmp/awman-verify/ /\n",
+    );
+    text
 }
 
 /// Everything in the repository that decides what the image holds.
@@ -295,7 +320,7 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
             "KIND={kind}\nTOOLS=\"{}\"\nVERSION_CMD=\"{}\"\nNOTICES=\"{}\"\n",
             list.base.tools.join(" "),
             image.version.join(" "),
-            image.notices.clone().unwrap_or_default()
+            image.notices.as_ref().map_or("", |_| notices_target(image))
         ),
     )?;
     if let Some(dir) = &image.notices {
@@ -337,13 +362,9 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
     let context = work.join("context").display().to_string();
 
     // 1. Build and test. The test stages sit on top of the image's own
-    //    layers. Step 2 exports those layers from the builder's cache.
-    //    NOT PROVEN: that nothing was built again in between. If the builder
-    //    dropped a layer from its cache, an unpinned installer would run a
-    //    second time and the export would hold a layer that the in-image test
-    //    did not see. The version label below comes from the test, so
-    //    comparing it catches a changed label, not such a layer. Every host
-    //    check (`inspect`) and awman's import check read the export itself.
+    //    layers. Step 2 exports those layers from the builder's cache. If the
+    //    builder dropped one in between, an unpinned installer runs a second
+    //    time, so step 3 tests the exported bytes themselves.
     let report = work.join("report");
     let mut args = common.clone();
     args.extend([
@@ -379,7 +400,7 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
         (req.version, req.commit, req.created),
     );
     let tar_path = req.out.join(format!("{name}.tar"));
-    let mut args = common;
+    let mut args = common.clone();
     for (k, v) in &labels {
         args.push("--label".into());
         args.push(format!("{k}={v}"));
@@ -394,7 +415,7 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
             "type=oci,dest={},compression=gzip,force-compression=true,oci-mediatypes=true",
             tar_path.display()
         ),
-        context,
+        context.clone(),
     ]);
     buildx(&args)?;
     let layout = req.out.join(name);
@@ -403,13 +424,48 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
     }
     oci::unpack_archive(&tar_path, &layout)?;
 
-    // 3. Hold the exported bytes against the rules.
+    // 3. The offline test again, on the exported manifest by digest.
     let exported = oci::read_platform(&layout)?;
     ensure!(
         exported.platform == platform,
         "{name}: exported {}",
         exported.platform
     );
+    let dockerfile = work.join("Dockerfile.exported");
+    fs::write(&dockerfile, verify_stages("awman-exported", image, false))?;
+    let report = work.join("report-exported");
+    buildx(&[
+        "--file".into(),
+        dockerfile.display().to_string(),
+        "--platform".into(),
+        platform.into(),
+        "--build-context".into(),
+        format!("awman-checks={}", abs(&work.join("checks"))?.display()),
+        "--build-context".into(),
+        format!(
+            "awman-exported=oci-layout://{}@{}",
+            abs(&layout)?.display(),
+            exported.manifest
+        ),
+        "--target".into(),
+        "awman-report".into(),
+        "--output".into(),
+        format!("type=local,dest={}", report.display()),
+        context,
+    ])?;
+    ensure!(
+        read_report(&report, "offline")? == "ok",
+        "{name}: the exported image did not finish the in-image test"
+    );
+    if let Some(tested) = &agent_version {
+        let found = read_report(&report, "agent-version")?;
+        ensure!(
+            found == *tested,
+            "{name}: the exported image holds version {found}, but {tested} was built and tested"
+        );
+    }
+
+    // 4. Hold the exported bytes against the rules.
     inspect::check(
         &exported,
         &inspect::Rules {
@@ -482,6 +538,11 @@ mod tests {
                 .next()
                 .unwrap();
             assert!(!published.contains("RUN "), "{published}");
+            // The export is tested by the same stages, without a network.
+            let again = verify_stages("awman-exported", &image, false);
+            assert!(again.contains("FROM awman-exported AS awman-verify"));
+            assert!(again.contains("--network=none"));
+            assert!(again.contains("verify.sh offline") && !again.contains("installers"));
         }
     }
 

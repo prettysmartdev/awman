@@ -14,7 +14,7 @@
 #   verify.sh installers   npm, pip, uv and rustup install into the home folder
 #
 # Inputs come from /awman-checks/expect.env, written by xtask:
-#   KIND=base|agent  TOOLS="git gh …"  VERSION_CMD="codex --version"
+#   KIND=base|agent  TOOLS="git gh …"  VERSION_CMD="codex --version"  NOTICES=<folder>
 # Results go to /tmp/awman-verify/, which the build exports.
 set -euo pipefail
 # shellcheck disable=SC1091
@@ -76,11 +76,11 @@ offline() {
     [ -n "$version" ] || fail "\`$VERSION_CMD\` printed no version: $raw"
     printf '%s\n' "$version" > "$out/agent-version"
     printf '%s\n' "$raw" > "$out/agent-version.raw"
-    # The licence texts awman adds are readable.
-    if [ -n "${NOTICES:-}" ]; then
-      [ -r /usr/share/licenses/awman-agent/README.txt ] || fail "licence notices are missing"
-    fi
   fi
+  # The licence texts awman adds are readable, also those from the base.
+  for d in /usr/share/licenses/awman-base ${NOTICES:-}; do
+    [ -r "$d/README.txt" ] || fail "licence notices are missing in $d"
+  done
   echo ok > "$out/offline"
 }
 

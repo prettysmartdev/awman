@@ -32,6 +32,9 @@ pub struct Base {
     pub from: String,
     pub max_compressed_mib: u64,
     pub tools: Vec<String>,
+    /// As for an agent: licence texts to add.
+    #[serde(default)]
+    pub notices: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,7 +116,7 @@ impl ImageList {
             agent: None,
             version: Vec::new(),
             max_compressed_mib: self.base.max_compressed_mib,
-            notices: None,
+            notices: self.base.notices.clone(),
         }];
         for a in self.agents.iter().filter(|a| a.published()) {
             let name = format!("awman-{}", a.name);
@@ -161,9 +164,12 @@ pub fn parse(text: &str) -> Result<ImageList> {
         list.platforms == ["linux/amd64", "linux/arm64"],
         "{LIST_PATH}: platforms must be linux/amd64 and linux/arm64"
     );
+    // An image pushed by digest can wait this long for its release tag: its
+    // archives allow a rerun for 14 days, and the evidence of that rerun is
+    // valid for another 14.
     ensure!(
-        list.nightly_keep_days >= 15,
-        "{LIST_PATH}: nightly_keep_days must outlast the 14 days a sealed release may wait"
+        list.nightly_keep_days > 28,
+        "{LIST_PATH}: nightly_keep_days must be more than the 28 days an untagged release image may wait"
     );
     ensure!(
         list.nightly_refresh_days >= 1,
