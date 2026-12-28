@@ -25,12 +25,18 @@ impl World {
 /// one line of work. One test can't hold it: the daemon starts some twenty
 /// processes for each snapshot, and a component test has a minute.
 const SNAPSHOTS: u64 = 1000;
+#[cfg(not(target_os = "macos"))]
 const SNAPSHOTS_PER_CASE: u64 = 50;
 const COMMANDS: u64 = 100;
+#[cfg(not(target_os = "macos"))]
 const COMMANDS_PER_CASE: u64 = 10;
 
+#[cfg(not(target_os = "macos"))]
 async fn snapshots_leave_a_bounded_remote(id: &'static str, case: u64) {
-    let before = case * SNAPSHOTS_PER_CASE;
+    snapshots_from(id, case * SNAPSHOTS_PER_CASE, SNAPSHOTS_PER_CASE).await;
+}
+
+async fn snapshots_from(id: &'static str, before: u64, count: u64) {
     assert!(before < SNAPSHOTS);
     let mut world = World::start(id).await;
     let mut kept = Value::Null;
@@ -44,7 +50,7 @@ async fn snapshots_leave_a_bounded_remote(id: &'static str, case: u64) {
         kept = json!(last.to_string());
     }
     let session = world.ready(json!({})).await;
-    for number in before + 1..=before + SNAPSHOTS_PER_CASE {
+    for number in before + 1..=before + count {
         session.write("new.txt", &format!("version {number}"));
         let body = json!({"lease_epoch": 1, "stored": kept});
         let (taken, new, state) = session.post_settled(body).await;
@@ -59,7 +65,7 @@ async fn snapshots_leave_a_bounded_remote(id: &'static str, case: u64) {
 
     drop(session);
     world.other_machine().await;
-    let last = format!("version {}", before + SNAPSHOTS_PER_CASE);
+    let last = format!("version {}", before + count);
     let next = world.from(kept.as_str().unwrap()).await;
     assert_eq!(next.read("new.txt"), Some(last));
     drop(next);
@@ -70,8 +76,12 @@ async fn snapshots_leave_a_bounded_remote(id: &'static str, case: u64) {
     world.finish().await;
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn pushed_commands_leave_one_note(id: &'static str, case: u64) {
-    let before = case * COMMANDS_PER_CASE;
+    pushed_commands_from(id, case * COMMANDS_PER_CASE, COMMANDS_PER_CASE).await;
+}
+
+async fn pushed_commands_from(id: &'static str, before: u64, count: u64) {
     assert!(before < COMMANDS);
     let world = World::start(id).await;
     if before > 0 {
@@ -82,7 +92,7 @@ async fn pushed_commands_leave_one_note(id: &'static str, case: u64) {
     let session = world.ready(json!({"push": true})).await;
     session.write("new.txt", "a snapshot");
     let snapshot = session.take(1, true).await;
-    for number in before + 1..=before + COMMANDS_PER_CASE {
+    for number in before + 1..=before + count {
         session.write("a", &format!("turn {number}"));
         session.command().await;
         assert_eq!(
@@ -102,6 +112,7 @@ async fn pushed_commands_leave_one_note(id: &'static str, case: u64) {
     world.finish().await;
 }
 
+#[cfg(not(target_os = "macos"))]
 macro_rules! cases {
     ($run:ident: $($name:ident $case:literal)*) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -112,6 +123,10 @@ macro_rules! cases {
     )*};
 }
 
+// The whole line runs where a snapshot's processes start quickly. Elsewhere
+// starting them takes most of a case's minute, and a short line from the
+// middle of the work is run instead.
+#[cfg(not(target_os = "macos"))]
 cases!(snapshots_leave_a_bounded_remote:
     snapshots_0001_to_0050 0
     snapshots_0051_to_0100 1
@@ -135,6 +150,7 @@ cases!(snapshots_leave_a_bounded_remote:
     snapshots_0951_to_1000 19
 );
 
+#[cfg(not(target_os = "macos"))]
 cases!(pushed_commands_leave_one_note:
     pushed_commands_001_to_010 0
     pushed_commands_011_to_020 1
@@ -147,3 +163,17 @@ cases!(pushed_commands_leave_one_note:
     pushed_commands_081_to_090 8
     pushed_commands_091_to_100 9
 );
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_line_of_snapshots() {
+    let id = "daemon::session_snapshots::scale::a_short_line_of_snapshots";
+    snapshots_from(id, 500, 5).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_line_of_pushed_commands() {
+    let id = "daemon::session_snapshots::scale::a_short_line_of_pushed_commands";
+    pushed_commands_from(id, 50, 3).await;
+}
