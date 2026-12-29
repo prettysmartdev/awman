@@ -135,6 +135,25 @@ fn values_with_newlines_tabs_and_percent_round_trip() {
 }
 
 #[test]
+fn one_held_call_is_released_alone() {
+    let sandbox = sandbox("fake_cli::one_held_call_is_released_alone");
+    let fake = sandbox.install_fake(fake_cli_exe(), "slow");
+    fake.on(&[]).hold_until_released();
+    let mut first = sandbox.command("slow").spawn();
+    let held = fake.wait_until_held(Duration::from_secs(10));
+    let mut second = sandbox.command("slow").spawn();
+    awman_test_support::wait_for("both are held", Duration::from_secs(10), || {
+        let calls = fake.calls();
+        (calls.iter().filter(|call| call.held).count() == 2).then_some(())
+    });
+    fake.release_call(&held);
+    assert_eq!(first.wait(Duration::from_secs(10)), Exit::Code(0));
+    assert!(second.try_exit().is_none());
+    fake.release();
+    assert_eq!(second.wait(Duration::from_secs(10)), Exit::Code(0));
+}
+
+#[test]
 fn hold_blocks_until_released() {
     let sandbox = sandbox("fake_cli::hold_blocks_until_released");
     let fake = sandbox.install_fake(fake_cli_exe(), "slow");

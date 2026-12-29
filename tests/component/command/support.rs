@@ -84,6 +84,8 @@ pub fn prompt(text: &str) -> CommandSubmission {
     CommandSubmission {
         secrets: None,
         allow_remote_input: false,
+        on_restart: None,
+        lease_epoch: None,
         interaction: None,
         subcommand: "exec prompt".into(),
         args: vec![text.into()],

@@ -140,10 +140,20 @@ impl AgentRuntimeEngine for Runtime {
     fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
         Ok(vec![])
     }
+    fn list_all_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
+    fn list_all_with_label(&self, _: &str, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
     fn stats(&self, _: &AgentHandle) -> Result<AgentStats, EngineError> {
         panic!("runtime must not be reached")
     }
-    fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+    fn stop(
+        &self,
+        _: &AgentHandle,
+        _: &awman::engine::agent_runtime::StopRequest,
+    ) -> Result<awman::engine::agent_runtime::StopOutcome, EngineError> {
         panic!("runtime must not be reached")
     }
     fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
@@ -778,4 +788,30 @@ async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
     }
     drop(monitor);
     s.finish();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn aw_ready_preserves_image_semantics_and_prepare_only_skips_trust_and_ping() {
+    let f=fixture("command::prepare_only::aw_ready_preserves_image_semantics_and_prepare_only_skips_trust_and_ping",true);
+    let aw = f.sandbox.install_fake(support::fake_cli_exe(), "aw");
+    aw.on(&[]).stdout("ready");
+    let flags = |prepare| ReadyCommandFlags {
+        agent: Some("aw".into()),
+        ..flags(prepare, false)
+    };
+    let result = run(&f, flags(false)).await.unwrap();
+    assert!(result.images_ready);
+    std::fs::write(f.session.git_root().join("aw.toml"), "[aw]\nmanifest=1").unwrap();
+    let dir = f.sandbox.home().join(".aw/manifests");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("default.toml"), "[aw]\nmanifest=1").unwrap();
+    let err = run(&f, flags(false)).await.unwrap_err();
+    assert_eq!(
+        (err.code(), err.exit_code(), err.http_status()),
+        ("aw_manifest_untrusted", 2, 403)
+    );
+    assert!(run(&f, flags(true)).await.unwrap().images_ready);
+    assert!(aw.calls().is_empty());
+    f.sandbox.finish();
 }

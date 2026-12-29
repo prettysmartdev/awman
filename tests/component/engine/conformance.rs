@@ -97,7 +97,14 @@ async fn cli_backends_keep_ordered_phase_transcripts_and_propagate_failed_stop()
             image_tag: "fixture".into(),
             started_at: awman_time::Utc::now(),
         };
-        assert!(runtime.stop(&handle).is_err());
+        // Its lookup fails too, so nothing proves that it is gone.
+        assert!(matches!(
+            runtime.stop(
+                &handle,
+                &awman::engine::agent_runtime::StopRequest::graceful()
+            ),
+            Ok(awman::engine::agent_runtime::StopOutcome::NotConfirmed { .. })
+        ));
         runtime.remove_agent(&handle.id).unwrap();
         assert!(fake
             .calls()

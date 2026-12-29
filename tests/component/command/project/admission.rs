@@ -4,6 +4,7 @@ use awman::{
         commands::api_server::{CommandCanceller, TokenRegistry},
         daemon_api::worker::WorkerApi,
         project::admission::*,
+        session_leases::{LeaseParts, SessionLeases},
     },
     data::{
         api_lifecycle_store::CommandLifecycleStore,
@@ -77,15 +78,32 @@ fn fixture_with_setup(
     sessions.insert_with_key(id, seed.clone()).unwrap();
     let lifecycle = CommandLifecycleStore::open(store.clone()).unwrap();
     let tokens = Arc::new(TokenRegistry::new());
+    let canceller = CommandCanceller::new(
+        store.clone(),
+        lifecycle.clone(),
+        tokens.clone(),
+        tokens.clone(),
+    );
+    let leases = SessionLeases::new(LeaseParts {
+        store: store.clone(),
+        lifecycle_store: lifecycle.clone(),
+        lifecycle: awman::command::commands::api_server::ApiSessionLifecycle::new(
+            store.clone(),
+            engines.clone(),
+            sessions.clone(),
+            paths.clone(),
+        ),
+        canceller: canceller.clone(),
+        setups: tokens.clone(),
+        engines: engines.clone(),
+        paths: paths.clone(),
+    })
+    .unwrap();
     let api = WorkerApi {
         live_config: Default::default(),
         settings_tx: None,
-        canceller: CommandCanceller::new(
-            store.clone(),
-            lifecycle.clone(),
-            tokens.clone(),
-            tokens.clone(),
-        ),
+        canceller,
+        leases,
         store,
         lifecycle_store: lifecycle,
         setup_cancels: tokens,
@@ -1204,4 +1222,39 @@ async fn host_paths_decide_queued_admission_and_a_changed_selection_is_refused()
     assert_eq!(error.code(), "project_remote_mismatch", "{error}");
     assert!(error.to_string().contains("definition differs"), "{error}");
     assert_eq!(runtime.launches.lock().unwrap().len(), expected_launches);
+}
+
+/// aw needs no exception in queued admission: absent setup and unreviewed
+/// repository setup are refused as everywhere, and host setup, which a queued
+/// job would deliver live, is refused like any other host configuration.
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_aw_jobs_never_carry_missing_unreviewed_or_live_host_setup() {
+    let s = crate::support::sandbox(
+        "command::project::admission::queued_aw_jobs_never_carry_missing_unreviewed_or_live_host_setup",
+    );
+    let (api, seed, _, runtime) = fixture(&s);
+    let pin = seed.project().unwrap();
+    let request = || serde_json::from_value(serde_json::json!({"agents":["aw"]})).unwrap();
+    let error =
+        |api, project| async move { service().issue(api, project, request()).await.unwrap_err() };
+    assert_eq!(error(&api, pin.project_id).await.code(), "aw_setup_missing");
+    let host = s.home().join(".aw/manifests/default.toml");
+    std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+    std::fs::write(&host, "[aw]\nmanifest = 1\n").unwrap();
+    assert_eq!(
+        error(&api, pin.project_id).await.code(),
+        "project_admission_unsupported"
+    );
+    std::fs::remove_dir_all(s.home().join(".aw")).unwrap();
+    std::fs::write(
+        pin.bindings[0].host_root.join("aw.toml"),
+        "[aw]\nmanifest = 1\n",
+    )
+    .unwrap();
+    assert_eq!(
+        error(&api, pin.project_id).await.code(),
+        "aw_manifest_untrusted"
+    );
+    assert!(runtime.launches.lock().unwrap().is_empty());
 }

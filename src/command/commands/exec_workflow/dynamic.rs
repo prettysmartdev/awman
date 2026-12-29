@@ -737,6 +737,7 @@ impl ExecWorkflowCommand {
         if let Some(abandoned) = abandoned {
             frontend.with(|frontend| abandoned.discard(frontend));
         }
+        let can_ask = accepted.can_ask;
         let mut prerequisites = self
             .remediate_prerequisites(&preflight, accepted, false, &frontend)
             .await?;
@@ -765,6 +766,17 @@ impl ExecWorkflowCommand {
                 &preflight.definitions,
             )
             .await?;
+        self.check_aw_before_images(
+            &preflight,
+            &mut prerequisites,
+            can_ask,
+            false,
+            &run,
+            resume_plan.as_ref().map(|p| &p.workflow),
+            &git_root_for_scope,
+            &frontend,
+        )
+        .await?;
         let RunWorktrees {
             lifecycle,
             path: worktree_path,
@@ -1836,6 +1848,13 @@ impl ExecWorkflowCommand {
             shared.lock().unwrap().write_message(note.clone());
         }
         let mut run_opts = AgentRunOptions {
+            agent_flags_origin: Some(super::factory::flag_origin(
+                &super::factory::workflow_agent_flags(
+                    &self.session,
+                    self.flags.agent.clone(),
+                    self.flags.agent_flags.clone(),
+                ),
+            )),
             command_secrets: self.engines.command_secrets(),
             directory_overlays: collected.directories,
             ssh_directories: leader.ssh_directories.clone(),
@@ -1906,6 +1925,26 @@ impl ExecWorkflowCommand {
 
         let mut run_opts = prepared.options.clone();
         run_opts.initial_prompt = Some(prompt.to_string());
+        if agent.as_str() == "aw" {
+            let engine = crate::command::commands::workspace_access::agent_engine_for(
+                prepared.policy.workspace_access,
+                &self.engines.agent_engine,
+            );
+            let inspection = crate::command::commands::aw_manifest_trust::inspect(
+                &engine, session, agent, &run_opts,
+            )
+            .await?;
+            shared.with(|f| {
+                let can_ask = !self.unattended(f);
+                crate::command::commands::aw_manifest_trust::review_with_access(
+                    inspection,
+                    session,
+                    &mut run_opts,
+                    f,
+                    can_ask,
+                )
+            })?;
+        }
         // The credentials step every launch shares (never a host refresh:
         // only a workflow step runs the pre-step guard).
         let credentials = crate::command::launch::credentials::resolve(

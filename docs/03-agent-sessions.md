@@ -1,6 +1,6 @@
 # Agent Sessions
 
-An agent session is a container (on whichever [runtime](11-runtimes.md) you use) running your configured AI agent (Claude Code, Codex, OpenCode 1.x or 2.x, Cursor, Antigravity, GitHub Copilot CLI, Cline, or any [custom agent](15-custom-agents.md) you define) against your project. awman handles starting the container, injecting your credentials, and connecting your terminal to the agent's input/output.
+An agent session is a container (on whichever [runtime](11-runtimes.md) you use) running your configured AI agent (Claude Code, Codex, OpenCode 1.x or 2.x, Cursor, Antigravity, GitHub Copilot CLI, Cline, [aw](#aw-agent-wasm), or any [custom agent](15-custom-agents.md) you define) against your project. awman handles starting the container, injecting your credentials, and connecting your terminal to the agent's input/output.
 
 awman prepares folder trust for the repositories in each session, including
 secondary repositories in a named project. Agent settings are private writable
@@ -52,9 +52,11 @@ exit and kills it if it has not after the runtime's grace period: 10 seconds
 on Docker, 5 on Apple Containers and 2 on the built-in runtime. awman then
 removes the container. A container that is already gone counts as stopped; a
 warning that an agent "may still be running" means the runtime did not confirm
-the stop. A cancel that arrives while the container is still being created
-repeats the stop until the launch has ended. A stopped container that could
-not be removed is logged as a cleanup warning and does not fail the stop.
+the stop. See [Stopping an agent](11-runtimes.md#stopping-an-agent) for the
+time limit. A cancel that arrives while the container is still being created
+repeats the stop until the launch has ended or the time limit is reached. A
+container that stopped but could not be removed is reported too, because awman
+cannot confirm that it is gone.
 
 ---
 
@@ -203,7 +205,7 @@ an error, so a one-off request cannot silently change modes. See
 
 ### `--agent <name>`
 
-Override the configured agent for this session. Available agents: `claude`, `codex`, `opencode`, `opencode-v2`, `cursor`, `antigravity`, `copilot`, `cline`, plus any [custom agent](15-custom-agents.md).
+Override the configured agent for this session. Available agents: `claude`, `codex`, `opencode`, `opencode-v2`, `cursor`, `antigravity`, `copilot`, `cline`, [`aw`](#aw-agent-wasm), plus any [custom agent](15-custom-agents.md).
 
 ```sh
 # CLI
@@ -227,7 +229,7 @@ Interactive Codex sessions run as `codex --no-daemon`: recent Codex releases oth
 Passing an unknown agent name exits immediately with a list of valid options:
 
 ```
-error: unknown agent 'foo'; first-party: claude, codex, opencode, opencode-v2, cursor, copilot, cline, antigravity; custom: (none); define one with: awman new agent foo
+error: unknown agent 'foo'; first-party: claude, codex, opencode, opencode-v2, cursor, copilot, cline, antigravity, aw; custom: (none); define one with: awman new agent foo
 ```
 
 ### `--model <NAME>`
@@ -261,6 +263,7 @@ Per-agent translation and expected `<NAME>` format:
 | `cursor` | `--model <NAME>` | model name as listed by `cursor-agent models` |
 | `cline` | `--model <NAME>` | model ID for the selected provider; use `--agent-flag --provider` to select a provider for one run |
 | `copilot` | `--model <NAME>` | bare model ID |
+| `aw` | `--model <NAME>` | model ID for the manifest's model hook |
 
 For agents that support multiple providers (`opencode`, for example), the `provider/model` slash form lets you target a specific provider when more than one is configured. awman passes the value through verbatim — the agent does the routing.
 
@@ -282,6 +285,7 @@ Run the agent in print/batch mode — no interactivity required. The agent execu
 | Antigravity | `--print` |
 | Copilot | `-p <prompt>` |
 | Cline | positional prompt (one-shot) |
+| aw | `-p <prompt>` (text output) |
 
 Useful for CI pipelines, scripting, or when you want the output captured rather than live.
 
@@ -488,7 +492,7 @@ It does not make the workspace read-only (see [`--read-only-workspace`](#--read-
 and awman does not lock the mode — the agent's own mode switch still works, so you
 can plan and then move to implementation in the same container and conversation.
 
-All eight built-in agents support `--plan`:
+Every built-in agent except [`aw`](#aw-agent-wasm) supports `--plan`:
 
 | Agent | Interactive | Headless (`--headless`) | Starting mode |
 |-------|-------------|-------------------------|---------------|
@@ -569,6 +573,7 @@ Enable the agent's intermediate automatic approval mode. The exact permissions v
 | `antigravity` | `--mode accept-edits` |
 | `copilot` | *(no equivalent — explicit `--auto` refused; a default is not applied, with a warning)* |
 | `cline` | `--auto-approve true` |
+| `aw` | *(no equivalent — explicit `--auto` refused)* |
 
 Combined with `exec workflow`, `--auto` implies `--worktree`, but it does **not** auto-advance stuck steps — that countdown is `--yolo`-only.
 
@@ -597,6 +602,7 @@ Yolo mode is a good fit when you have a well-specified work item you trust the a
 | `antigravity` | `--dangerously-skip-permissions` |
 | `copilot` | `--yolo` (allow all permissions) |
 | `cline` | `--yolo` |
+| `aw` | `--approval allow-all` (explicit `--yolo` only; see [aw permission modes](#aw-permission-modes)) |
 
 **2. Implies `--worktree` for workflow execution.** Running a workflow with `--yolo` automatically creates an isolated Git worktree, and prints:
 
@@ -748,6 +754,7 @@ files and directories must still pass the safety checks below.
 
 | Agent | Host settings included |
 |---|---|
+| aw | `manifests/` and `plugins/` from `~/.aw`, or from `~/.config/aw` when `~/.aw` does not exist. |
 | Claude | Settings JSON, instructions, rules, commands, agents, hooks, plugins, output styles and skills; the separate Claude config is sanitized and credentials are supplied separately. |
 | Codex | Config and config profiles, managed policy, auth file, instructions, rules, prompts, agents, hooks, plugins and skills. |
 | OpenCode 1 | Config and TUI JSON/JSONC, instructions, agents, commands, plugins, tools, themes, skills and the separate auth file. |
@@ -784,6 +791,7 @@ An agent must be able to receive that description. It must also be able to open 
 | Agent | In a named project |
 |---|---|
 | `claude`, `codex`, `copilot` | Supported |
+| `aw` | Supported; a manifest hook must grant `{add-dir}` |
 | `cline`, `antigravity` | Only with one repository, primary-repository setup, and the tab at the repository root |
 | `opencode`, `opencode-v2`, `cursor` | Not supported |
 | [Custom agents](15-custom-agents.md) | Depends on the definition, below |
@@ -1265,8 +1273,13 @@ The token value is never shown in displayed container commands; the mounted `~/.
 | `antigravity` | Google account credential staged under `~/.gemini/antigravity-cli/`, or `GEMINI_API_KEY` through `env()` when `modelProvider` is `gemini` |
 | `copilot` | Selected `~/.copilot/` settings copied privately, including any file-backed token in `config.json`; or GitHub token via `env()` overlay (`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, or `GITHUB_TOKEN`) |
 | `cline` | Selected `~/.cline/data/` settings and credentials copied privately (current provider settings are in `settings/providers.json`) |
+| `aw` | No login. Keys named by the manifest, passed through `env()` or a secret overlay. Manifests and plugins from your aw home are copied privately |
 
 `env()` overlays pass named host variables into the agent container. Automatically delivered host settings use private copies; changes inside the container are discarded when the execution ends. Account credentials in those copies remain secrets. Explicit directory overlays have their own mount permissions.
+
+A login that awman delivers as a file is masked like an `env()` value: every text value of 20 characters or more in the agent's login file shows as `***` in agent output, logs, API events and saved history. Shorter values, such as a plan or provider name, and email addresses stay readable; other long values in the file, such as an account ID, are masked with the tokens. Copilot and Cline keep the login in a settings file (`config.json` and `settings/providers.json`), so other long values in that file, such as a model id or a folder path, are masked in that agent's output too.
+
+What you type into an agent's terminal is shown as you type it, without delay, also when it is a value that awman masks. The terminal's replay, the command log and API events then show it too. The value is masked again when the agent redraws it with other text or prints it later.
 
 awman never follows or copies links when it makes these copies. If a selected entry in an agent's host settings directory is a symbolic link, a special file or a hard link, the launch is refused before the container starts. The error names the entry and the fix: replace a link with a regular file (for example, copy the link target in its place) or remove it, then retry. A directory over the copy limits is handled separately; see [When host settings are too large](#when-host-settings-are-too-large). A settings file that the host agent rewrites while awman copies it, such as `~/.claude.json`, is read again a few times before awman gives up and asks you to retry once that program is idle.
 
@@ -1331,6 +1344,192 @@ Your original files are never modified. The copies are created in a temporary di
 
 ---
 
+## aw (agent-wasm)
+
+[aw](https://github.com/prettysmartdev/aw) is a built-in agent named `aw`. It runs like any other: `awman chat --agent aw`, TUI tabs, `exec prompt`, and workflow steps with `agent = "aw"`. It differs from the other built-ins in one important way: aw has no login and no default setup. What it can do comes from a **manifest** that you write on your host. A manifest lists the model, the tools, and other components ("hooks"), with the permissions each one gets.
+
+awman ships no manifest, never runs `aw init` for you, and never rewrites your manifest.
+
+### Set up aw
+
+1. **Install aw v0.3.0 or newer on your host and run `aw init`.** aw v0.3.0 is the minimum that awman supports, and the version in the aw image. This writes your manifest to `~/.aw/manifests/default.toml` or `~/.config/aw/manifests/default.toml`. If `~/.aw` exists, it wins, even when it is empty.
+
+2. **Choose the tools you want.** `aw init` asks before it adds anything that touches files:
+
+   | Choice in `aw init` | What it adds |
+   |---|---|
+   | Accept file access | File tools (`aw:tools-fs`) and project instructions from `AGENTS.md` in the working directory (`aw:context-system`) |
+   | Accept manifest tools (optional) | `aw:tools-manifest`, which lets the agent edit its manifest |
+
+3. **Add shell commands and skills yourself, if you need them.** `aw init` adds neither. Without the shell hook the agent cannot run commands or tests, and without the skills hook it ignores skills that awman delivers.
+
+   ```toml
+   [[hook]]
+   name = "shell"
+   kind = "tools"
+   source = "aw:tools-shell@0.3"
+   permissions = { process = ["sh"], env = ["PATH", "HOME"], fs = [{ host = "{cwd}", mode = "rw" }] }
+
+   [[hook]]
+   name = "skills"
+   source = "aw:skills@0.3"
+   permissions = { fs = [{ host = "{home}/.agents/skills", mode = "ro" }, { host = "{cwd}", mode = "ro" }] }
+   ```
+
+4. **Pass your model key to the container.** A manifest reads a key with `env`, for example `api_key = { env = "ANTHROPIC_API_KEY" }`. Name the same variable in an `env()` overlay or a secret overlay; awman never passes a variable just because a manifest mentions it.
+
+   ```sh
+   awman config set overlays "env(ANTHROPIC_API_KEY)"     # or per run: --overlay "env(ANTHROPIC_API_KEY)"
+   ```
+
+   If a hook also needs the key from a shell command, add its name to that hook's `env` permission. A private component registry also needs `env(AW_REGISTRY_AUTH)`.
+
+5. **Build the image and check the setup.**
+
+   ```sh
+   awman ready --agent aw
+   awman chat --agent aw
+   ```
+
+awman warns when a manifest names a variable that the launch will not deliver, and says whether no overlay names it or the variable is unset on your host. The launch continues; if a hook needs the value, aw fails with `AW0114`. Values are never printed.
+
+For API, worker and Squad-managed hosts, the manifest and variables must be available to the process that executes the job, on that machine.
+
+### Chat, prompts and slash commands
+
+`chat` opens aw's own terminal chat. A seeded chat or interactive `exec prompt` passes your task with `--message`, and `--headless` runs `aw -p`, which prints the final answer on stdout and tool activity on stderr. awman never switches aw to its stdio protocol, and aw does not support [ACP mode](#acp-launch-mode).
+
+As in aw itself, a seed that is a known `/command` runs that command, and an unknown lone `/word` fails. With `--headless`, the text is always a plain task.
+
+`--model NAME` is passed to your manifest's model hook. `--model`, `--approval` and appended project instructions are options that manifest hooks provide. If your manifest removes a hook or hides an option, aw's own error is shown; awman does not drop the request and continue.
+
+### aw permission modes
+
+| awman flag | aw |
+|---|---|
+| *(none)* | aw asks for approval according to the manifest |
+| `--yolo` | `--approval allow-all`: tool calls are approved. It does not approve manifest changes that widen access, or answer every question |
+| `--auto` | Refused: aw has no equivalent |
+| `--plan` | Refused: aw has no plan mode. Use [`--read-only-workspace`](#--read-only-workspace) to protect files |
+| `agents.yolo.disallowedTools` | A `--yolo` launch is refused while a list is set |
+
+You must pass `--yolo` explicitly. An implied `--yolo` (the HTTP API and worker default, `--dynamic`, and Squad runs) does not authorize aw, and the launch is refused. So API requests for aw need `--yolo` in `args`, dynamic workflows that use aw need `--yolo`, and Squad tasks cannot use aw. A headless run has nobody to answer an approval question, so pass `--yolo` if the task must use tools without asking.
+
+`--agent-flag` and `agents.flags` cannot override what awman controls: `-s`/`--stdio`, `-p`/`--prompt`, `--message`, `--resume`, `--approval`, `--` and aw subcommands such as `run` or `init`. Write combined short flags separately.
+
+### Which manifest is used
+
+For a new session, awman takes the first of:
+
+1. `-m PATH` or `--manifest PATH` in `agents.flags.aw` or `--agent-flag`
+2. `AW_MANIFEST`, passed with an `env()` overlay: a path if it contains `/` or ends in `.toml`, otherwise the name of a manifest in your aw home
+3. `aw.toml` in the agent's working directory (parent directories are not searched)
+4. `manifests/default.toml` in your host aw home
+
+Paths are **container paths**, such as `/workspace/tools/aw.toml`. A selected path that does not exist is an error; awman does not fall back to another manifest. If there is no manifest at all, the launch stops before any image is prepared and tells you to run `aw init`.
+
+### Approving a manifest
+
+A manifest decides which code runs with your keys. awman asks you to approve it when anything it loads comes from a place the agent can write to, such as your repository or a `dir()` overlay, or when repository configuration selects or redirects it. This applies even if you pointed at it with `-m`. A manifest that uses only files from your own host aw home needs no approval.
+
+The review shows the manifest, its sibling lock (`aw.toml` → `aw.lock`, `other.toml` → `other.lock`) or "absent", local components, plugin files, process configuration files, the secret names it references and a digest. Approve it from an interactive terminal (CLI or TUI):
+
+```sh
+awman ready --agent aw
+```
+
+- `--yes` and `--yolo` never approve a manifest. `--headless`, `--json`, the API, workers and Squad never ask; they fail with `aw_manifest_untrusted`.
+- Any change to an approved file, including adding a missing lock or changing a file's executable bit, asks again. Workflow steps and retries are checked each time, in the worktree that will actually run.
+- A component loaded from a `path` in your repository must be pinned by the lock or by the hook's `sha256`. Run `aw update -m <manifest>` on your host and keep the lock.
+- Pin a repository manifest that has a `[[plugin]]` before you approve it: run `aw update -m <manifest>` on your host and keep the lock. Otherwise the first launch writes the lock, which changes what you approved, and awman asks for approval a second time.
+- Links, hard links, special files and oversized files are refused.
+
+Approvals are kept in `~/.awman/trusted-aw-manifests.json` and are separate from [custom agent](15-custom-agents.md) approvals. See [Security & Isolation](04-security-and-isolation.md#aw-manifests).
+
+### Settings and paths in the container
+
+Each launch gets a private copy of `manifests/` and `plugins/` from your active aw home, within the [host settings copy limits](#when-host-settings-are-too-large). Your host files are never changed, and changes to the copy are discarded when the session ends. State, history, logs, trust records, plugin data and aw's compiled cache are not copied. awman does not follow a relocated `AW_HOME` or `XDG_CONFIG_HOME` on your host; `ready` and launches warn if you set one.
+
+A manifest written for your host may need adjusting:
+
+| In your manifest | In the container |
+|---|---|
+| `{cwd}` | The agent's working directory |
+| `{home}/…` | The container user's home. Delivered skills are in `~/.agents/skills`; anything else needs a mount |
+| An absolute host path in a `fs` permission | Not mounted. Add `dir(HOST:CONTAINER:ro)` at the path the manifest expects |
+| A relative component path inside your aw home | Works, if the file is under `manifests/` or `plugins/` |
+| A component elsewhere on your host | Move it into your aw home, publish it, or mount its directory |
+| A registry component | Fetched according to the lock; see [Component cache and network](#component-cache-and-network) |
+| A native program or MCP server | Must be installed in `.awman/Dockerfile.aw`; host programs are not copied |
+| A shell hook's `env` list | Only variables actually delivered by an overlay exist |
+| A model or service on `localhost` | `localhost` is the container. Use your runtime's host address and allow it in the hook's `http` permission |
+
+These environment variables cannot be passed into the container, because they would move aw's trust records or state: `HOME`, `AW_HOME`, `AW_STATE_DIR`, `AW_DATA_DIR`, `AW_CACHE_DIR`, `AW_DEV_COMPONENTS` and `XDG_*_HOME`. For the same reason, `--cache-dir` and a `dir()` overlay over `~/.cache/aw` (or all of `~/.cache`) are refused: aw runs compiled code from that cache.
+
+### Additional directories
+
+Extra repositories in a [named project](#agent-sessions-in-a-project), project setup folders, and awman's own `/awman` directory (for [context directories](08-overlays.md), work items, output files and long prompts) are passed to aw with `--add-dir`. A hook only sees them if it grants `{add-dir}`, as the `aw init` file tools do. Without that grant aw refuses with `AW0162`. Read-only mounts stay read-only whatever a hook grants.
+
+### Component cache and network
+
+The aw image comes with aw's default components, the two starter models, the file, project-instruction and manifest tools, and the shell, skills and journal components already compiled, so a manifest that uses those versions starts without downloading them. Other components or versions are fetched from their registry, which needs network access. The cache is specific to the aw version and CPU architecture; rebuild the image (`awman ready --build --agent aw`) after you change the aw version in `.awman/Dockerfile.aw`.
+
+Allow your model provider, and the component registry if you use other components, both in the manifest's `http` permissions and in any restricted [network policy](11-runtimes.md#network).
+
+### Read-only workspaces, edits and forks
+
+- Changes the agent makes to a repository `aw.toml` or lock are ordinary workspace edits, and the next launch asks you to approve them again.
+- `--read-only-workspace` needs a complete committed lock. Run `aw update -m <manifest>` first. `aw check` succeeding does not prove the lock is complete.
+- `AW_FORK=true` or `--fork` saves manifest changes to a new manifest in the private copy. The fork is created on the first change the agent makes, so until then the session still uses the original. The copy is discarded with the session.
+
+### Status and workflows
+
+aw reports its own status to the terminal (idle, working, waiting for permission or an answer, done, error). In workflows, `done` or `idle` after work has started can complete a step, a waiting agent never does, an error or a non-zero exit fails it, and Ctrl-C cancels. `AW_PROGRAM_STATUS=off`, or `program_status`/`osc` set to `off` in the manifest, turns the reports off. `--headless` runs report no status.
+
+`--automation` works on a best-effort basis with aw and needs `--settings-profile` and an interactive session. `--automation=require_full` is refused (`status_support_insufficient`), and headless automation is not available. aw does not report `idle` again after `done`, so a second task sent to the same execution can be refused with `agent_not_ready`.
+
+API output for aw is plain text: there is no structured `final_message` or `step_activity`.
+
+### Settings profiles and resume
+
+With `--settings-profile NAME`, awman keeps only aw's conversation history. Manifests and plugins are copied fresh from your host each time. Remove `--state-dir` and `--data-dir` from your agent flags before using a profile. awman refuses these overrides because they can move session files outside the profile.
+
+```sh
+awman chat --agent aw --settings-profile work
+awman chat --agent aw --settings-profile work --agent-session SESSION-ID
+```
+
+The ID is the full session UUID saved in that profile. Resume uses the manifest recorded with the session, which must still exist and pass approval, and does not repeat the earlier task. An explicit `-m` must name the same manifest.
+
+- A resumed session does **not** remember earlier "always" approvals, and skills are activated again.
+- A session is not kept if it saved state from a custom component, a hook added during the run, or another hook awman cannot safely reduce (`aw_hook_state_unqualified`), or if its saved record is damaged. Other sessions in the profile are unaffected.
+- A session that used a fork, or a manifest mounted from somewhere other than the workspace or your aw home, cannot be resumed. Keep an equivalent named manifest in your host setup, or start a new session.
+
+### Troubleshooting aw
+
+| Error | What to do |
+|---|---|
+| `aw_setup_missing` | Run `aw init` on the machine that runs the job. Remember that `~/.aw` hides `~/.config/aw`, and check your host settings exclusions |
+| `aw_manifest_not_found` | Fix the `-m` or `AW_MANIFEST` value; it is a container path or a manifest name |
+| `aw_manifest_uninspectable` | Replace links with regular files, shrink oversized inputs, or mount the file's directory |
+| `aw_manifest_unpinned_component` | Run `aw update -m <manifest>` and keep the lock |
+| `aw_manifest_untrusted` | Run `awman ready --agent aw` interactively in the same repository |
+| `aw_manifest_declined` | You declined the review; nothing ran |
+| `aw_manifest_changed` | A file changed during launch; review and run again |
+| `agent_mode_unsupported` | Drop `--auto` or `--plan`, or pass `--yolo` explicitly |
+| `agent_mode_conflict` | Remove the flag or variable the message names |
+| `native_resume_unsupported` | Start a new session, or restore the recorded manifest |
+| `AW0114` | A required variable is missing: add an `env()` overlay |
+| `AW0162` | Grant `{add-dir}` to a hook |
+| `AW0152` | The manifest widened its access and nobody could be asked; review it and relaunch |
+| Unknown flag or `requires` error | Update the aw version in `.awman/Dockerfile.aw` and rebuild |
+
+On Windows, awman cannot inspect aw manifests, so aw launches are refused.
+
+`awman ready` also runs the aw host check (`aw -p` with a fixed greeting) when your default manifest is self-contained: no plugins, no shell or other process permissions, no file permissions beyond `{cwd}` and `{add-dir}`, and no relocated paths. Otherwise it reports the check as unavailable and runs nothing, which does not block container work. A failed check reads `aw: error (run aw on this machine to see why)`.
+
+---
+
 ## Cursor authentication
 
 `cursor` authenticates with an API key from your Cursor account. Pass it with an `env()` overlay or a secret overlay:
@@ -1362,7 +1561,7 @@ Existing `--agent opencode` users keep OpenCode 1.x; adding `opencode-v2` never 
 
 OpenCode readiness now checks the image only and skips the former host authentication ping. Both versions receive private configuration copies; OpenCode 1.x has no `--yolo`: an explicit one is refused (use `--auto`), and a defaulted one is not applied, with a warning.
 
-OpenCode 2 and Cursor require an explicit `--yolo` to authorize their broad approval modes. API and worker defaults, dynamic mode and squad leaders do not grant this authorization. A launch with only an implied yolo mode is refused; dynamic workflows using these agents need an explicit `--yolo`. Squad evaluation leaders and their workflows currently cannot use these agents with their automatic yolo mode.
+OpenCode 2, Cursor and aw require an explicit `--yolo` to authorize their broad approval modes. API and worker defaults, dynamic mode and squad leaders do not grant this authorization. A launch with only an implied yolo mode is refused; dynamic workflows using these agents need an explicit `--yolo`. Squad evaluation leaders and their workflows currently cannot use these agents with their automatic yolo mode.
 
 Its host config copy refuses symlinks (including intermediate directories), hard links, protected paths and special files, so policy files are never silently omitted. Make linked policy files regular files before launching. On platforms without secure descriptor-relative copying, an existing host config is refused; a missing config starts empty.
 
@@ -1637,7 +1836,9 @@ later launches use the saved profile. Each execution receives its own writable c
 and only that copy is mounted into the container — the saved snapshot, manifest and
 your real HOME settings stay outside it. Credentials are resolved for each launch
 through the usual authentication and `env()` overlay selection and are excluded from
-saved snapshots. Executable hooks, plugins and permissive approval rules are not
+saved snapshots. `aw` is the exception to the import: its profile keeps conversation
+history only, and its manifests and plugins are copied from your host on every launch
+(see [aw settings profiles and resume](#settings-profiles-and-resume)). Executable hooks, plugins and permissive approval rules are not
 imported; a restrictive rule that cannot be preserved causes a refusal rather than
 being dropped silently.
 
@@ -1660,11 +1861,12 @@ awman agents profile delete review --agent claude --yes
 Only one execution can write a profile at a time. A crashed or unfinished execution
 leaves it `closing` until awman confirms the container is gone and the snapshot is
 safe. `profile close` retries that cleanup against the runtime recorded for the profile, and also removes a container that was created and never started; if sanitizing fails, the previous
-consistent snapshot is kept. The next launch with the profile also retries it and releases the profile by itself once the container is gone, unless a cancelled run may still create its container. If awman cannot confirm that the container is gone or who owns it (for example the recorded runtime is currently unavailable), the profile stays `closing` and its private run data is preserved: make that runtime available again and rerun `profile close`. `profile list`, `close` and `delete` print their result in the terminal; in the TUI it appears in the status log (a failed close as an error), and through the API it is the command's `data` (the same JSON as `--json`) with a failed command status. A failed close exits non-zero. A live execution must be cancelled through its own
+consistent snapshot is kept. You do not have to run it after a crash: the next launch with the profile stops and removes whatever the lost run left and then releases the profile by itself. A daemon does the same in the background: at its start for its own commands, and every ten minutes for every profile. Commands that use another profile never wait for this. If awman cannot confirm that the container is gone or who owns it, the profile stays `closing` and its private run data is preserved. That is the case while the runtime is unavailable, and also when awman now uses another runtime endpoint (for example another Docker daemon) than the one that ran the agent. Make that endpoint available again; awman then retries. `profile list`, `close` and `delete` print their result in the terminal; in the TUI it appears in the status log (a failed close as an error), and through the API it is the command's `data` (the same JSON as `--json`) with a failed command status. A failed close exits non-zero. A live execution must be cancelled through its own
 command controls. Only an `inactive` profile can be deleted, and deletion removes its
 history. awman keeps the current and previous snapshot with no time-based expiry.
 `profile list` shows state and counts, never conversation IDs, transcript text or
-host paths. See [Configuration](07-configuration.md#agent-settings-profiles) for where
+host paths; `waiting_history_count` in its JSON says how many interrupted runs
+[wait for their secrets](#resuming-after-a-crash). See [Configuration](07-configuration.md#agent-settings-profiles) for where
 profiles live.
 
 ### Resuming a native conversation (`--agent-session`)
@@ -1679,10 +1881,62 @@ ID from another profile, or history that was not retained fails before launch
 Resuming starts a new process over the saved provider history; it does not attach to
 a running one and never re-sends an unfinished task. If the previous run was
 interrupted or its outcome is unknown, resume it with an explicit follow-up prompt
-instead of an idle `chat`. OpenCode databases are exported only for a known schema;
-for an unknown one settings are still kept but exact resume is refused with
-`native_capability_unavailable`. The saved history of OpenCode 1.x and 2.x is not
+instead of an idle `chat`. OpenCode 2.x keeps its conversations in a database, which
+awman does not save: the settings are kept, but resuming is refused with
+`native_capability_unavailable`. The same applies to an OpenCode 1.x that uses such a
+database. The saved history of OpenCode 1.x and 2.x is not
 interchangeable. Native-resume evidence in awman's own tests uses POSIX hosts only.
+
+#### Resuming after a crash
+
+awman records the conversation ID as soon as the agent reports it. If awman or the
+daemon is then killed, you can continue with `--agent-session` and an explicit prompt
+in a new command on the same machine.
+
+The agent's saved history can contain credentials, so awman redacts it before keeping
+it. After a crash it first proves that it knows every secret value the run was given:
+it resolves the credentials again and compares them with keyed hashes it stored during
+the run. The values themselves are never stored. What happens next depends on the
+result:
+
+| After the crash | Result |
+|---|---|
+| Every credential is still the same | The history is redacted and saved. The conversation can be resumed |
+| The run also had [command secrets](04-security-and-isolation.md#api-command-secrets), which only the caller has | The history waits, unpublished, in an owner-only folder. Send the same `secrets` again with the command that resumes the conversation |
+| A credential changed or is missing (also a rotated key or an `env()` variable that is no longer set) | The unsaved part of the run is deleted. Resuming that conversation fails with `credentials_changed` |
+
+"Every credential" includes the agent's own login as it was when the run started. If
+awman refreshed that login during the run, for example because the token expired, the
+value from the start can no longer be resolved after a crash, and that conversation is
+refused with `credentials_changed`. A run that ends normally is not affected.
+
+The wait for command secrets ends after 24 hours, when a command resumes the
+conversation with different secrets, when the agent's login on the host has been
+renewed in the meantime, or with `agents profile close`. The waiting history
+is then deleted, and the conversation is refused with `credentials_changed`. A resume
+without any secret is refused with the same code, but the history keeps waiting. Until
+then other commands can use the profile for other conversations. At most 16 histories
+wait in one profile; one more ends the oldest wait.
+
+A running daemon deletes an expired history within about ten minutes, also when nobody
+uses the profile or its repository any more. If another command is using the profile at
+that moment, it is deleted after that command. Without a running daemon it stays on
+disk, readable only by you, until the next daemon start or the next command with a
+settings profile in that repository.
+
+Only the process that knows the run's credentials can tell that one has changed. For a
+command of the daemon that is the daemon. If another awman, perhaps with a different
+environment, comes across the interrupted run first, it saves the history if it can
+prove it, and otherwise leaves it waiting in the same way. The answer
+`credentials_changed` then comes from the daemon, or from the command that resumes the
+conversation, so resume it from the environment that the run had. For a run that you
+started in a terminal, only the resuming command decides.
+
+OpenCode 2.x has no resume after a crash, because awman does not save its conversations.
+
+Earlier conversations in the profile stay usable in every case. Do not rotate a
+credential or change the environment before you have resumed an interrupted
+conversation that you still need.
 
 ### Automation (`--automation`)
 

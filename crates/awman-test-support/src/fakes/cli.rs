@@ -222,6 +222,11 @@ impl FakeCli {
     pub fn release(&self) {
         std::fs::write(self.dir.join("release"), b"").expect("release");
     }
+
+    /// Let this one held invocation continue; every other one stays held.
+    pub fn release_call(&self, call: &Call) {
+        std::fs::write(call.dir.join("release"), b"").expect("release a call");
+    }
 }
 
 /// A rule being built; written when dropped.
@@ -303,6 +308,8 @@ impl Drop for Rule {
 /// One recorded invocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Call {
+    /// Where it is recorded.
+    pub dir: PathBuf,
     /// Arguments (without the program name).
     pub argv: Vec<String>,
     /// The environment the fake saw.
@@ -327,6 +334,7 @@ impl Call {
                 .unwrap_or_default()
         };
         Call {
+            dir: dir.to_path_buf(),
             argv: lines("argv"),
             env: lines("env")
                 .into_iter()

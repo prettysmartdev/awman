@@ -362,6 +362,24 @@ fn system_tools_run_with_the_sandbox_environment() {
     assert_eq!(out.stdout_text().trim(), sandbox.home().to_string_lossy());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_crash_ends_the_leader_and_nothing_that_it_started() {
+    let sandbox = sandbox("process::a_crash_ends_the_leader_and_nothing_that_it_started");
+    let outer = sandbox.install_fake(fake_cli_exe(), "outer");
+    outer.on(&[]).hold_until_released();
+    let mut child = sandbox.command("sh").args(["-c", "outer & wait"]).spawn();
+    outer.wait_until_held(Duration::from_secs(10));
+    assert!(!child.has_survivors(), "the leader itself still runs");
+    assert_eq!(child.crash(), Exit::Signal(9));
+    assert!(child.has_survivors());
+    outer.release();
+    wait_for("the rest ends", Duration::from_secs(10), || {
+        (!child.has_survivors()).then_some(())
+    });
+    assert_eq!(outer.calls()[0].exit, Some(0));
+}
+
 fn alive(pid: u32) -> bool {
     #[cfg(unix)]
     {

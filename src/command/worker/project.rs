@@ -110,6 +110,7 @@ impl AdmittedProjectJob {
         let crate::engine::container::options::ResolvedContainerOptions {
             // Validated below: the sealed plan, image and every host mount.
             project_workspace: _,
+            aw_verification: _,
             // Refused below unless empty until admitted workers support them.
             workspace_exclusions,
             // A project launch takes its Git views from the sealed plan;
@@ -131,6 +132,8 @@ impl AdmittedProjectJob {
             // Credentials: refused below unless empty.
             agent_credentials: _,
             refreshable_credentials: _,
+            // Read for output protection only; they add no mount.
+            login_files: _,
             env_passthrough: _,
             env_overrides: _,
             resolved_env_grants: _,
@@ -138,6 +141,8 @@ impl AdmittedProjectJob {
             // Guest-only paths or settings: no host source.
             tmpfs: _,
             tmpfs_bare_paths: _,
+            // A name for the host, not a mount.
+            host_access: _,
             working_dir: _,
             agent_add_dirs: _,
             read_only_workspace: _,
@@ -178,6 +183,7 @@ impl AdmittedProjectJob {
             disallowed_tools_flag: _,
             allowed_tools_flag: _,
             remove_on_exit: _,
+            system_prompt_value: _,
             system_prompt_inline: _,
             startup_grace: _,
             full_transcript: _,

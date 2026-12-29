@@ -61,8 +61,192 @@ Version observations are diagnostics, not a launch gate:
 an unreadable, unknown or newer version only warns, and only a confirmed wrong
 OpenCode major refuses. No exact-version pin or tested-build approval exists.
 Resolved env grants and secret overrides are registered before runtime output is
-published. Streaming redaction precedes terminal replay, status parsing, logs and
+published. So are the values of every login file that awman copies or writes into an
+agent's private settings: each string of at least 20 characters in the file, by one
+rule for all agents, email addresses excepted. A native reattach reads them from the
+same files. On a terminal that a person types into, held-back output that is exactly
+part of the last 256 bytes typed, while the last of them is at most two seconds old, is
+shown at once and remembered, also in logs and API events of that terminal, so
+typing is not delayed and a value that a program prints stays hidden beyond what was
+typed. Streaming redaction precedes terminal replay, status parsing, logs and
 failure tails, and protects secrets spanning byte chunks.
+
+## aw manifests
+
+An aw manifest selects WebAssembly components, native programs, MCP servers and
+grants, and its hooks receive the keys a launch delivers. A manifest that the
+workspace controls is therefore an executable repository input and needs awman
+approval before any launch, on every route. This holds when `-m` or
+`AW_MANIFEST` names it explicitly: upstream's exemption for an explicit `-m` is
+not an awman authorization. `--yes` and `--yolo` grant no trust.
+
+**What approval covers.** The exact bytes of the manifest; its **matching sibling
+lock** (`aw.toml` → `aw.lock`, `other.toml` → `other.lock`) or the fact that it is
+absent; every local component a hook names by `path`; every local plugin as a
+directory tree (each file's path, bytes and executable bit, each link's target;
+`.git` at the plugin root excluded); the file a process-granted hook's string
+`config.file` names, resolved the way aw resolves it (relative to the hook's
+**first** fs grant, or through the grant whose `guest` path holds an absolute
+name), or its absence; and the repository- or project-configured agent flags and
+environment that select or redirect the manifest or its state. Absence is
+recorded, so creating a previously missing lock or dependency invalidates
+approval.
+
+**How inputs are read.** One snapshot per admission, with the bounded,
+descriptor-relative, no-follow readers and trust classes used for other
+repository inputs. Symbolic links, hard links, special files, entries that change
+while being read, inputs over their size or count limits, and sources outside the
+launch's authorized mounts are refused (`aw_manifest_uninspectable`) with the
+path and the remedy. Upstream following a symlinked explicit manifest does not
+relax awman's host-read rules. A selection that awman cannot inspect (for
+example a manifest that exists only in the image) is refused, not assumed
+approved.
+
+**Approval, review and the bytes that run are the same bytes.** The snapshot held
+in memory is what is hashed, what the shared review flow shows (escaped manifest
+and dependency paths, digests, executable entries, secret reference names — never
+a resolved secret value), what the approval records, and what delivery uses. No
+path is reopened for an approval purpose; a hash followed by a fresh path read is
+not accepted as proof.
+
+**Delivery binds through the loader.** The guest sees the live, writable
+workspace, and the manifest and lock must stay ordinary writable files, so awman
+does not deliver a private copy as the load source and does not mount the inputs
+read-only. Instead:
+
+- awman writes aw's own approval record for the manifest (manifest text, lock
+  text or none, plugin tree digests, referenced-file digests) from the reviewed
+  snapshot into a private per-launch directory, mounted read-only at aw's
+  trust-store location in the guest;
+- awman starts aw with awman-owned `AW_MANIFEST=<absolute guest path>` and
+  **never** `-m`/`--manifest`. aw treats that route as a manifest the user did not
+  choose and compares what it loads with the record before anything is fetched,
+  compiled, written or run;
+- user-supplied `-m`, `--manifest` and `AW_MANIFEST` are consumed by selection
+  and not forwarded, and `AW_HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and
+  `AW_DEV_COMPONENTS` in a launch environment are refused, so nothing can move
+  the record or the code aw loads. aw runs compiled components from its cache
+  without checking them against a pin, so `--cache-dir`, `AW_CACHE_DIR` and any
+  directory overlay at, below or above the guest's `.cache/aw` are refused too;
+- the admitted selection is a sealed value that launch requires; a later flag,
+  environment or overlay change cannot select another manifest. A second
+  snapshot immediately before runtime creation must match (`aw_manifest_changed`
+  otherwise). That check is an early error, not the binding.
+
+The resulting guarantee: aw starts hooks only when what it loaded is
+byte-identical to the reviewed snapshot, or differs only by a change that aw's
+own classifier treats as not widening what the agent can do — the same class of
+change, under the same classifier, that a running agent may make after launch. A
+widening difference makes aw ask in a terminal chat (automation sees a blocked
+question and never advances) or exit with AW0152 elsewhere, before any hook
+starts. Any byte difference invalidates the awman approval for the next launch,
+workflow step or retry.
+
+Rules that close what the record cannot bind:
+
+- A workspace-local `path` component that neither the sibling lock nor the hook's
+  `sha256` pins is refused (`aw_manifest_unpinned_component`); aw would otherwise
+  pin whatever it found on first load. A registry component may be unpinned: it
+  is not a repository input.
+- There is no fallback. If the record cannot be delivered, the launch fails; it
+  is never started with `-m`.
+- No aw runs on the host to compute or check anything, no approval record is
+  baked into an image, and the host's own aw trust store is never copied.
+
+**Trust key and store.** The key binds the approved workspace identity (the
+canonical root of the invoking checkout of that repository; in a named project
+the repository binding's root) and the manifest's repository-relative path. It is
+a distinct key kind kept in its own private store file, so an existing
+custom-agent approval is never read as a manifest approval, nor the reverse, and
+no existing record is migrated. The store uses the same private-file rules as
+other approval records; corrupt, unknown, unsafe or changed records grant no
+trust, and a store written by a newer awman is preserved, never overwritten.
+No overlay may mount an approval store, by name, through a link or by a parent
+directory; this holds for every agent, since one that could write a store would
+approve its own setup.
+
+**Where inputs are read and when.** Inputs are read from the **actual execution
+worktree**; ordinary awman configuration still comes from the invoking checkout.
+Approval is re-checked at every launch, every workflow step and every retry,
+including changes between review, image preparation and execution.
+
+**Routes.** An interactive caller sees the shared review; declining or dismissing
+cancels the launch, with no fallback to the host default manifest. Unattended,
+`--json`, API, worker and squad routes fail closed (`aw_manifest_untrusted`, exit
+class 2, HTTP 403) and name `awman ready --agent aw` in a terminal as the remedy.
+`ready --prepare-only` performs no manifest check.
+
+**Host-owned manifests.** A manifest from the user's aw home is delivered as a
+private copy and needs no repository approval for itself, but any
+workspace-controlled executable input it references does. There is no blanket
+exemption based on where the top-level manifest lives. Every admitted manifest,
+host-owned or not, is started through the same verified route.
+
+**After launch.** awman does not merge manifests, remove gates or widen grants.
+aw keeps its own reload and widening-approval behaviour. Edits the agent makes to
+a repository manifest or lock are ordinary workspace edits and need fresh awman
+approval at the next launch.
+
+**Secret references.** Names of `{ env = "NAME" }` references are compared with
+the environment actually delivered to the launch, for a warning only. A value is
+never read or logged because a manifest names it, and a manifest never causes a
+variable to be delivered.
+
+## aw settings profiles
+
+aw's native session state is broader than what a retained awman profile may hold:
+`session.json` selects the manifest a resume runs and is written by the guest,
+and `hooks/<hook>/<key>` holds component state, including the default gate's
+"always" answers (`always-by-origin`) and the skills hook's approved tool tokens.
+
+- **Retained set.** Per session: `session.json` **re-serialised by awman** from
+  validated fields (its `manifest.chosen` written `false`; it is never an
+  approval), `conversation.jsonl` and `blobs/`. Nothing else: no manifests,
+  plugins, forks, locks, trust records, logs, plugin data or compiled cache, and
+  no hook state. The whole `sessions/` tree is never allowlisted.
+- **Hook state is dropped only when that is known to be safe, and refused
+  otherwise.** A hook-state directory is qualified when its hook is identified,
+  from the manifest admitted for that run (host-validated bytes, never guest
+  state), as a reviewed first-party component and all its keys belong to that
+  component's reviewed key set. Qualified state is dropped, so the gate's
+  "always" answers do not survive, also when the gate hook was renamed. A session
+  with any unqualified hook state — a custom component, a hook added or renamed
+  during the run, an unknown key — is not retained and is never advertised as
+  resumable; the refusal names the hook and key, not the values. Nothing
+  restrictive is silently dropped and nothing permissive is kept. A plugin's
+  `<name>:skills` hook qualifies only when aw itself supplies it: a plugin can
+  ship its own component under that name.
+- **Each session is judged alone.** An invalid record, conversation header, link
+  or hook state refuses that session with a reason and never the others. Only a
+  tree that cannot be read or bounded as a whole rejects the export, and the run
+  tree is then discarded.
+- **One sanitizer, three places.** Export of a stopped run; the purge of excluded
+  state from a stopped run before a closing profile can persist; and entering a
+  run from a retained generation, where anything outside the retained set is
+  refused rather than repaired. Current secret redaction and safe-copy limits
+  apply. Leases, generations, confirmed runtime cleanup and keeping the previous
+  good generation after a failed export are unchanged.
+- **Bounded metadata.** Session IDs are discovered from canonical lowercase UUID
+  directory names that contain a regular `session.json`, without opening it or
+  any transcript or blob. The record is validated separately with a small
+  bounded, no-follow read: unknown schema versions, mismatched IDs, duplicate
+  keys, relative, non-normalised or control-character paths, paths outside the
+  guest workspace and aw configuration roots, unsafe links and oversized records
+  are rejected. A large conversation or blob never fails discovery.
+- **Resume.** Only an exact ID owned by the selected profile; never `last`, a
+  prefix or an ID from another tree. The recorded manifest is mapped through the
+  current launch (workspace paths to the execution worktree, aw configuration
+  paths to this launch's fresh private host copy) and then admitted and approved
+  exactly as for a new session. A host path from `session.json` is never followed.
+  An explicit manifest must be that same manifest. A missing recorded manifest —
+  including a fork that lived in a discarded private copy — is refused with
+  recovery guidance; the original manifest or the new-session default is never
+  substituted. A profile launch refuses selectors that would move owned state
+  (`--state-dir`, `AW_STATE_DIR`, a manifest's `[aw.paths]`).
+- **Fresh configuration.** Manifests and plugins stay outside the profile and
+  are delivered from the host on every run through the ordinary host-settings
+  selection, so budgets, exclusions, ownership checks, cleanup and queued-job
+  admission apply to them. No host sessions are imported.
 
 ## Guidance:
 
@@ -125,16 +309,57 @@ The daemon sends no CORS headers.
     - Custom-definition `[ping]` commands keep their own trust rule (approval of the exact definition hash and resolved path, above). First-party lookup never inherits a custom approval, and the resolver does not widen or bypass custom trust.
     - The fixed greeting, absence of task/repository content, empty private cwd, bounded timeouts, kill-on-drop cleanup, the four triggers and the `--prepare-only` exclusion are unchanged. Tests use owned fake executables and private environment snapshots; no test runs a real host provider agent.
 
+    **aw (environment policy).** `aw` is pinged with `["aw", "-p"]` through this
+    same type and only by trigger (a). It is an API-key agent: it registers no
+    credential refresh, so triggers (b), (c) and (d) never reach it. No trigger is
+    added, and no helper process, host `aw check`, `aw trust`, `aw init` or
+    launch-time fallback exists. An empty working directory does not isolate aw:
+    `AW_MANIFEST`, `AW_HOME`, the XDG base-directory variables and
+    `AW_DEV_COMPONENTS` can select repository configuration or code from any
+    directory. The pinger therefore applies a definition-selected environment
+    policy before spawning:
+    - removed from the child environment: `AW_MANIFEST`, `AW_HOME`,
+      `AW_STATE_DIR`, `AW_DATA_DIR`, `AW_CACHE_DIR`, `AW_LOG_FILE`, `AW_FORK`,
+      `AW_DEV_COMPONENTS`, `AW_PROGRAM_STATUS`, and `XDG_CONFIG_HOME`,
+      `XDG_STATE_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`. Session flags and
+      overlays are never carried into the ping. What remains is the validated
+      installed executable, `HOME`, `PATH` as the resolver left it, locale and
+      terminal variables, and the host authentication variables the user's setup
+      reads;
+    - preflight, without running anything: the setup the ping will use is the
+      host-owned default manifest of the active aw home (`~/.aw` when it exists,
+      otherwise `~/.config/aw`), read with the bounded no-follow readers; the
+      home, the manifest, its lock, its local components and plugins and its
+      process-config files must all resolve outside the excluded roots
+      (`ping_excluded_roots`), and a manifest that relocates state or data into
+      an excluded root is rejected;
+    - if any of this cannot be established (no default manifest, an unsafe or
+      unreadable input, a dependency inside a checkout), the host check is
+      reported unavailable and **nothing is spawned**. A more permissive
+      invocation is never substituted.
+    The check is one short model request with the configured model (aw has no
+    cheaper model to pin). A failure is reported as `aw: error (run aw on this
+    machine to see why)`, not as an authentication failure. `--prepare-only` runs
+    none of it. Tests use an owned fake executable and hostile selector values.
+
     Do not conflate `HostAgentPinger` with `engine::daemon::DaemonSupervisor`,
     which is the only type permitted to spawn the *daemon* binary
     (`awman api start` / `awman squad start`'s detached child) — a distinct
     exception for a distinct purpose.
 - **Credential delivery** — For Claude on container-class runtimes, credentials are delivered as an awman-authored, refresh-token-free credential file inside the staged settings overlay (mode `0600`, atomically replaced via `rename`); the host's own credential files and refresh tokens are never mounted into a container.
 - **Native plan mode is not a filesystem boundary** — `--plan` only selects the agent's own starting mode; the guarantee that files cannot change is `--read-only-workspace`, an independent runtime mount restriction. Neither option reads the other. awman refuses (`agent_mode_conflict`) contradictory provider mode selectors, drops `OPENCODE_PERMISSION` from a plan launch, and refuses an OpenCode config it cannot inspect (symlinked, relocated, oversized, or a mount replacing an inspected file) rather than assume plan mode will hold. A route that cannot carry the mode is refused before image setup, never launched with write access instead.
-- **Settings profiles** — Profile stores live under the private data home (directories `0700`, files `0600`, symlinked ancestors inside the store refused, never inside the mounted workspace). Imports and retained snapshots go through the descriptor-relative, no-follow, bounded copier; credentials, credential-bearing endpoints, executable hooks, plugins and permissive approval rules never enter a retained snapshot, and restrictive rules that cannot be kept cause refusal. Only the execution's private run tree is mounted. One OS-held lease per profile name serializes writers; liveness is decided from saved runtime resource identity, never from a free lock alone, and uncertainty leaves the profile `closing`. Profile selection and `agents profile *` are local-owner operations (UID/SID plus data-home binding), re-checked when a queued command starts; network, forwarded and relay callers cannot select a profile, even through workflow steps. Listings never expose native IDs, transcripts or host paths.
+- **Settings profiles** — Profile stores live under the private data home (directories `0700`, files `0600`, symlinked ancestors inside the store refused, never inside the mounted workspace). Imports and retained snapshots go through the descriptor-relative, no-follow, bounded copier; credentials, credential-bearing endpoints, executable hooks, plugins and permissive approval rules never enter a retained snapshot, and restrictive rules that cannot be kept cause refusal. For `aw` the retained set, the hook-state rule and the metadata validation are in "aw settings profiles". Only the execution's private run tree is mounted. One OS-held lease per profile name serializes writers; liveness is decided from saved runtime resource identity, never from a free lock alone, and uncertainty leaves the profile `closing`. Profile selection and `agents profile *` are local-owner operations (UID/SID plus data-home binding), re-checked when a queued command starts; network, forwarded and relay callers cannot select a profile, even through workflow steps. Listings never expose native IDs, transcripts or host paths, and a launch that finds a profile held gets a fixed reason: runtime endpoint identities and host paths stay in the owner's record and the log.
 - **Automation ownership** — Automation executions, guarded turns and credential operations are authorized by the owner-local origin (default deny for unknown, network, work-server and relay origins) and by actual possession of the terminal's `InputGrant`; neither a client-supplied argument nor a listener name grants authority. Each owned terminal accepts exactly one writer path for guarded bytes, authorization is re-evaluated at write ingress under the admission lock, and cancellation or revocation drops queued writes. The native lifecycle channel is a private `0700` directory mounted at `/awman/automation` with a per-execution 256-bit nonce; foreign nonces and non-regular or symlinked record files are protocol failures, not trusted input. Prompts, native records and results are redacted before persistence, events or transport, and task text is never logged.
 - **Shared Squad tabs and workflow control (WI 0180)** — The daemon-held Squad tab set is reachable only through the engine frontend protocol on the owner-only local listener; it is never offered to a network listener, a relay or an API key beyond what those callers may already do. Viewing, workflow control and terminal input are three separate authorities (see "Authority" in `aspec/architecture/design.md`). Workflow control (dialog answers, Workflow Control Board choices, countdown dismissal, cancel, submit, tab open and close) is decided at admission from the authenticated principal, the requested access and the view scope, by one Layer 2 rule, and re-checked on every mutating frame; a client-supplied role, argument or a held terminal grant never confers it, and it never confers a terminal grant. Terminal input and resize require actual possession of that terminal's `InputGrant` through the existing grant protocol, with one holder at a time; no second ownership mechanism exists. A read-only viewer is never granted workflow control or a terminal grant. Requests without authority, for a replaced launch, or carrying a stale dialog identity are refused with a typed error and change nothing; a mutating request is applied at most once and is never retransmitted automatically after a reconnect. No frontend can end the Squad tab set or cancel a run by connecting, disconnecting or quitting. New wire fields (the Squad projection entry, the run↔tab identity, the close-grace state, verdict reasons) carry no secret: no environment values, credentials, tokens or prompts. Attachment resolves targets only through Layer 2 owners and the terminal hub and never discovers or enters runtime containers itself; an unreachable owner is an error. Output redaction, host escape filtering, replay ordering and bounded buffers apply to every viewer exactly as to the producing tab. Squad runs keep every existing isolation rule: agents run only in containers or microVMs, with the mount scope captured at task creation and never widened by a pre-set answer; pre-set answers never approve an untrusted agent definition, a repository-defined token command, a credential use or a `docker()` grant that an interactive person would have had to approve.
-- **Credential material in transit** — Replacement credentials travel only as request-only secret carriers (`SecretString`/`CommandSecrets`) with a strict duplicate-rejecting decoder, bounded bodies, static error text, constant-time equality and zeroing; they are never stored, hashed for deduplication or echoed. Metadata persisted for idempotency is non-secret and canonical. Helper payloads are written atomically through held directory descriptors with no-follow opens and hard-link/symlink rejection; a rename never counts as the agent consuming a credential. Each agent credential has one refresh owner and awman never runs a second refresher. Credential live-update and restart capabilities are withheld until real native consumption is evidenced.
+- **Credential material in transit** — Replacement credentials travel only as request-only secret carriers (`SecretString`/`CommandSecrets`) with a strict duplicate-rejecting decoder, bounded bodies, static error text, constant-time equality and zeroing; they are never stored, hashed for deduplication or echoed. The one exception for hashes is the recovery proof below. Metadata persisted for idempotency is non-secret and canonical. Helper payloads are written atomically through held directory descriptors with no-follow opens and hard-link/symlink rejection; a rename never counts as the agent consuming a credential. Each agent credential has one refresh owner and awman never runs a second refresher. Credential live-update and restart capabilities are withheld until real native consumption is evidenced.
+- **Recovery proof of a redaction set** — The history of a lost run with a settings profile may only be published through that run's complete redaction set, which lived in the lost process. For this one use awman stores a keyed hash (HMAC-SHA256, bound to the execution) of every value in the set, before the value takes effect. It never stores a value or an encoded form of one. The run's fixed Git name and email are the exception: they are not secret, and the run's owner-only record holds them as they are, because a flag of the command can have set them.
+    - **Key**: 32 random bytes, one key for each daemon data folder, in `redaction-hash.key` in that folder (0600, created on first use under a lock). It is never logged, returned by an API, mounted into a sandbox or sent anywhere. Recovery never creates it.
+    - **Limit**: the key and the hashes are in the same data folder. Whoever can read both, for example in a backup, can test guesses offline. A short or guessable value can be found that way; a random API key or token cannot. Keep `redaction-hash.key` out of backups: without it the hashes say nothing, and all that is lost is the proof for runs that were interrupted before the restore.
+    - **Hashes**: in the profile's owner-only `redaction/` folder, outside the run's private copy, which the guest can write. They are deleted together with that copy: when the run ends, is published, or is refused.
+    - **Use**: recovery resolves the same credentials again and compares in constant time. Only if every hash is matched is the history redacted and published. If only values are missing that the caller sent with the command, the private copy stays unpublished and owner-only for at most 24 hours, and the command that resumes that conversation must send them again. In every other case (a value changed or is missing, or the key or the record is missing, replaced or unreadable) nothing is published, the copy and the hashes are deleted, and that conversation is refused with `credentials_changed`. Earlier conversations stay usable. A login that exists and cannot be read at that moment has not changed: the copy waits under the same limit.
+    - **Who may refuse**: refusing destroys the history, so only a process that knows the run's credentials does it. The run's record says whether it served a command of the daemon's worker (`worker`): then it is the daemon's own recovery. Beyond that only a command that resumes the conversation, `agents profile close` and the 24-hour limit end a wait. Any other process publishes what it can prove and otherwise leaves the copy waiting under the same limit.
+    - **The limit holds without the owner**: the daemon walks every profile below the data folder at its start and every ten minutes, and needs no session, repository or credential to delete an expired copy with its hashes. A profile that a command holds is cleaned after that command. Without a daemon the copy stays, owner-only, until the next daemon start or the next command that uses a profile in that repository.
+    - A run is never exported without a proven set. If a value can be neither recorded nor its record removed, the run's output is withheld.
 - **Builtin microVM boundary** — The builtin runtime executes untrusted agent code inside a Linux microVM. Its worker is the same awman executable re-executed in a private internal mode; the kernel and guest-agent payloads are embedded build inputs with pinned provenance and verified hashes. Runtime execution must not extract or download a host executable, firmware DSO, or helper bundle. KVM on Linux or the required Hypervisor.framework entitlement on Apple Silicon is mandatory; missing access is a clear startup error, never a host-execution or weaker-backend fallback. Explicit `builtin.builder.enabled` is an image preparation exception, owned by the Layer 1 `AgentImagePreparer`: it may invoke only the local Docker or Apple Containers CLI selected by the resolved `docker-local` (Unix socket) or `apple-local` source, reached only through the `LocalImageBuilder` build handle, and the built image is imported from that same source. Only callers whose `BuildPolicy` permits it may build. With an enabled compatible local builder, `awman ready` (`Ready`), API session setup, the `chat`/`exec prompt` launch check, workflow prerequisite solves (including dynamic workflows and worker leases), and squad evaluation compare source input hashes and may build missing or stale images, even when an older copy is installed. This follows the image freshness contract in the architecture design and WI 0163. Installed images therefore still permit read-only source metadata inspection when that builder is enabled; a failed session preparation retains the previous image with a stale-image warning so the session can repair its build inputs. Explicit `ready --build` fails on a preparation error. `ImportOnly` and `CheckOnly` policies never build or probe a builder; launches with the builder disabled or without a buildable source retain check-only behavior for installed images. These CLIs do not execute agents or start/manage VMs, and agent execution never leaves the builtin runtime; other sources never cause a host build, and a disabled builder, an incompatible source or a missing builder fails closed to normal source import rather than to another source or runtime.
 - **Per-session builtin launch settings** — The builtin guest network policy, vCPU count and memory are resolved from each session's effective config at every launch (foreground and background alike), never fixed once per process, so a repo's narrowing of the global network policy applies wherever an agent for that repo runs. A repo block that would widen the global policy is a configuration error at launch. The builtin state directory is process-wide: a repo-level `builtin.stateDir` that resolves to a different directory than the process's is rejected, naming both paths, and is never silently ignored or followed.
 - **Retired runtime values fail closed** — The Docker Sandboxes (`sbx`) runtime was removed; see docs/11-runtimes.md. `sbx` and `docker-sbx-experimental` are refused from every config and environment source with exit 2 before any runtime, daemon, host-agent ping or credential refresh starts, and are never mapped to another runtime. `awman config set runtime.kind <docker|apple|builtin> --global` repairs the file without constructing a runtime. Old SBX sandboxes are never discovered, adopted or deleted by awman.
@@ -144,6 +369,7 @@ The daemon sends no CORS headers.
 - **Private runtime state** — Builtin state, worker control sockets, locks, logs, and writable disk images live under a user-private runtime directory with restrictive permissions and collision-safe ownership. Unix socket paths must fit the platform limit; configuration must leave room for derived paths. Do not use predictable world-writable socket locations or place credentials in worker argv, logs, or persistent runtime metadata.
 - **Builtin catalog upgrades** — A builtin state directory created by an older awman is upgraded in place only from an allowlist of known protocol versions. The previous catalog is backed up (`db.pre-<protocol>`, with a manifest of its files, published atomically under an exclusively claimed name, never overwritten) before any change, copied without following symlinks (descriptor-relative traversal), and synced before anything depends on it. On failure, sandbox files moved aside during the upgrade are put back and the catalog is restored through a journalled restore; a backup that does not match its manifest is never restored. The upgrade is refused while the older awman's sandbox lifecycle locks, image leases or image-import lock are held, and it keeps the leases and the import lock until it ends, so an older awman cannot launch, import or remove an image underneath it. Unversioned, newer, or unknown catalogs are never modified, and there is no downgrade.
 - **Image provenance and source isolation** — Image acquisition uses an explicit typed source (`registry`, `docker-local`, `apple-local`, or `archive`), platform selection, and content digests. A source daemon or registry is used only to acquire an image; execution uses the imported local image. Never scrape private daemon storage or resolve a source against another source kind. Unsupported or blocked source adapters fail explicitly; there is no implicit fallback to another source or runtime. The Apple store is reached only through the in-process XPC bridge (`engine::oci::apple_store`), which pins exact service releases (version and commit) before any image route, has the helper write only into awman's private leased staging directory, and accepts only a single-link regular file owned by the user before normal validation.
+- **Published default agent images** — awman publishes agent images on `ghcr.io/prettysmartdev/` for the agents that `ci/agent-images.toml` clears. They contain no credential, token, proxy or CA setting, and agent images run as the non-root user `awman` without `sudo` or a password; the exact bytes are checked for this when they are built and again by the job that pushes them. The credential check has limits: it searches the image configuration and, in every layer, the folders a build writes to, not Debian's own files or the text of files over 1 MiB. Authentication stays with the user, as for a locally built image. Each image has build provenance and each platform an SBOM attestation, and version tags are never moved by awman. The registry does not enforce that, so user documentation recommends pinning by digest. awman never selects a published image by itself; a repository or global setting, or a Dockerfile, must name it.
 - **macOS code signing (ad-hoc)** — Hypervisor.framework requires the `com.apple.security.hypervisor` entitlement, which only a code signature can carry. The released Apple Silicon binary is ad-hoc signed with exactly the entitlements in `packaging/macos/awman.entitlements`; `com.apple.security.cs.disable-library-validation` is deliberately absent because awman loads no dynamic library. An ad-hoc signature proves integrity since signing, not origin: users verify the published SHA-256. It is not Developer ID signed or notarized, so quarantined downloads are blocked by Gatekeeper and background (launchd) processes' folder-access grants do not survive upgrades; both are documented for users.
 - **Unsafe code boundary** — The awman library is `#![forbid(unsafe_code)]`. Unsafe code lives only in the `awman-host-shims` workspace crate: the builtin worker's descriptor probe, the embedded version marker, and the macOS libxpc transport (`crates/awman-host-shims/src/apple_xpc.rs`). The CLI owns the single awman binary and connects those safe shim interfaces to the engine through a safe adapter; shims may import only awman's Layer 0 constants. The transport uses only public libxpc/libSystem symbols and one capture-free global block. It extracts, loads and spawns nothing.
 - **Opt-in Docker socket bridge** — The builtin runtime does not expose a host Docker socket. If a future builtin bridge is implemented, it must require an explicit user opt-in, mount only the selected socket at the documented guest path, and receive its own threat review and integration gate. The existing host Docker bridge (the `docker()` overlay, see [The `docker()` host-control grant](#the-docker-host-control-grant)) remains a Docker CLI-backend-only exception and stays off by default. As defense in depth, the builtin driver's spec check (`SandboxSpec::check`) refuses any mount whose host path is not a regular file or directory before a VM is created, so a Unix socket, FIFO, or device node — the Docker socket included — can never be shared into a guest through an overlay or other mount.
@@ -1611,6 +1837,47 @@ that moment, and is then pushed where others can read it. So these rules hold:
 Snapshots are for the local owner only. Anyone who can read the repository can
 read the ones stored there.
 
+### Session leases
+
+A lease says which external owner may use a session. It protects one owner's
+workspace from the work of another, not one user from another.
+
+- **Leases are for the local owner only.** The lease routes are owner-only. The
+  fields on shared routes (`lease`, `lease_epoch`, `?epoch=`) are refused in
+  Layer 2 with `403 forbidden` for any other caller, also when the epoch is right.
+- **A network key can only read a leased session.** It can't send, cancel or
+  close anything in it, and gets `lease_required`, never a hint at the epoch
+  that would work. Reading shows the lease: neither `owner` nor `epoch` is a
+  secret, and neither grants anything by itself. As before, a key can type into
+  a terminal only where the command's sender set `allow_remote_input`.
+- **The end of a lease is recorded before its containers are stopped**, in one
+  transaction that also blocks the session until the runtime has confirmed them
+  gone. An expired lease counts as held until a higher epoch takes it over, so
+  an unowned request can't slip in between.
+
+### Services on the host (`host.awman.internal`)
+
+`network.hostPorts` names the TCP ports of the host that an agent may use. A
+repository file may only narrow the global list. What it means depends on the
+runtime, and wherever awman shows the key it must say so:
+
+- **Builtin enforces it.** The host-side network stack connects a listed port to
+  the host's loopback and refuses every other host port. The guest's traffic has
+  no other way out.
+- **Docker does not.** The list only decides whether containers get the name
+  (`--add-host host.awman.internal:host-gateway`). awman applies no egress policy:
+  a container reaches whatever listens on an address that its network can reach,
+  listed or not.
+- **Apple Containers does not either**, and has no option that gives a container
+  the name. awman does not change the host's DNS for it.
+
+`host_access` in `GET /v1/status` gives the address on which a service must
+listen, never `0.0.0.0`. It describes the host's network, so only the local owner
+gets it; a request with an API key gets neither the field nor the capability. It
+is left out when awman cannot tell the address. The bridge address is open to
+every container on that bridge and loopback to every local process, so a service
+there must authenticate its callers.
+
 ### Host Git configuration and session credentials
 
 Every host-side Git network operation disables the system Git configuration. A
@@ -1759,10 +2026,43 @@ No self-hosted runner executes repository workflows. All workflow jobs,
 including every release asset build and verification, run on GitHub-hosted
 runners, and `release.yml` uses no environment, release secret or local action.
 Only its `produce` job can write attestations and OIDC tokens; its `validate`
-job only reads. Release publication is performed solely by the maintainer's
-authenticated `gh` login from `make release`, which creates the tag at the
-commit every attestation names as its source. Branch protection, approval rules
-and tag rulesets are optional repository settings; preflight reports the ones
+job only reads. The Git tag and the GitHub release are created solely by the
+maintainer's authenticated `gh` login from `make release`, which creates the tag
+at the commit every attestation names as its source.
+
+Default agent images are pushed and tagged by workflow jobs with their own
+short-lived `GITHUB_TOKEN`; no registry password or other secret exists.
+`packages: write` is held by exactly three jobs: publish and cleanup of
+`images.yml`, and the tagging job of `images-tag.yml`. The workflow lint enforces
+that list and allows no trigger but a schedule or a manual dispatch, no use of
+`secrets`, no expression inside a script, no called workflow, job container or
+service, and no checkout that keeps credentials. `issues: write` is held only by
+the report job of `images.yml`, which runs nothing from the repository or an
+image. The tagging job also has `attestations: read`.
+
+Jobs that run image content or vendor installers hold no write permission. The
+hashes of the accepted archives reach the publishing job as job outputs, not as
+an artifact that another job could replace. That job unpacks exactly those
+archives and checks their configuration and layers again itself, without running
+a program from the image, before it logs in to the registry. A version tag is
+written only for a digest in a seal that matches the release's annotated Git tag,
+and only after every image in that seal has a valid attestation of `images.yml`
+for the release commit. There is one other accepted source, for an image that a
+release went out without: the file `late-image-<name>.json` on the release-state branch.
+That seal must list the name as left out, the file must name the same version,
+commit and repository, and the digest needs the same attestation. The release
+command writes the file once, and a tag is never moved to a second digest.
+
+Accepted residual risks: the late-image file is not covered by the seal, so a
+person with write access to the state branch could choose which attested build of
+the release commit an image that was left out gets. Package write access can move a tag outside these
+workflows, which the nightly detects (a differing or unknown version tag and
+missing evidence all fail) but does not prevent. An unedited `images.yml` refuses
+a nightly off the default branch, but a person who may push a branch and dispatch
+workflows can edit that check away there. Attestations name the branch and commit,
+so a user who verifies them, and the release, reject such an image.
+
+Branch protection, approval rules and tag rulesets are optional repository settings; preflight reports the ones
 this login cannot satisfy but they are not admission requirements.
 
 Native guest, Apple Containers and Docker checks run on the operator's Apple

@@ -28,12 +28,24 @@ use crate::data::fs::api_paths::ApiPaths;
 /// while a command runs, so facts the frontend learns on the way — the kept
 /// worktree, and since WI 0137 the [`ResultContributions`] — reach the
 /// worker's `CommandResult` through it.
+/// What an attempt that a restart interrupted left in the command's folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EarlierAttempt {
+    /// The worktree that attempt created or resumed, and still owned.
+    pub worktree: Option<std::path::PathBuf>,
+    /// It saved workflow progress: its steps were at least started.
+    pub workflow_progress: bool,
+}
+
 #[derive(Clone)]
 pub struct CommandStateWriter {
     worktree: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     cleanup_kept: std::sync::Arc<std::sync::atomic::AtomicBool>,
     contributions: std::sync::Arc<std::sync::Mutex<ResultContributions>>,
     mount_receipts: std::sync::Arc<std::sync::Mutex<Vec<tempfile::NamedTempFile>>>,
+    /// What an earlier attempt of this same command left, read before this
+    /// attempt writes anything. `None` on a first attempt.
+    earlier: Option<EarlierAttempt>,
     paths: ApiPaths,
     session_id: String,
     command_id: String,
@@ -134,10 +146,44 @@ impl CommandStateWriter {
             cleanup_kept: Default::default(),
             contributions: Default::default(),
             mount_receipts: Default::default(),
+            earlier: None,
             paths,
             session_id: session_id.into(),
             command_id: command_id.into(),
         }
+    }
+
+    /// Mark this as a later attempt of a command that a restart re-queued,
+    /// and read what the interrupted attempt left. Call before the attempt
+    /// writes anything.
+    pub fn continuing(mut self) -> Self {
+        let worktree = std::fs::read_to_string(self.worktree_marker())
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute());
+        let workflow_progress = self
+            .paths
+            .read_command_workflow_state_raw(&self.session_id, &self.command_id)
+            .ok()
+            .flatten()
+            .is_some();
+        self.earlier = Some(EarlierAttempt {
+            worktree,
+            workflow_progress,
+        });
+        self
+    }
+
+    /// What the interrupted attempt of this command left; `None` on a first
+    /// attempt.
+    pub fn earlier_attempt(&self) -> Option<&EarlierAttempt> {
+        self.earlier.as_ref()
+    }
+
+    fn worktree_marker(&self) -> std::path::PathBuf {
+        self.paths
+            .command_workflow_state_path(&self.session_id, &self.command_id)
+            .with_file_name("worktree.path")
     }
 
     pub fn command_id(&self) -> &str {
@@ -256,10 +302,20 @@ impl CommandStateWriter {
     /// return the checkout path. Snapshot only surviving directories.
     pub fn record_worktree(&self, path: &std::path::Path) {
         *self.worktree.lock().expect("worktree result poisoned") = Some(path.to_path_buf());
+        // Kept on disk too, so that a later attempt of this command after a
+        // restart knows the worktree as its own. Best effort: without it the
+        // later attempt refuses the worktree, which is the safe answer.
+        if let Some(text) = path.to_str() {
+            let marker = self.worktree_marker();
+            if let Err(error) = std::fs::write(&marker, text) {
+                tracing::debug!(%error, path = %marker.display(), "Could not record the command's worktree");
+            }
+        }
     }
 
     pub fn clear_worktree(&self) {
         *self.worktree.lock().expect("worktree result poisoned") = None;
+        let _ = std::fs::remove_file(self.worktree_marker());
     }
 
     pub fn kept_worktree(&self) -> Option<std::path::PathBuf> {
@@ -276,7 +332,7 @@ impl CommandStateWriter {
     }
 
     /// The saved cleanup is still owed: teardown did not run beside an agent
-    /// that may still be running, so the next start finishes it.
+    /// that may still be running, so it runs once that agent is gone.
     pub fn keep_cleanup(&self) {
         self.cleanup_kept
             .store(true, std::sync::atomic::Ordering::SeqCst);

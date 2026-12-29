@@ -13,6 +13,18 @@ use crate::data::prompt::Prompt;
 use crate::frontend::cli::command_frontend::CliFrontend;
 
 impl AgentTrustFrontend for CliFrontend {
+    fn confirm_aw_manifest(
+        &mut self,
+        prompt: &Prompt<TrustDecision>,
+    ) -> Result<TrustDecision, CommandError> {
+        if self.non_interactive || self.is_json_mode() {
+            return Err(crate::engine::error::EngineError::from(
+                crate::engine::agent::aw::Refusal::Untrusted,
+            )
+            .into());
+        }
+        self.pick_from_prompt(prompt)
+    }
     fn confirm_agent_definition(
         &mut self,
         review: &AgentTrustReview,

@@ -8,7 +8,13 @@ use crate::command::commands::checkout_naming::{
     self, AllocationFailure, AllocationMode, CheckoutNamePlan, NamingDraft,
 };
 use crate::command::error::CommandError;
-use crate::command::{commands::api_server::event_bus::EventBus, dispatch::Engines};
+use crate::command::{
+    commands::api_server::{
+        event_bus::EventBus,
+        owned_runtime::{CommandContainers, CommandStops},
+    },
+    dispatch::Engines,
+};
 use crate::data::{
     fs::api_db::{CommandResult, SqliteSessionStore},
     session::{Session, SessionOpenOptions, SessionType},
@@ -1717,12 +1723,17 @@ impl ManualRun {
             bridge.stop().await;
         }
         if let Some(job) = &self.record.job_id {
-            crate::command::commands::api_server::owned_runtime::stop_command_containers(
-                self.runtime.clone(),
-                job,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+            if let Err(error) = CommandContainers::of(job)
+                .stop(
+                    self.runtime.clone(),
+                    crate::engine::agent_runtime::StopRequest::graceful(),
+                )
+                .await
+                .and_then(CommandStops::into_result)
+            {
+                super::runner::hold_until_gone(&self.store, job);
+                return Err(error.to_string());
+            }
         }
         self.active.control.cancelled().cancel();
         let mut partial = crate::command::commands::api_server::queue_worker::foreground_result(

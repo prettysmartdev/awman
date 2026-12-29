@@ -31,6 +31,12 @@ mod upload_tests;
 
 // Publication tests reuse the seal's fault-world harness above.
 #[cfg(test)]
+#[path = "images_tests.rs"]
+mod images_tests;
+#[cfg(test)]
+#[path = "late_tests.rs"]
+mod late_tests;
+#[cfg(test)]
 #[path = "publish_tests.rs"]
 mod publish_tests;
 
@@ -223,6 +229,12 @@ pub fn expiry(ctx: &Ctx) -> Step {
         times.push((
             n.id.clone(),
             ctx.j.native.get(&n.id).and_then(|r| r.finished),
+        ));
+    }
+    for i in super::images::wanted(&ctx.plan, &ctx.j) {
+        times.push((
+            format!("image.{}", i.name),
+            ctx.j.images.get(&i.name).and_then(|r| r.validated),
         ));
     }
     if let Some((what, _)) = times.iter().find(|(_, t)| t.is_none()) {
@@ -665,6 +677,7 @@ pub fn seal(ctx: &mut Ctx, parent: Option<&str>) -> Step {
                 .get(&a.asset)
                 .is_none_or(|b| b.validated.is_none())
         })
+        || !super::images::complete(&ctx.plan, &ctx.j)
     {
         stop!(
             "state-corrupt",
@@ -802,6 +815,8 @@ pub fn seal(ctx: &mut Ctx, parent: Option<&str>) -> Step {
         policy_sha256: ctx.j.policy_sha256.clone(),
         release_id: draft.id,
         assets: sealed,
+        images: super::images::sealed(&ctx.plan, &ctx.j),
+        images_left_out: ctx.j.images_left_out.clone(),
     };
     let frozen = EventInput::interval(
         "seal",
@@ -907,6 +922,7 @@ pub fn confirm(ctx: &mut Ctx, parent: Option<&str>) -> Step {
             .unwrap_or("");
         s.push_str(&format!("  {:<28} {} {att}\n", a.name, a.sha256));
     }
+    s.push_str(&super::images::summary(&ctx.j, &seal));
     s.push_str(&format!(
         "  CI       run {} ({}{} attempt {})\n",
         ctx.j.ci.dispatch.run_id.unwrap_or(0),

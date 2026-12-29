@@ -8,17 +8,20 @@
 
 use crate::command::automation::controller::FinishedExecution;
 use crate::command::automation::launch::Exit;
-use crate::command::commands::launch_policy::settings_profile::{self, ProfileSession};
+use crate::command::commands::launch_policy::{
+    profile_recovery,
+    settings_profile::{self, ProfileSession},
+};
 use crate::command::commands::session_worktree::{report_kept_session_worktree, SessionWorktree};
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::command::project::worktree_guard::{LaunchMarker, PrelaunchWorktreeGuard};
 use crate::data::automation::CleanupStatus;
-use crate::data::fs::agent_profiles::TurnStateAtExit;
+use crate::data::fs::agent_profiles::{PublicationStatus, TurnStateAtExit};
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::project::lease::ProjectUseLease;
 use crate::data::session::AgentName;
-use crate::data::settings_profile::SettingsProfileName;
+use crate::data::settings_profile::{NativeSessionId, SettingsProfileName};
 use crate::engine::agent_output::native_observation::NativeStream;
 
 use super::{SessionLaunch, SessionLaunchFrontend, SessionLaunchOutcome};
@@ -76,6 +79,15 @@ impl LaunchTail {
     pub fn enter_profile(&mut self, profile: Option<ProfileSession>) {
         self.profile = profile;
     }
+    pub fn bind_aw_history(
+        &mut self,
+        run: &crate::engine::agent::AgentRunOptions,
+    ) -> Result<(), CommandError> {
+        if let (Some(profile), Some(manifest)) = (&mut self.profile, &run.aw_manifest) {
+            profile.bind_aw_manifest(manifest)?;
+        }
+        Ok(())
+    }
     pub fn profile(&self) -> Option<&ProfileSession> {
         self.profile.as_ref()
     }
@@ -96,7 +108,7 @@ impl LaunchTail {
         run: &crate::engine::agent::AgentRunOptions,
         definition: &crate::engine::agent::registry::ResolvedAgent,
     ) -> Box<dyn crate::engine::agent_runtime::AgentFrontend> {
-        if !(self.has_profile() && run.non_interactive) {
+        if !self.has_profile() || !run.non_interactive || run.aw_manifest.is_some() {
             return io;
         }
         self.observe_native = true;
@@ -105,6 +117,15 @@ impl LaunchTail {
             definition.output_format,
             self.native_stream.clone(),
         )
+    }
+
+    /// Keep the native session identity in the profile's record from when it
+    /// is seen, so a crash after it cannot lose which conversation ran.
+    pub fn observe_identity(&mut self, id: &NativeSessionId) -> Result<(), CommandError> {
+        match self.profile.as_mut() {
+            Some(profile) => profile.observe_native_session(id.clone()),
+            None => Ok(()),
+        }
     }
 
     /// Marks the prelaunch worktrees as owned by a started container.
@@ -119,12 +140,26 @@ impl LaunchTail {
     pub fn bind_instance(
         &mut self,
         instance: &dyn crate::engine::agent_runtime::AgentInstance,
+        engines: &Engines,
+        session: &crate::data::session::Session,
+        git_identity: &[(String, String)],
     ) -> Result<(), CommandError> {
         if let Some(profile) = self.profile.as_mut() {
-            profile.bind_redaction(instance.output_redaction())?;
+            profile.bind_git_identity(git_identity)?;
+            let caller = profile_recovery::caller_values(engines, session);
+            profile.bind_run_redaction(instance.output_redaction(), &caller)?;
             profile.bind_resource(&instance.handle_preview().name)?;
         }
         Ok(())
+    }
+
+    /// The runtime is asked for the container next: keep that first, so that
+    /// recovery looks for a container that a crash leaves behind.
+    pub fn launch_attempted(&mut self) -> Result<(), CommandError> {
+        match self.profile.as_mut() {
+            Some(profile) => profile.launch_attempted(),
+            None => Ok(()),
+        }
     }
 
     pub async fn finish(
@@ -199,7 +234,22 @@ impl LaunchTail {
                         frontend,
                     );
                 }
-                Ok(m) if m.state.admits_writer() => {}
+                Ok(m) if m.state.admits_writer() => {
+                    if let Some(why) = m
+                        .last_publication
+                        .as_ref()
+                        // A publication has a reason only for refused sessions.
+                        .filter(|p| matches!(p.status, PublicationStatus::Published))
+                        .and_then(|p| p.reason.as_deref())
+                    {
+                        frontend.write_message(UserMessage {
+                            level: MessageLevel::Warning,
+                            text: format!(
+                                "aw omitted sessions that cannot be resumed safely. {why}"
+                            ),
+                        });
+                    }
+                }
                 result => {
                     let detail = result.err().map(|e| e.to_string()).unwrap_or_default();
                     let name = self

@@ -67,11 +67,23 @@ pub(super) async fn agents_for_lease(
     // building the project image. A stale former-built-in name must fail here
     // even when a matching Dockerfile or agent image remains on disk.
     {
+        let engines = engines.clone();
         let (session, names) = (session.clone(), names.clone());
         off_executor(move || {
             for name in &names {
                 let agent = AgentName::new(name.as_str())
                     .map_err(|e| WorkerEngineError::Invalid(e.to_string()))?;
+                if name == "aw" {
+                    use crate::command::commands::aw_manifest_trust;
+                    let mut run = aw_manifest_trust::base(&engines, &session, &agent)
+                        .map_err(crate::engine::error::EngineError::from)?;
+                    aw_manifest_trust::unattended(
+                        &engines.agent_engine,
+                        &session,
+                        &agent,
+                        &mut run,
+                    )?;
+                }
                 crate::engine::agent::AgentRegistry::resolve_for_session(&session, &agent)
                     .map_err(WorkerEngineError::from)?;
             }

@@ -106,6 +106,8 @@ pub enum Operation {
     WorkerCommandsCredentialsUpdate,
     WorkerCommandsCredentialsGet,
     WorkerRunsCreate,
+    WorkerSessionsLeasePut,
+    WorkerSessionsLeaseDelete,
     WorkerSnapshotsRelease,
     WorkerSessionsSnapshotsTake,
     WorkerSessionsSnapshotsGet,
@@ -208,6 +210,8 @@ impl Operation {
             Self::WorkerCommandsOutputs => Feature::Worker,
             Self::WorkerCommandsOutput => Feature::Worker,
             Self::WorkerRunsCreate
+            | Self::WorkerSessionsLeasePut
+            | Self::WorkerSessionsLeaseDelete
             | Self::WorkerSnapshotsRelease
             | Self::WorkerSessionsSnapshotsTake
             | Self::WorkerSessionsSnapshotsGet => Feature::Worker,
@@ -310,6 +314,8 @@ impl Operation {
             Self::WorkerCommandsOutputs => "worker.commands.outputs",
             Self::WorkerCommandsOutput => "worker.commands.output",
             Self::WorkerRunsCreate => "worker.runs.create",
+            Self::WorkerSessionsLeasePut => "worker.sessions.lease.put",
+            Self::WorkerSessionsLeaseDelete => "worker.sessions.lease.delete",
             Self::WorkerSnapshotsRelease => "worker.snapshots.release",
             Self::WorkerSessionsSnapshotsTake => "worker.sessions.snapshots.take",
             Self::WorkerSessionsSnapshotsGet => "worker.sessions.snapshots.get",
@@ -400,8 +406,8 @@ impl Operation {
         ) || self.pull()
             || self.owner_local_automation()
     }
-    /// WI 0070: owner-local automation records, and workspace snapshots. A
-    /// network caller gets 403 (a known owner-only operation), not a disguised
+    /// WI 0070: owner-local automation records, workspace snapshots and
+    /// session leases. A network caller gets 403 (a known owner-only operation), not a disguised
     /// 404.
     pub fn owner_local_automation(self) -> bool {
         matches!(
@@ -410,6 +416,8 @@ impl Operation {
                 | Self::WorkerCommandsTurns
                 | Self::WorkerCommandsCredentialsUpdate
                 | Self::WorkerCommandsCredentialsGet
+                | Self::WorkerSessionsLeasePut
+                | Self::WorkerSessionsLeaseDelete
                 | Self::WorkerSnapshotsRelease
                 | Self::WorkerSessionsSnapshotsTake
                 | Self::WorkerSessionsSnapshotsGet

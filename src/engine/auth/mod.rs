@@ -22,6 +22,7 @@ pub mod github_token;
 pub mod host_secret_command;
 pub mod keychain;
 pub mod redaction;
+pub mod redaction_proof;
 pub mod tls;
 
 pub use api_keys::{ApiKeyStore, KeyVerdict};
@@ -382,6 +383,42 @@ impl AuthEngine {
         let definition =
             crate::engine::agent::registry::AgentRegistry::resolve_for_session(session, agent)?;
         self.resolve_agent_auth_for(session, agent, &definition)
+    }
+
+    /// The secret values that a launch of `agent` would deliver now, in
+    /// whichever way it delivers them: in the environment, or in a login file
+    /// that awman writes for the agent (the values of
+    /// [`redaction::login_values`]). For proving which values an earlier run
+    /// was given, never for a launch.
+    pub(crate) fn credential_values(
+        &self,
+        session: &Session,
+        agent: &AgentName,
+        definition: &crate::engine::agent::ResolvedAgent,
+    ) -> Result<Vec<credential::SecretString>, EngineError> {
+        let credentials = self.resolve_agent_auth_for(session, agent, definition)?;
+        let mut values: Vec<_> = credentials
+            .env_vars
+            .into_iter()
+            .map(|(_, value)| credential::SecretString::new(value))
+            .collect();
+        let mut files = Vec::new();
+        if matches!(credentials.delivery, CredentialDelivery::File(_)) {
+            let written = keychain::refreshable_spec_for(agent).and_then(|spec| {
+                let source = (spec.source)(&self.auth_paths);
+                let snapshot = credential::read_claude_credential_in(&self.env, &source).ok()?;
+                Some((spec.materialize)(&snapshot).contents)
+            });
+            files.extend(written);
+        }
+        if definition.origin == crate::engine::agent::definition::AgentOrigin::FirstParty {
+            let written = keychain::agent_keychain_files_in(&self.env, agent);
+            files.extend(written.into_iter().map(|file| file.contents));
+        }
+        for file in &files {
+            values.extend(redaction::login_values(file));
+        }
+        Ok(values)
     }
 
     /// Resolve credentials for the definition the launch admitted.

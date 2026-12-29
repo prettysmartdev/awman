@@ -185,6 +185,8 @@ struct Cell {
     /// stream) that must reach their output boundary before the result
     /// is frozen.
     drains: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The native session identity, from when it is durably stored.
+    identity: tokio::sync::watch::Sender<Option<NativeSessionId>>,
 }
 
 /// The process-wide execution registry and admission engine.
@@ -305,6 +307,7 @@ impl ExecutionController {
             stop: CancellationToken::new(),
             timers: CancellationToken::new(),
             drains: Mutex::new(Vec::new()),
+            identity: Default::default(),
         });
         self.cells
             .lock()
@@ -496,6 +499,18 @@ impl ExecutionController {
             .map(|(_, r)| r.clone())
     }
 
+    /// Whether the owner of an execution still runs, here or in another
+    /// process.
+    pub fn is_live(store: &AutomationStore, id: &ExecutionId) -> Result<bool, String> {
+        Ok(global().cell(id).is_some_and(|cell| {
+            !cell
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finished
+        }) || store.lease_held(id).map_err(store_error)?)
+    }
+
     /// Crash recovery: every execution a dead owner left launching, running
     /// or with pending publication is finalized without replay. An unsettled
     /// turn without provider acknowledgement becomes `delivery_unknown`; an
@@ -507,117 +522,19 @@ impl ExecutionController {
     /// the commands that need finalization.
     pub fn recover(store: &AutomationStore) -> Result<Vec<CommandId>, String> {
         store.recover_credential_updates().map_err(store_error)?;
-        let live = |id: &ExecutionId| -> Result<bool, String> {
-            Ok(global().cell(id).is_some_and(|cell| {
-                !cell
-                    .state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .finished
-            }) || store.lease_held(id).map_err(store_error)?)
-        };
+        let live = |id: &ExecutionId| Self::is_live(store, id);
         let mut commands = Vec::new();
         for record in store.list_recoverable().map_err(store_error)? {
             if record.launch_phase == LaunchPhase::Ended || live(&record.execution_id)? {
                 continue;
             }
-            // Recovery authority: one recoverer per execution.
-            let _authority = match store.acquire_lease(&record.execution_id) {
-                Ok(lease) => lease,
-                Err(_)
-                    if store
-                        .lease_held(&record.execution_id)
-                        .map_err(store_error)? =>
-                {
-                    continue
-                }
-                Err(error) => return Err(store_error(error)),
-            };
-            if record.automation_mode.is_none() {
-                continue;
-            }
-            let mut snapshot = record
-                .snapshot
-                .clone()
-                .ok_or_else(|| "missing required automation snapshot".to_owned())?;
-            let lost = super::admission::failure(
-                codes::EXECUTION_LOST,
-                "awman stopped while this execution was running; it was not resumed or replayed",
-            );
-            if let Some(turn) = &record.active_turn_id {
-                let acknowledged = store
-                    .turn_delivery_phase(turn)
-                    .map_err(store_error)?
-                    .is_some_and(|p| p >= DeliveryPhase::Acknowledged);
-                // A direct lookup: the active turn may be beyond any page.
-                let found = store
-                    .read_turn(&record.execution_id, turn)
-                    .map_err(store_error)?;
-                {
-                    let t = found
-                        .filter(|t| t.result.is_none())
-                        .ok_or_else(|| "missing required unsettled turn".to_owned())?;
-                    let result = crate::data::automation_records::TurnResult {
-                        status: if acknowledged {
-                            crate::data::automation::TurnStatus::Failed
-                        } else {
-                            crate::data::automation::TurnStatus::DeliveryUnknown
-                        },
-                        status_support: t.status_support,
-                        readiness_source: if t.status_source
-                            == crate::data::automation::StatusSource::Native
-                        {
-                            crate::data::automation::ReadinessSource::Native
-                        } else {
-                            crate::data::automation::ReadinessSource::Osc7501
-                        },
-                        completion_source: crate::data::automation::CompletionSource::None,
-                        completion_verified: false,
-                        native_turn_id: t.native_turn_id.clone(),
-                        final_message: None,
-                        output_status: OutputStatus::Incomplete,
-                        failure: Some(if acknowledged {
-                            lost.clone()
-                        } else {
-                            super::admission::failure(
-                                codes::DELIVERY_UNKNOWN,
-                                "awman stopped before the agent acknowledged the task",
-                            )
-                        }),
-                    };
-                    snapshot.revision = record.revision + 1;
-                    snapshot.active_turn_id = None;
-                    snapshot.state = crate::data::automation::AutomationState::Stopping;
-                    store
-                        .complete_turn(turn, &result, &snapshot, None)
-                        .map_err(store_error)?;
-                }
-            }
-            let current = store
-                .read_execution(&record.execution_id)
-                .map_err(store_error)?;
-            let mut ended = current.snapshot.clone().unwrap_or(snapshot);
-            ended.revision = current.revision + 1;
-            ended.active_turn_id = None;
-            ended.state = crate::data::automation::AutomationState::Ended;
-            store
-                .transition_execution(current.revision, &ended, None)
-                .map_err(store_error)?;
-            let assurance = CommandAutomationResult {
-                execution_id: record.execution_id.clone(),
-                native_session_id: current.native_session_id.clone(),
-                last_turn_id: None,
-                native_start_mode: record.native_start_mode,
-                workspace_access: record.workspace_access,
-                status_support: StatusSupport::None,
-                completion_verified: false,
-                output_status: OutputStatus::Incomplete,
-                cleanup_status: CleanupStatus::Pending,
-            };
-            store
-                .finish_execution(&record.execution_id, &assurance, Some(&lost))
-                .map_err(store_error)?;
-            if !commands.contains(&record.command_id) {
+            // One with damaged records must not keep the others, or awman,
+            // from starting.
+            let ended = Self::end_lost(store, &record).unwrap_or_else(|error| {
+                tracing::error!(execution = %record.execution_id, command_id = %record.command_id, %error, "A lost execution could not be ended");
+                false
+            });
+            if ended && !commands.contains(&record.command_id) {
                 commands.push(record.command_id.clone());
             }
         }
@@ -630,6 +547,108 @@ impl ExecutionController {
             commands.push(record.command_id.clone());
         }
         Ok(commands)
+    }
+
+    /// End an execution whose owner is gone, unless another process does.
+    /// Whether its command has to be finalized.
+    fn end_lost(store: &AutomationStore, record: &ExecutionRecord) -> Result<bool, String> {
+        // Recovery authority: one recoverer per execution.
+        let _authority = match store.acquire_lease(&record.execution_id) {
+            Ok(lease) => lease,
+            Err(_)
+                if store
+                    .lease_held(&record.execution_id)
+                    .map_err(store_error)? =>
+            {
+                return Ok(false)
+            }
+            Err(error) => return Err(store_error(error)),
+        };
+        if record.automation_mode.is_none() {
+            return Ok(false);
+        }
+        let mut snapshot = record
+            .snapshot
+            .clone()
+            .ok_or_else(|| "missing required automation snapshot".to_owned())?;
+        let lost = super::admission::failure(
+            codes::EXECUTION_LOST,
+            "awman stopped while this execution was running; it was not resumed or replayed",
+        );
+        if let Some(turn) = &record.active_turn_id {
+            let acknowledged = store
+                .turn_delivery_phase(turn)
+                .map_err(store_error)?
+                .is_some_and(|p| p >= DeliveryPhase::Acknowledged);
+            // A direct lookup: the active turn may be beyond any page.
+            let found = store
+                .read_turn(&record.execution_id, turn)
+                .map_err(store_error)?;
+            {
+                let t = found
+                    .filter(|t| t.result.is_none())
+                    .ok_or_else(|| "missing required unsettled turn".to_owned())?;
+                let result = crate::data::automation_records::TurnResult {
+                    status: if acknowledged {
+                        crate::data::automation::TurnStatus::Failed
+                    } else {
+                        crate::data::automation::TurnStatus::DeliveryUnknown
+                    },
+                    status_support: t.status_support,
+                    readiness_source: if t.status_source
+                        == crate::data::automation::StatusSource::Native
+                    {
+                        crate::data::automation::ReadinessSource::Native
+                    } else {
+                        crate::data::automation::ReadinessSource::Osc7501
+                    },
+                    completion_source: crate::data::automation::CompletionSource::None,
+                    completion_verified: false,
+                    native_turn_id: t.native_turn_id.clone(),
+                    final_message: None,
+                    output_status: OutputStatus::Incomplete,
+                    failure: Some(if acknowledged {
+                        lost.clone()
+                    } else {
+                        super::admission::failure(
+                            codes::DELIVERY_UNKNOWN,
+                            "awman stopped before the agent acknowledged the task",
+                        )
+                    }),
+                };
+                snapshot.revision = record.revision + 1;
+                snapshot.active_turn_id = None;
+                snapshot.state = crate::data::automation::AutomationState::Stopping;
+                store
+                    .complete_turn(turn, &result, &snapshot, None)
+                    .map_err(store_error)?;
+            }
+        }
+        let current = store
+            .read_execution(&record.execution_id)
+            .map_err(store_error)?;
+        let mut ended = current.snapshot.clone().unwrap_or(snapshot);
+        ended.revision = current.revision + 1;
+        ended.active_turn_id = None;
+        ended.state = crate::data::automation::AutomationState::Ended;
+        store
+            .transition_execution(current.revision, &ended, None)
+            .map_err(store_error)?;
+        let assurance = CommandAutomationResult {
+            execution_id: record.execution_id.clone(),
+            native_session_id: current.native_session_id.clone(),
+            last_turn_id: None,
+            native_start_mode: record.native_start_mode,
+            workspace_access: record.workspace_access,
+            status_support: StatusSupport::None,
+            completion_verified: false,
+            output_status: OutputStatus::Incomplete,
+            cleanup_status: CleanupStatus::Pending,
+        };
+        store
+            .finish_execution(&record.execution_id, &assurance, Some(&lost))
+            .map_err(store_error)?;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)] // One typed operation; each field is checked.
@@ -1324,6 +1343,9 @@ fn apply_effects(cell: &Arc<Cell>, state: &mut CellState, effects: Vec<Effect>) 
     for effect in effects {
         match effect {
             Effect::Identity(id) => {
+                if !state.persist_failed {
+                    cell.identity.send_replace(Some(id.clone()));
+                }
                 emit(
                     state,
                     EventPayload::AgentIdentity {
@@ -1516,6 +1538,11 @@ impl OwnedExecution {
         &self.cell.execution_id
     }
 
+    /// The adapter the execution's definition selected.
+    pub fn adapter(&self) -> &'static dyn AgentAutomationAdapter {
+        self.state().adapter
+    }
+
     pub fn controller(&self) -> &Arc<ExecutionController> {
         &self.controller
     }
@@ -1526,6 +1553,25 @@ impl OwnedExecution {
 
     fn state(&self) -> std::sync::MutexGuard<'_, CellState> {
         self.cell.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Resolves with the native session identity once it is stored. Pending
+    /// forever when the provider never reports one.
+    pub(crate) fn identified(
+        &self,
+    ) -> impl std::future::Future<Output = NativeSessionId> + Send + 'static {
+        let mut identity = self.cell.identity.subscribe();
+        async move {
+            let id = identity
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|id| id.clone());
+            match id {
+                Some(id) => id,
+                None => std::future::pending().await,
+            }
+        }
     }
 
     /// Fires when the controller wants the execution stopped (startup or

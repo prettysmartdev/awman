@@ -96,7 +96,8 @@ impl AgentFrontend for AutomationFrontend {
         // stdout: decode OSC 7501 in receive order, forward bytes unchanged.
         let forward = inner.stdout.clone();
         let owned = self.owned.clone();
-        let mut lifecycle = OscLifecycle::new(owned.execution_id().clone(), self.osc_enabled);
+        let mut lifecycle = OscLifecycle::new(owned.execution_id().clone(), self.osc_enabled)
+            .for_app(owned.adapter().status_app());
         let register = self.owned.clone();
         let consumer = tokio::spawn(async move {
             let mut scanner = Osc7501Scanner::new();

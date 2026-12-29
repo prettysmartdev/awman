@@ -1,6 +1,8 @@
 //! Launch admission and the launch/finish glue for `chat --automation` and
 //! `exec prompt --automation` (WI 0070 B1/B7).
 
+mod identity;
+
 use std::sync::Arc;
 
 use super::admission::AdmissionConfig;
@@ -62,6 +64,38 @@ pub fn require_adapter(command: &[&str], definition: &AgentDefinition) -> Result
             "{}: agent `{}` declares no automation adapter",
             command.join(" "),
             definition.name
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a request the selected adapter can never satisfy, known from the
+/// definition alone. A provider with terminal status only cannot reach full
+/// support, however long startup waits, and its one-shot has no verified
+/// result. Every other adapter is decided by observed evidence at run time.
+pub fn require_route(
+    command: &[&str],
+    definition: &AgentDefinition,
+    mode: AutomationMode,
+    headless: bool,
+) -> Result<(), CommandError> {
+    if !adapter_for(definition).is_some_and(|adapter| adapter.terminal_status_only()) {
+        return Ok(());
+    }
+    let (command, agent) = (command.join(" "), &definition.name);
+    if mode == AutomationMode::RequireFull {
+        return Err(CommandError::AutomationFailed {
+            code: super::admission::codes::STATUS_SUPPORT_INSUFFICIENT.into(),
+            message: format!(
+                "{command} --automation=require_full: agent `{agent}` reports best-effort terminal status only; it has no native lifecycle source"
+            ),
+            automation: None,
+            final_message: None,
+        });
+    }
+    if headless {
+        return Err(CommandError::NativeCapabilityUnavailable(format!(
+            "{command} --headless --automation: agent `{agent}` has no structured one-shot result; use an interactive terminal, or run without --automation for a text answer"
         )));
     }
     Ok(())
@@ -292,6 +326,12 @@ pub fn start(request: StartRequest<'_>) -> Result<AutomationRun, CommandError> {
             request.definition.name
         ))
     })?;
+    require_route(
+        request.command,
+        request.definition,
+        request.mode,
+        !request.interactive,
+    )?;
     let config = request.session.effective_config();
     let timeouts = config.automation_timeouts()?;
     let osc_enabled = config.program_status_enabled() && request.interactive;
@@ -635,6 +675,7 @@ impl HeadlessRun {
                 request.definition.name
             ))
         })?;
+        require_route(request.command, request.definition, request.mode, true)?;
         let timeouts = request.session.effective_config().automation_timeouts()?;
         let (foreground, host) = host_for(request.host, request.session, request.command)?;
         let execution_id = request.profile.execution_id().clone();
@@ -885,49 +926,14 @@ impl HeadlessRun {
     ) -> FinishedExecution {
         use super::results::headless_result;
         use crate::data::automation::{CompletionSource, TurnStatus};
-        use crate::data::automation_records::{CommandAutomationResult, DeliveryPhase};
+        use crate::data::automation_records::CommandAutomationResult;
         use crate::data::execution_event::EventPayload;
         let store = self.host.store.clone();
         let execution_id = self.snapshot.execution_id.clone();
-        let observed_write = (|| -> Result<(), crate::data::error::DataError> {
-            if let Some(id) = &observed.identity {
-                let mut next = self.snapshot.clone();
-                next.revision += 1;
-                next.native_session_id = Some(id.clone());
-                next.state = AutomationState::Working;
-                next.status_support = StatusSupport::Full;
-                next.status_source = StatusSource::Native;
-                next.status_reason = None;
-                store.transition_execution(self.snapshot.revision, &next, None)?;
-                self.snapshot = next;
-                store.mark_delivery(
-                    &self.turn.turn_id,
-                    DeliveryPhase::Acknowledged,
-                    &execution_id,
-                )?;
-                store.observe_turn(
-                    &self.turn.turn_id,
-                    &execution_id,
-                    Some(id),
-                    None,
-                    Some(awman_time::Utc::now()),
-                )?;
-                self.emit(EventPayload::AgentIdentity {
-                    execution_id: execution_id.clone(),
-                    native_session_id: id.clone(),
-                });
-                self.emit(EventPayload::AgentTurnStarted {
-                    request_id: self.turn.request_id,
-                    execution_id: execution_id.clone(),
-                    turn_id: self.turn.turn_id.clone(),
-                    native_session_id: Some(id.clone()),
-                    native_turn_id: None,
-                    status_support: StatusSupport::Full,
-                    status_source: StatusSource::Native,
-                });
-            }
-            Ok(())
-        })();
+        let observed_write = match &observed.identity {
+            Some(id) => self.observe_identity(id),
+            None => Ok(()),
+        };
         let exit_code = exit.as_ref().ok().copied();
         self.exit.set(ProviderExit::of(exit_code));
         let (mut result, mut failure) = headless_result(observed, exit, StatusSupport::Full);

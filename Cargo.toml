@@ -221,8 +221,11 @@ microsandbox-network = { path = "third_party/microsandbox-network-0.7.8" }
 microsandbox-types = { path = "third_party/microsandbox-types-0.7.8" }
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["signal", "process", "term", "fs", "dir", "poll", "user", "socket"] }
+nix = { workspace = true, features = ["signal", "process", "term", "fs", "dir", "poll", "user", "socket", "hostname"] }
 libc = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

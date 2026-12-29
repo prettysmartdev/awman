@@ -286,10 +286,37 @@ impl HostAgentPinger {
         let Ok(path) = super::installed_program::child_path(&snapshot, &self.checkout_roots) else {
             return LocalAgentPingResult::CouldNotRun;
         };
+        let allowed = match def.ping_environment {
+            crate::engine::agent::definition::PingEnvironment::Snapshot => None,
+            crate::engine::agent::definition::PingEnvironment::AwHostSetup => {
+                if self
+                    .checkout_roots
+                    .iter()
+                    .any(|root| root.canonicalize().is_err())
+                {
+                    return LocalAgentPingResult::CouldNotRun;
+                }
+                let Ok(excluded) =
+                    super::installed_program::exclusions(snapshot.cwd(), &self.checkout_roots)
+                else {
+                    return LocalAgentPingResult::CouldNotRun;
+                };
+                let Some(names) =
+                    crate::engine::agent::aw::ping::allowed(&snapshot, &excluded, scratch.path())
+                else {
+                    return LocalAgentPingResult::CouldNotRun;
+                };
+                Some(names)
+            }
+        };
         let mut command = tokio::process::Command::new(program);
         command
             .env_clear()
-            .envs(snapshot.spawn_env())
+            .envs(snapshot.spawn_env().filter(|(name, _)| {
+                allowed
+                    .as_ref()
+                    .is_none_or(|names| name.to_str().is_some_and(|n| names.contains(n)))
+            }))
             .env("PATH", path);
         command
             .args(&args)

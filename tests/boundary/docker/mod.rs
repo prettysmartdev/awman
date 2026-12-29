@@ -7,8 +7,10 @@
 //! run names none) and removes what it created, even when it fails.
 
 pub mod engine;
+mod host_access;
 mod project;
 mod protected_git;
+mod recovery;
 mod source;
 #[cfg(unix)]
 pub(crate) mod tls;
@@ -226,6 +228,7 @@ fn an_overlay_is_mounted_read_only_at_the_requested_path() {
     let workdir = engine.sandbox.work();
     let container = runtime
         .launch_background(&BackgroundLaunchRequest {
+            host_access: false,
             private_git: None,
             labels: &[("awman.test.owner".into(), cleanup.owner_token().into())],
             secret_env: &[],
@@ -292,6 +295,7 @@ fn secret_values_with_equals_and_newline_arrive_byte_for_byte() {
     let workdir = engine.sandbox.work();
     let container = runtime
         .launch_background(&BackgroundLaunchRequest {
+            host_access: false,
             private_git: None,
             labels: &[("awman.test.owner".into(), cleanup.owner_token().into())],
             secret_env: &secrets,
@@ -433,6 +437,7 @@ fn teardown_git_uses_the_private_credential_cache_only_for_the_session_host() {
     cleanup.container(&name);
     let container = runtime
         .launch_background(&BackgroundLaunchRequest {
+            host_access: false,
             private_git: None,
             labels: &[("awman.test.owner".into(), cleanup.owner_token().into())],
             secret_env: &[],
@@ -530,6 +535,7 @@ fn failed_background_creation_is_cleaned_without_a_returned_id() {
         let env = HashMap::new();
         let result = ContainerRuntime::docker_in(engine.snapshot()).launch_background(
             &BackgroundLaunchRequest {
+                host_access: false,
                 private_git: None,
                 labels: &labels,
                 secret_env: &[],
@@ -600,6 +606,68 @@ fn cleanup_inventory_retains_stopped_owned_container() {
     }
 }
 
+/// A container that was created and never started, such as one whose launcher
+/// was killed, is found by its name and its label and removed, although the
+/// running list does not have it.
+#[test]
+fn a_created_container_is_listed_and_removed() {
+    use awman::engine::agent_runtime::{AgentRuntimeEngine, StopOutcome, StopRequest};
+    let mut sandbox = support::sandbox("docker::a_created_container_is_listed_and_removed");
+    let engine = Engine::grant(&mut sandbox);
+    let cleanup = engine::Cleanup::new(&engine);
+    let prefix = engine.unique_name("awman-boundary-created");
+    let name = format!("{prefix}-agent");
+    // Docker's own name filter matches this one too.
+    let other = format!("x-{name}");
+    let runtime = ContainerRuntime::docker_in(engine.snapshot());
+    let label = |name: &str| format!("awman-boundary-created={name}");
+    for (n, request) in [StopRequest::graceful as fn() -> StopRequest, || {
+        StopRequest::kill(std::time::Duration::from_secs(10))
+    }]
+    .into_iter()
+    .enumerate()
+    {
+        let image = engine.base_image();
+        for container in [&name, &other] {
+            if n > 0 && container == &other {
+                continue;
+            }
+            cleanup.container(container);
+            engine.run_ok(&[
+                "create",
+                "--name",
+                container,
+                "--label",
+                &label(container),
+                &image,
+                "true",
+            ]);
+            cleanup.created_container(container);
+        }
+        assert!(runtime
+            .list_running_with_name_prefix(&prefix)
+            .unwrap()
+            .is_empty());
+        let listed = runtime.list_all_with_name_prefix(&prefix).unwrap();
+        let names: Vec<_> = listed.iter().map(|handle| handle.name.as_str()).collect();
+        assert_eq!(names, [name.as_str()]);
+        assert_eq!(
+            runtime
+                .list_all_with_label("awman-boundary-created", &name)
+                .unwrap()[0]
+                .id,
+            listed[0].id
+        );
+        let stop = AgentRuntimeEngine::stop(&runtime, &listed[0], &request()).unwrap();
+        assert_eq!(stop, StopOutcome::Gone);
+        assert!(!engine.container_exists(&name));
+        assert!(engine.container_exists(&other));
+    }
+    drop(cleanup);
+    assert!(!engine.container_exists(&other));
+    sandbox.finish();
+}
+
 /// #191: cancelling or killing a real agent stops and removes its container
 /// and reports no failure, also when it ignores SIGTERM; a container that is
 /// gone is stopped; an engine that cannot be reached is never read as gone.
@@ -611,7 +679,12 @@ async fn cancelling_or_killing_an_agent_stops_and_removes_its_container() {
     let image = engine.base_image();
     let cleanup = engine::Cleanup::new(&engine);
     let name = engine.unique_name("awman-boundary-stop");
-    for label in ["ordinary", "ignores-cancel", "ignores-kill"] {
+    for label in [
+        "ordinary",
+        "ignores-cancel",
+        "ignores-kill",
+        "ignores-grace",
+    ] {
         cleanup.container(&format!("{name}-{label}"));
     }
     let runtime = std::sync::Arc::new(ContainerRuntime::docker_in(engine.snapshot()));
@@ -646,9 +719,19 @@ async fn cancelling_or_killing_an_agent_stops_and_removes_its_container() {
         image_tag: image.clone(),
         started_at: awman_time::Utc::now(),
     };
-    unreachable
-        .stop(&handle)
-        .expect_err("an unreachable engine cannot confirm a stop");
+    let stop = unreachable
+        .stop(
+            &handle,
+            &awman::engine::agent_runtime::StopRequest::graceful(),
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            stop,
+            awman::engine::agent_runtime::StopOutcome::NotConfirmed { .. }
+        ),
+        "an unreachable engine cannot confirm a stop: {stop:?}"
+    );
     drop(cleanup);
     sandbox.finish();
 }

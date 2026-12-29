@@ -245,6 +245,16 @@ pub async fn run_agent_session(
     if cancel.is_cancelled() {
         return Err(AgentSessionError::Launch(CommandError::Aborted));
     }
+    let mut request = request;
+    crate::command::commands::aw_manifest_trust::check(
+        &launch_engine(engines, &request.policy),
+        session,
+        request.agent,
+        &mut request.run_opts,
+        frontend,
+    )
+    .await
+    .map_err(AgentSessionError::Launch)?;
     if let Err(error) = crate::command::launch::ensure_image(
         engines,
         session,
@@ -257,6 +267,15 @@ pub async fn run_agent_session(
     {
         return Err(launch_failed(frontend, error));
     }
+    crate::command::commands::aw_manifest_trust::recheck_home(
+        &launch_engine(engines, &request.policy),
+        session,
+        request.agent,
+        &mut request.run_opts,
+        frontend,
+    )
+    .await
+    .map_err(AgentSessionError::Launch)?;
     let credentials = resolve_credentials(
         engines,
         session,

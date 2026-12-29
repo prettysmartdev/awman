@@ -253,5 +253,34 @@
   ],
   "policy_sha256": "526396b2495684225b81306fd3b7f32f3ffd43b67bda5db38edca1e69337a84a",
   "release_workflow": "release.yml",
-  "schema": 2
+  "schema": 2,
+  "images": [
+    {
+      "name": "awman-base",
+      "repository": "ghcr.io/prettysmartdev/awman-base",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "agent": null
+    },
+    {
+      "name": "awman-codex",
+      "repository": "ghcr.io/prettysmartdev/awman-codex",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "agent": "codex"
+    },
+    {
+      "name": "awman-opencode",
+      "repository": "ghcr.io/prettysmartdev/awman-opencode",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "agent": "opencode"
+    }
+  ]
 }

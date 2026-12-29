@@ -19,6 +19,18 @@ impl AgentTrustFrontend for InstanceCommandFrontend {
                 review,
             ));
         }
+        self.confirm_aw_manifest(prompt)
+    }
+    fn confirm_aw_manifest(
+        &mut self,
+        prompt: &Prompt<TrustDecision>,
+    ) -> Result<TrustDecision, CommandError> {
+        if self.preset_answers().is_some() {
+            return Err(crate::engine::error::EngineError::from(
+                crate::engine::agent::aw::Refusal::Untrusted,
+            )
+            .into());
+        }
         let gated_keys = prompt
             .choices
             .iter()

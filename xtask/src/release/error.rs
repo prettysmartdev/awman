@@ -74,6 +74,11 @@ pub const CODES: &[(&str, Kind, &str)] = &[
     ("ci-evidence-invalid", Kind::Failed, "inspect the named CI run; evidence that cannot be verified is never reused"),
     ("ci-unavailable", Kind::Blocked, "run make release once GitHub Actions is reachable"),
     ("build-failed", Kind::Failed, "fix the build, commit, then run make release SUPERSEDE=1"),
+    ("image-build-failed", Kind::Failed, "if a service or an installer was down, re-run the failed jobs of the named images.yml run on GitHub and wait for it; if the recipe or its test is wrong, fix it, commit and add SUPERSEDE=1; then run make release"),
+    ("without-images-refused", Kind::Blocked, "WITHOUT_IMAGES names only agent images that failed in the finished image run of this attempt; drop the other names, then run make release"),
+    ("late-image-refused", Kind::Blocked, "only an image that a published release left out can follow it, once; see release.md"),
+    ("late-image-build-failed", Kind::Failed, "wait until the service or installer works again, then run the same make release-image command; a recipe that must change needs a new version"),
+    ("late-image-tag-failed", Kind::Blocked, "inspect the named images-tag.yml run, then run the same make release-image command; its image is recorded and not built again"),
     ("build-infrastructure", Kind::Blocked, "run make release; the failed stage is retried on the retained bytes"),
     ("build-evidence-invalid", Kind::Failed, "inspect the named release.yml run; incomplete evidence never counts as passed"),
     ("attestation-invalid", Kind::Failed, "the bytes are not attested by release.yml at the release commit; do not publish them"),
@@ -96,6 +101,11 @@ pub const CODES: &[(&str, Kind, &str)] = &[
     ("publish-failed", Kind::Blocked, "run make release; the tag is kept and publication is retried"),
     ("verify-mismatch", Kind::Failed, "public bytes differ from the sealed bytes: withdraw the release and publish a new version"),
     ("verify-unavailable", Kind::Blocked, "run make release once the public download works"),
+    ("image-package-unavailable", Kind::Blocked, "a package owner creates each named package and makes it public on its settings page, then run make release"),
+    ("image-evidence-invalid", Kind::Failed, "inspect the named images.yml run; image evidence that cannot be verified is never accepted"),
+    ("image-tag-foreign", Kind::Failed, "the version tag names another image and is never moved; inspect the package, then choose a new version"),
+    ("image-tag-check-failed", Kind::Blocked, "inspect the named images-tag.yml dry run; nothing is public yet; a service failure needs only the same command, a defect in the workflow needs the attempt abandoned and a new commit, see release.md; then run make release"),
+    ("image-tag-failed", Kind::Blocked, "inspect the named images-tag.yml run, then run make release; tagging is repeated and leaves correct tags alone"),
     ("rehearsal-refused", Kind::Blocked, "rehearsal attempts never land, tag or publish; run make release without REHEARSE"),
     ("interrupted", Kind::Interrupted, "run make release to resume"),
     ("killed", Kind::Killed, "run make release to resume"),
@@ -110,6 +120,7 @@ pub fn needs_supersede(code: &str) -> bool {
             | "build-failed"
             | "native-failed"
             | "kit-invalid"
+            | "image-evidence-invalid"
             | "workflow-rejected"
             | "retained-bytes-missing"
             | "hosted-evidence-missing"

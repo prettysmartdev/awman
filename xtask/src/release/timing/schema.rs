@@ -673,6 +673,12 @@ pub const CATALOGUE: &[(&str, Shape)] = &[
     ("artifact.record-verify", Shape::Interval),
     ("artifact.available", Shape::Instant),
     ("asset.inputs-released", Shape::Instant),
+    // default agent images: reported on their own line, never required
+    ("images.run", Shape::Interval),
+    ("images.tag-check", Shape::Interval),
+    ("images.tag", Shape::Interval),
+    ("images.verify", Shape::Interval),
+    ("images.left-out", Shape::Instant),
     // real hosts
     ("check.inputs-ready", Shape::Instant),
     ("check.dependency-wait", Shape::Interval),

@@ -6,8 +6,13 @@ upstream repository at `v0.7.8` (the published crate ships no LICENSE file; the
 file is byte-identical to the one carried by the 0.7.2 trees).
 
 Apply `patch -p1 < upstream.diff` to the extracted published archive.
-Patch SHA-256: `5dbe1bbd4ee65adb2a518ded77e6737c87225dab1d4ad76a39b8c4538c17a665`.
+Patch SHA-256: `cf5104d7e33de76368ae9ec577bc699fd7455be5b96de4188cff11442c0aa084`.
 The guest host alias is `host.builtin.internal` to match awman's public runtime naming.
+A second name, `host.awman.internal`, means the same host (`HOST_ALIASES`, `is_host_alias`):
+the DNS forwarder, the TCP proxy and the secret host check accept both. Only the first is
+also written to the guest's `/etc/hosts`, because the guest agent takes one alias; the
+second is answered by the host-side DNS forwarder. Policy still decides whether either name
+resolves and which host ports are reachable.
 The policy changes in seven Rust files add default-off `strict_sni`, retain it through
 config/builder/poll/proxy, and require the actual SNI hostname's DNS binding
 for suffix allows. Ordinary upstream strict opaque-TLS rejection remains unchanged

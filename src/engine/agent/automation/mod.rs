@@ -118,6 +118,28 @@ pub trait AgentAutomationAdapter: Send + Sync {
         }
     }
 
+    /// The `app=` this provider stamps on its own OSC 7501 root states.
+    /// `None` accepts any root record. With a name, a root state of another
+    /// program in the same terminal is not this agent's lifecycle; it is a
+    /// filter against misattribution, never identity evidence.
+    fn status_app(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Whether an exact-ID resume on the one-shot route is an ordinary text
+    /// run, available without a structured result. It makes no claim about
+    /// headless automation turns.
+    fn plain_text_resume(&self) -> bool {
+        false
+    }
+
+    /// Whether terminal status is the only thing this provider can offer
+    /// automation: no native lifecycle source, so never full support and
+    /// never a verified headless turn. Known before anything is launched.
+    fn terminal_status_only(&self) -> bool {
+        self.kind().is_provider_adapter() && self.native_lifecycle() == NativeLifecycle::None
+    }
+
     /// Validate and encode one complete task. Never normalizes content to
     /// conceal a shortcut.
     fn encode_prompt(&self, task: &str) -> Result<EncodedPrompt, PromptRefusal> {
@@ -182,9 +204,11 @@ pub trait AgentAutomationAdapter: Send + Sync {
                 supported: None,
                 status_support: None,
                 sources,
-                reason: Some(
-                    "established at startup from the execution's own lifecycle records".into(),
-                ),
+                reason: Some(if self.terminal_status_only() {
+                    "best effort only, established at startup from the agent's own OSC 7501 reports; there is no native lifecycle source for require_full".into()
+                } else {
+                    "established at startup from the execution's own lifecycle records".into()
+                }),
             }
         };
         let resume = definition.native_resume.is_some() && provider;
@@ -218,7 +242,9 @@ pub trait AgentAutomationAdapter: Send + Sync {
             terminal_turns,
             native_resume: NativeResumeCapability {
                 interactive: Some(resume),
-                headless: Some(resume && structured),
+                // Resuming and returning a structured turn are separate
+                // capabilities.
+                headless: Some(resume && (structured || self.plain_text_resume())),
                 reason: (!resume).then(|| {
                     if provider {
                         "the definition declares no exact native resume selector".into()
@@ -300,6 +326,36 @@ impl AgentAutomationAdapter for Adapter {
     }
 }
 
+/// aw (agent-wasm): terminal automation only.
+///
+/// Its chat reads a bracketed paste as one message and runs `/` commands. It
+/// has no awman lifecycle channel, so its own OSC 7501 root records are the
+/// only status source, and its one-shot (`-p`) reports none and prints text.
+struct AwAdapter;
+
+impl AgentAutomationAdapter for AwAdapter {
+    fn kind(&self) -> AutomationAdapterKind {
+        AutomationAdapterKind::Aw
+    }
+    fn command_shortcuts(&self) -> &'static [char] {
+        &['/']
+    }
+    fn prompt_delivery(&self) -> PromptDelivery {
+        PromptDelivery::BracketedPaste
+    }
+    fn native_lifecycle(&self) -> NativeLifecycle {
+        NativeLifecycle::None
+    }
+    fn status_app(&self) -> Option<&'static str> {
+        Some("aw")
+    }
+    fn plain_text_resume(&self) -> bool {
+        true
+    }
+}
+
+static AW: AwAdapter = AwAdapter;
+
 static ADAPTERS: [Adapter; 9] = [
     // Claude: slash commands, `!` bash mode, `#` memory.
     Adapter {
@@ -343,6 +399,9 @@ static ADAPTERS: [Adapter; 9] = [
 
 /// The adapter a kind selects.
 pub fn adapter(kind: AutomationAdapterKind) -> &'static dyn AgentAutomationAdapter {
+    if kind == AutomationAdapterKind::Aw {
+        return &AW;
+    }
     ADAPTERS
         .iter()
         .find(|a| a.kind == kind)
@@ -372,6 +431,7 @@ mod tests {
             "copilot",
             "cline",
             "antigravity",
+            "aw",
         ] {
             let def = crate::engine::agent::first_party::first_party(name).unwrap();
             assert_eq!(adapter_for(&def).unwrap().kind().as_str(), name);
@@ -422,6 +482,68 @@ mod tests {
         assert!(adapter(AutomationAdapterKind::Osc7501)
             .encode_prompt("!ls")
             .is_err());
+    }
+
+    #[test]
+    fn aw_declares_terminal_status_and_text_resume_without_structured_turns() {
+        let def = crate::engine::agent::first_party::first_party("aw").unwrap();
+        let aw = adapter_for(&def).unwrap();
+        assert_eq!(aw.prompt_delivery(), PromptDelivery::BracketedPaste);
+        assert_eq!(aw.native_lifecycle(), NativeLifecycle::None);
+        for refused in ["/quit", "  /model x", "\n/unknown and text"] {
+            assert!(
+                matches!(aw.encode_prompt(refused), Err(PromptRefusal::Invalid(_))),
+                "{refused:?}"
+            );
+        }
+        // Only `/` is an aw shortcut.
+        assert_eq!(
+            aw.encode_prompt("# Title\n/not leading").unwrap().bytes(),
+            b"\x1b[200~# Title\n/not leading\x1b[201~\r"
+        );
+
+        let caps = aw.declarations(&def, "docker", true);
+        assert_eq!(caps.terminal_turns.sources, [ReadinessSource::Osc7501]);
+        assert_eq!(caps.terminal_turns.supported, None);
+        assert_eq!(caps.headless_turns.supported, Some(false));
+        assert!(caps.headless_turns.reason.is_some());
+        assert_eq!(caps.native_resume.interactive, Some(true));
+        assert_eq!(caps.native_resume.headless, Some(true));
+        // With OSC reporting off nothing is left to observe.
+        let caps = aw.declarations(&def, "docker", false);
+        assert_eq!(caps.terminal_turns.supported, Some(false));
+        assert!(caps.terminal_turns.sources.is_empty());
+    }
+
+    /// Splitting resume from structured output changes only aw: any other
+    /// provider without a structured one-shot still declares neither.
+    #[test]
+    fn other_adapters_keep_their_lifecycle_and_headless_resume_contracts() {
+        let mut def = crate::engine::agent::first_party::first_party("claude").unwrap();
+        for kind in AutomationAdapterKind::ALL {
+            if kind == AutomationAdapterKind::Aw {
+                continue;
+            }
+            let a = adapter(kind);
+            let provider = kind.is_provider_adapter();
+            assert_eq!(
+                a.native_lifecycle() == NativeLifecycle::GuestChannel,
+                provider,
+                "{kind:?}"
+            );
+            assert!(!a.terminal_status_only(), "{kind:?}");
+            assert_eq!(a.status_app(), None, "{kind:?}");
+            for (format, structured) in [
+                (AgentOutputFormat::Text, false),
+                (AgentOutputFormat::ClaudeStreamJson, true),
+            ] {
+                def.output_format = format;
+                let caps = a.declarations(&def, "docker", true);
+                let expected = Some(provider && structured);
+                assert_eq!(caps.native_resume.headless, expected, "{kind:?}");
+                assert_eq!(caps.headless_turns.supported, expected, "{kind:?}");
+            }
+        }
     }
 
     #[test]

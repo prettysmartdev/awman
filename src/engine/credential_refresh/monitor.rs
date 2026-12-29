@@ -902,6 +902,7 @@ impl CredentialRefreshMonitor {
     ) -> CredentialLease {
         let authority = self.ensure_authority(&delivery.agent, self.binding.clone());
         self.seed_state(authority, delivery);
+        super::enroll_staged_credential(delivery, &redaction);
         let lease =
             self.registry
                 .register_protected(delivery, container, authority, None, Some(redaction));

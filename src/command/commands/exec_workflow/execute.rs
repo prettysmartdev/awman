@@ -22,6 +22,9 @@ impl Command for ExecWorkflowCommand {
         if let Some(answers) = &self.preset_answers {
             frontend.configure_preset_answers(answers)?;
         }
+        if frontend.continues_own_worktree() {
+            self.flags.on_existing_worktree = None;
+        }
         let collected = self.session.collected_overlays_from(
             LaunchPolicy::parse_overlay_flags(&self.flags.overlay)?,
             self.flags.overlay_source,
@@ -377,6 +380,7 @@ impl ExecWorkflowCommand {
             .map(ProjectWorktreePlan::lease)
             .transpose()
             .or_report(&mut frontend, "")?;
+        let can_ask = accepted.can_ask;
         let mut prerequisites = self
             .remediate_prerequisites(&preflight, accepted, images_prepared, &frontend)
             .await?;
@@ -447,6 +451,17 @@ impl ExecWorkflowCommand {
             )
             .await?;
 
+        self.check_aw_before_images(
+            &preflight,
+            &mut prerequisites,
+            can_ask,
+            images_prepared,
+            &run,
+            Some(&workflow),
+            &mount_path,
+            &frontend,
+        )
+        .await?;
         // Setup/teardown containers bind to the worktree checkout, not the
         // main repo, when a worktree is active.
         let mount_path = run.path.clone().unwrap_or(mount_path);

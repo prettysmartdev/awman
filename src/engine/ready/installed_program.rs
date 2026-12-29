@@ -19,7 +19,17 @@ pub(super) fn resolve(
     checkout_roots: &[PathBuf],
 ) -> Result<PathBuf, ResolveError> {
     // This API accepts only first-party executable names, never custom argv.
-    if !crate::data::config::agent_definition::is_bare_host_binary(name) {
+    if !crate::data::config::agent_definition::is_bare_host_binary(name)
+        || !crate::engine::agent::first_party::FIRST_PARTY_AGENTS
+            .iter()
+            .filter_map(|n| crate::engine::agent::first_party::first_party(n))
+            .any(|def| {
+                def.ping_argv
+                    .as_ref()
+                    .and_then(|args| args.first())
+                    .is_some_and(|binary| binary == name)
+            })
+    {
         return Err(ResolveError::CouldNotValidate);
     }
     let excluded =

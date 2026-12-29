@@ -6,7 +6,9 @@ use std::collections::HashMap;
 
 use crate::data::message::UserMessageSink;
 use crate::engine::agent_runtime::background::ExecOutput;
-use crate::engine::agent_runtime::{Capabilities, ImageImportRequest, ImportedImage};
+use crate::engine::agent_runtime::{
+    Capabilities, ImageImportRequest, ImportedImage, StopOutcome, StopRequest,
+};
 use crate::engine::container::runtime::{ContainerImageInfo, CONTAINER_CAPABILITIES};
 use crate::engine::container::{background, host_cli_backend};
 
@@ -154,11 +156,15 @@ fn apple_listing_rows(stdout: &str) -> Result<Vec<serde_json::Value>, EngineErro
 }
 
 /// [`ContainerCli::exists`] for Apple Containers, whose id is the name.
-pub(super) fn container_exists(cli: &ContainerCli, id: &str) -> Result<bool, EngineError> {
+pub(super) fn container_exists(
+    cli: &ContainerCli,
+    id: &str,
+    timeout: std::time::Duration,
+) -> Result<bool, EngineError> {
     let output = crate::engine::host_cli::checked_output(
         cli.command().args(["list", "--all", "--format", "json"]),
         cli.bin,
-        crate::engine::host_cli::CLI_TIMEOUT,
+        timeout,
     )?;
     let rows = apple_listing_rows(&String::from_utf8_lossy(&output.stdout))?;
     Ok(rows.iter().any(|row| extract_apple_name(row) == id))
@@ -169,26 +175,32 @@ fn is_awman_container(name: &str) -> bool {
     name.starts_with("awman-")
 }
 
-/// The awman containers among listing `rows`: running ones, or with
-/// `stopped` the terminal ones. When `name_prefix` is `Some`, additionally
+/// Which containers of a listing [`apple_handles`] keeps.
+#[derive(Clone, Copy)]
+enum AppleStates {
+    /// Every one that is not known to have ended.
+    Running,
+    /// Only those that have ended.
+    Ended,
+    Every,
+}
+
+/// The awman containers among listing `rows` in the wanted states. When `name_prefix` is `Some`, additionally
 /// require the container name to start with it — Apple has no server-side
 /// name filter, so name-prefix discovery is done here, client-side.
 fn apple_handles(
     rows: Vec<serde_json::Value>,
     name_prefix: Option<&str>,
-    stopped: bool,
+    states: AppleStates,
 ) -> Vec<AgentHandle> {
     let mut handles = Vec::new();
     for row in rows {
-        let terminal = matches!(
-            row.get("status").and_then(|v| v.as_str()),
-            Some("stopped" | "exited" | "dead")
-        );
-        if if stopped {
-            !terminal
-        } else {
-            !is_apple_running(&row)
-        } {
+        let wanted = match states {
+            AppleStates::Running => is_apple_running(&row),
+            AppleStates::Ended => !is_apple_running(&row),
+            AppleStates::Every => true,
+        };
+        if !wanted {
             continue;
         }
         let name = extract_apple_name(&row);
@@ -273,11 +285,13 @@ impl AppleBackend {
 
 /// Whether any listed container (running or stopped) carries `awman.project`.
 fn apple_listing_has_project(rows: &[serde_json::Value], project: &str) -> bool {
-    rows.iter().any(|row| {
-        row.pointer("/configuration/labels/awman.project")
-            .and_then(serde_json::Value::as_str)
-            == Some(project)
-    })
+    rows.iter()
+        .any(|row| apple_label(row, "awman.project") == Some(project))
+}
+
+/// The value of a listed container's label.
+fn apple_label<'a>(row: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    row.pointer("/configuration/labels")?.get(key)?.as_str()
 }
 
 /// The `appRoot` row of `container system status`: one store per user,
@@ -299,8 +313,16 @@ impl ContainerBackend for AppleBackend {
         let rows = self.list_all_rows()?;
         Ok(apple_listing_has_project(&rows, &project_id.to_string()))
     }
+    /// Apple's CLI has no option that adds a host entry to one container, so
+    /// `host.awman.internal` does not resolve there.
+    fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError> {
+        Ok(None)
+    }
     /// The container store's app root: crash recovery accepts runtime
     /// absence only from the same store that recorded the launch.
+    fn launch_cli(&self) -> Option<std::path::PathBuf> {
+        Some(self.cli().program())
+    }
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
         let output = crate::engine::host_cli::checked_output(
             self.cli().command().args(["system", "status"]),
@@ -359,6 +381,8 @@ impl ContainerBackend for AppleBackend {
         self.capabilities()
             .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         options.tmpfs_bare_paths = true;
+        // `container run` has no option for a host entry.
+        options.host_access = false;
         if options.host_env.is_none() {
             options.host_env = self.env.clone();
         }
@@ -393,11 +417,19 @@ impl ContainerBackend for AppleBackend {
     }
 
     fn list_running(&self, _session: &Session) -> Result<Vec<AgentHandle>, EngineError> {
-        Ok(apple_handles(self.list_running_rows()?, None, false))
+        Ok(apple_handles(
+            self.list_running_rows()?,
+            None,
+            AppleStates::Running,
+        ))
     }
 
     fn list_running_all(&self) -> Result<Vec<AgentHandle>, EngineError> {
-        Ok(apple_handles(self.list_all_rows()?, None, false))
+        Ok(apple_handles(
+            self.list_all_rows()?,
+            None,
+            AppleStates::Running,
+        ))
     }
 
     fn stats(&self, handle: &AgentHandle) -> Result<AgentStats, EngineError> {
@@ -516,8 +548,22 @@ impl ContainerBackend for AppleBackend {
         Ok(apple_handles(
             self.list_running_rows()?,
             Some(prefix),
-            false,
+            AppleStates::Running,
         ))
+    }
+
+    fn list_all_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(apple_handles(
+            self.list_all_rows()?,
+            Some(prefix),
+            AppleStates::Every,
+        ))
+    }
+
+    fn list_all_with_label(&self, key: &str, value: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        let mut rows = self.list_all_rows()?;
+        rows.retain(|row| apple_label(row, key) == Some(value));
+        Ok(apple_handles(rows, None, AppleStates::Every))
     }
 
     fn kind(&self) -> crate::data::config::runtime::RuntimeKind {
@@ -569,10 +615,12 @@ impl ContainerBackend for AppleBackend {
             .ok_or_else(|| EngineError::Container("resource labels unavailable".into()))?;
         Ok(labels.get(key).and_then(|v| v.as_str()).map(str::to_owned))
     }
-    fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
-        // A stopped container that was not removed is left to `remove_agent`.
-        let cli = self.cli();
-        host_cli_backend::cli_stop_and_remove(&cli, &handle.id, cli.stop_grace)
+    fn stop(
+        &self,
+        handle: &AgentHandle,
+        request: &StopRequest,
+    ) -> Result<StopOutcome, EngineError> {
+        host_cli_backend::cli_stop_and_remove(&self.cli(), &handle.id, request)
     }
 
     fn remove_agent(&self, id: &str) -> Result<(), EngineError> {
@@ -580,7 +628,11 @@ impl ContainerBackend for AppleBackend {
     }
 
     fn list_stopped(&self) -> Result<Vec<AgentHandle>, EngineError> {
-        Ok(apple_handles(self.list_all_rows()?, None, true))
+        Ok(apple_handles(
+            self.list_all_rows()?,
+            None,
+            AppleStates::Ended,
+        ))
     }
 
     fn list_dangling_images(&self) -> Result<Vec<ContainerImageInfo>, EngineError> {
@@ -644,6 +696,8 @@ impl ContainerBackend for AppleBackend {
         self.capabilities()
             .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         options.tmpfs_bare_paths = true;
+        // `container run` has no option for a host entry.
+        options.host_access = false;
         if options.host_env.is_none() {
             options.host_env = self.env.clone();
         }
@@ -669,8 +723,8 @@ impl ContainerBackend for AppleBackend {
     }
 
     fn stop_and_remove(&self, id: &str) -> Result<(), EngineError> {
-        let cli = self.cli();
-        host_cli_backend::cli_stop_and_remove(&cli, id, cli.stop_grace)
+        host_cli_backend::cli_stop_and_remove(&self.cli(), id, &StopRequest::graceful())?
+            .into_result()
     }
 
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {

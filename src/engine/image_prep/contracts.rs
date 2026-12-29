@@ -461,10 +461,20 @@ impl AgentRuntimeEngine for Store {
     fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
         panic!("no agents")
     }
+    fn list_all_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        panic!("no agents")
+    }
+    fn list_all_with_label(&self, _: &str, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        panic!("no agents")
+    }
     fn stats(&self, _: &AgentHandle) -> Result<AgentStats, EngineError> {
         panic!("no agents")
     }
-    fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+    fn stop(
+        &self,
+        _: &AgentHandle,
+        _: &crate::engine::agent_runtime::StopRequest,
+    ) -> Result<crate::engine::agent_runtime::StopOutcome, EngineError> {
         panic!("no agents")
     }
     fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {

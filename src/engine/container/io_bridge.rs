@@ -430,7 +430,9 @@ pub(crate) fn bridge_pty(
             ..config.program_status
         },
     );
-    let mut status_stream = status_stream.with_redaction(config.output_redaction.clone());
+    let mut status_stream = status_stream
+        .with_redaction(config.output_redaction.clone())
+        .for_terminal();
     let query_stdin = io.stdin_tx.clone();
     std::thread::spawn(move || {
         use std::io::Read;
@@ -493,6 +495,7 @@ pub(crate) fn bridge_pty(
     // Writer task: stdin channel → PTY.
     let stdin_tx = io.stdin_tx;
     let mut stdin_rx = io.stdin_rx;
+    let typed = config.output_redaction.clone();
     tokio::spawn(async move {
         use std::io::Write;
         loop {
@@ -500,6 +503,7 @@ pub(crate) fn bridge_pty(
                 bytes = stdin_rx.recv() => match bytes { Some(bytes) => bytes, None => break },
                 bytes = crate::engine::agent_runtime::execution::next_terminal_input(&mut remote_input) => bytes,
             };
+            typed.typed(&bytes);
             if writer.write_all(&bytes).is_err() {
                 break;
             }
@@ -935,5 +939,85 @@ mod startup_timing_tests {
             !killed_by_grace(StartupTiming::LifecycleDeadline, Duration::from_millis(80)).await
         );
         assert!(killed_by_grace(StartupTiming::FirstByteGrace, Duration::from_millis(80)).await);
+    }
+}
+
+/// A person's typing in a terminal whose output hides values: a real PTY
+/// with the terminal's own echo.
+#[cfg(all(test, unix))]
+mod typed_echo_tests {
+    use super::*;
+    use crate::engine::auth::redaction::RedactionSet;
+
+    const VALUE: &str = "sk-synthetic-terminal-canary";
+
+    async fn until(
+        output: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        seen: &mut String,
+        wanted: &str,
+    ) {
+        let from = seen.len();
+        while !seen[from..].contains(wanted) {
+            let bytes = tokio::time::timeout(Duration::from_secs(10), output.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no {wanted:?} after {seen:?}"))
+                .expect("the terminal is open");
+            seen.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_typed_character_shows_at_once_and_a_printed_value_is_hidden() {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut program = CommandBuilder::new("/bin/sh");
+        let script = format!("printf 'ready> '; read line; printf '%s\\n' {VALUE}; read line");
+        program.args(["-c", &script]);
+        let mut child = pair.slave.spawn_command(program).unwrap();
+        let redaction = RedactionSet::new();
+        redaction.add(crate::data::secret::SecretString::new(VALUE));
+        let (stdout, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let (stderr, _errors) = tokio::sync::mpsc::unbounded_channel();
+        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+        let typing = stdin_tx.clone();
+        let io = AgentIo {
+            stdout,
+            stderr,
+            stdin_tx,
+            stdin_rx,
+            resize: None,
+            initial_size: None,
+        };
+        let config = BridgeConfig {
+            startup_timing: Default::default(),
+            output_redaction: redaction,
+            terminal: None,
+            program_status: Default::default(),
+            grace_timeout: Duration::from_secs(3600),
+            stuck_timeout: Duration::from_secs(3600),
+            container_start_delay: Duration::ZERO,
+            cancel_on_grace_expired: None,
+            output_tail: Arc::new(OutputTail::with_default_capacity()),
+            output_broadcast: None,
+            acp_gates: None,
+        };
+        let (_master, bridge) = bridge_pty(io, pair, config).unwrap();
+        let mut seen = String::new();
+        until(&mut output, &mut seen, "ready> ").await;
+        // The value begins with each of these. Nothing follows them, so only
+        // the echo itself can bring them to the screen.
+        for typed in ["s", "k", "-"] {
+            typing.send(typed.as_bytes().to_vec()).unwrap();
+            until(&mut output, &mut seen, typed).await;
+        }
+        typing.send(b"\r".to_vec()).unwrap();
+        until(&mut output, &mut seen, RedactionSet::MARK).await;
+        typing.send(b"\r".to_vec()).unwrap();
+        tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!seen.contains(VALUE), "{seen:?}");
+        assert!(!bridge.output_tail.snapshot_text().contains(VALUE));
     }
 }

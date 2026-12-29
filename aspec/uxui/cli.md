@@ -563,6 +563,9 @@ A workflow the user must fix before anything runs (a step that resolves to no
 agent, two concurrent steps sharing a settings profile) is class 2. A host
 settings copy over its budget with no decision available
 (`host_settings_budget_exceeded`) is class 2; cancelling its recovery is 130.
+The `aw` built-in's setup and manifest refusals (`aw_setup_missing`,
+`aw_manifest_*`) are class 2, except a reviewer's decline, which is class 1 like
+other declined approvals; see "The aw built-in".
 
 The CLI prints an error as `awman: ` followed by the error's own text, which
 names every fix as an `awman` command, and then any CLI-only next step it keys
@@ -1511,7 +1514,11 @@ the copy keep their own class (a refused entry or an I/O failure is exit 1; a ca
 
 User-facing labels and explanations call the embedded backend the "builtin
 runtime". Dependency names belong in internal implementation details and the attribution at the bottom of the runtimes documentation. The
-guest hostname for explicitly allowed host ports is `host.builtin.internal`.
+hostname for host ports is `host.awman.internal` on every runtime that has one;
+`host.builtin.internal` stays an alias on builtin. `network.hostPorts` lists the ports.
+Builtin enforces the list. Docker and Apple Containers do not, and `awman config` and the
+docs must say so wherever they show the key. `runtime.builtin.network.hostPorts` is its
+deprecated name: it works, warns once, and loses to the new key in the same file.
 
 `runtime.kind` selects `docker` (default), `apple` or `builtin`. `builtin` is
 experimental. The builtin microVM is an experimental
@@ -1573,7 +1580,7 @@ The builtin block supports `stateDir`, `vcpus` (default 2), `memory` (default
 `4GiB`, minimum `128MiB`), `rootDisk` (default `30GiB`, minimum `256MiB`),
 `mountQuota` (default `30GiB`, minimum `1MiB`), `imageSource`, per-image `images`,
 per-host `registries`, `builder.enabled`, and `network` (`public`, `allowlist`,
-or `none`; optional `allow` and `hostPorts`; global-only `nameservers` and
+or `none`; optional `allow`; the deprecated `hostPorts`; global-only `nameservers` and
 `trustHostCas`).
 
 ```json
@@ -1656,8 +1663,8 @@ overrides instead of loading an installed runtime.
 ## Native modes, preparation and automation options
 
 - **Starting mode and filesystem access are separate options.** `--plan`
-  selects only the agent's native starting mode (all eight first-party agents
-  declare a mapping: Claude `--permission-mode plan`; Codex `--sandbox read-only`;
+  selects only the agent's native starting mode (every first-party agent except
+  `aw`, which has no plan mode and refuses `--plan` and `--auto`, declares a mapping: Claude `--permission-mode plan`; Codex `--sandbox read-only`;
   OpenCode 1.x `--agent plan`; OpenCode 2.x a private `default_agent` setting
   interactively and `--agent plan` headlessly; Cursor `--mode plan`; Copilot
   `--plan`; Cline `--plan`; Antigravity `--mode plan`). `--read-only-workspace`
@@ -1766,6 +1773,91 @@ A malformed record is a settings error on every route, naming its source (host p
 profile) without its contents.
 The check runs once in shared engine preparation against the effective private
 settings; no host agent is started and no consent is supplied.
+
+### The aw built-in
+
+`aw` is selectable wherever a built-in agent is (`--agent aw`, `agent = "aw"`,
+workflow steps, the TUI pickers). It needs a manifest the user created on the
+host (normally with `aw init`) and keys delivered by explicit `env(NAME)`/secret
+overlays; awman ships no manifest and runs no first-use setup.
+
+| awman input | aw argv / effect |
+|---|---|
+| `chat` (blank) | `aw` (native chat; never `-s`/`--stdio`) |
+| seeded chat, interactive task | `aw --message TEXT` |
+| `exec prompt`, headless step | `aw -p TEXT` (text output: answer on stdout, tool activity on stderr) |
+| `--model NAME` | `--model NAME` |
+| `--yolo` | `--approval allow-all` (approves tool calls, not manifest widening or every question) |
+| `--auto`, `--plan` | refused: `agent_mode_unsupported` (exit 2, stage `preflight`); the `--plan` message names `--read-only-workspace` |
+| allowed/disallowed tools, including `agents.yolo.disallowedTools` | refused by the existing fail-closed rule; aw has no such flags |
+| project description, read-only notice, other appended instructions | one element `--append-system=TEXT`; over the per-argument limit is a usage error (exit 2) |
+| additional repositories and setup directories | repeatable `--add-dir DIR`; `/awman` once when the launch points the agent at awman-managed files |
+| `--agent-session ID --settings-profile NAME` | `--resume ID`, no task replay |
+
+- **Manifest choice (new session).** `-m`/`--manifest`/`--manifest=` in agent
+  flags, then `AW_MANIFEST` in the launch environment (a path if it contains `/`
+  or ends `.toml`, otherwise a name), then `aw.toml` in the working directory,
+  then the host aw home's `manifests/default.toml`. Paths are container paths. A
+  missing explicit target is an error. awman passes the admitted choice to aw
+  itself; a user selector is not forwarded a second time. A positional manifest
+  name (`aw run NAME`) is not synthesized.
+- **Hook flags.** `--model`, `--approval` and `--append-system` belong to the
+  manifest's hooks. If the manifest removed the hook or hid the flag, aw's own
+  error is shown unchanged; awman does not drop the request and continue, and
+  does not probe a version.
+- **Slash input.** A seed that is a known `/command` runs it; `-p` text is plain
+  task text; guarded automation rejects a leading `/`.
+- **Conflicts.** Agent flags that contradict the route, resume ownership, the
+  permission mode or awman-owned selectors are `agent_mode_conflict` (usage
+  error). With a settings profile, `--state-dir`, `AW_STATE_DIR` and other
+  selectors that move session state are refused. `AW_HOME`, `XDG_CONFIG_HOME`,
+  `XDG_STATE_HOME` and `AW_DEV_COMPONENTS` in the launch environment, and
+  `--cache-dir`, are refused on every launch.
+
+Refusals, all before image preparation or agent creation on every route:
+
+| Code | Exit | HTTP | Meaning |
+|---|---|---|---|
+| `aw_setup_missing` | 2 | 409 | no manifest for a new session; names `aw init` on the owning host, both homes (`~/.aw`, `~/.config/aw`) and that `~/.aw` wins |
+| `aw_manifest_not_found` | 2 | 409 | an explicit selector names nothing |
+| `aw_manifest_uninspectable` | 2 | 409 | unsafe, oversized, unmapped or image-only manifest or dependency; names the path and remedy |
+| `aw_manifest_unpinned_component` | 2 | 409 | a workspace-local component with no lock pin or `sha256`; names `aw update` |
+| `aw_manifest_untrusted` | 2 | 403 | approval missing or stale where nobody may be asked; names `awman ready --agent aw` |
+| `aw_manifest_declined` | 1 | — | the reviewer said no; nothing falls back to the host default |
+| `aw_manifest_changed` | 2 | 409 | inputs changed between approval and container creation |
+
+- **Review.** An interactive launch or `awman ready --agent aw` shows the shared
+  exact-review dialog: the manifest path and how it was selected, its sibling
+  lock or "absent", local components, plugin trees with executable entries,
+  process configuration files, configured selector flags, secret reference names
+  and the digest. `--yes` and `--yolo` never answer it; `--json`, headless, API,
+  worker and squad routes never prompt.
+- **Secret names.** When a manifest names a variable the launch does not deliver,
+  a warning says whether no overlay names it or the selected variable is unset.
+  The launch continues; aw's AW0114 is the failure if a hook needs it. Values are
+  never printed.
+- **`ready`.** Full `ready` reports missing setup, relocated homes it does not
+  follow (`$AW_HOME`, `$XDG_CONFIG_HOME`) and undelivered secret names, keeps its
+  image-preparation behaviour, and runs the host check `aw -p` under the aw
+  environment policy. A failed check prints `aw: error (run aw on this machine to
+  see why)`; a check that cannot be made safely is reported unavailable and
+  nothing is run. `ready --prepare-only` runs none of these checks.
+- **Automation.** aw advertises best-effort terminal automation from OSC 7501
+  status only. `--automation=require_full` is refused with
+  `status_support_insufficient`; structured headless automation is unavailable.
+  In a workflow, done and idle (after work began) can complete a step, blocked
+  never does, error and exit fail it, and Ctrl-C cancels. API output for aw is
+  text.
+- **Profiles and resume.** A profile keeps conversation history only. Manifests
+  and plugins come fresh from the host each run. A resumed session asks again
+  instead of inheriting aw's "always" approvals, and skills are activated again.
+  A session that used stateful hooks awman has not qualified, or whose manifest
+  no longer exists (including a fork made with `--fork`), is refused with
+  `native_resume_unsupported` and recovery text.
+- **Version.** awman applies no aw version rule. The image's aw version is the
+  user's through `.awman/Dockerfile.aw`.
+- **Reserved name.** A custom agent definition named `aw` is shadowed by the
+  built-in; discovery warns and names the file to rename. awman does not edit it.
 
 ### Squad task image preparation
 

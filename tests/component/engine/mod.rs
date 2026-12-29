@@ -10,7 +10,7 @@ mod agent;
 mod agent_runtime;
 mod auth;
 mod conformance;
-mod container;
+pub(crate) mod container;
 mod container_stop;
 mod credential_refresh;
 mod credentials;

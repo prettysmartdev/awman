@@ -7,6 +7,7 @@
 //! `Session`; only the secret-free report is mirrored there.
 
 use super::*;
+use crate::command::commands::aw_manifest_trust::Boxed;
 pub(crate) use crate::command::commands::workflow_prerequisites::PreparedPrerequisites;
 use crate::command::commands::workflow_prerequisites::{
     PrerequisiteReportNext, WorkflowPreflightPlan, WorkflowPrerequisiteFlow,
@@ -34,7 +35,7 @@ pub(crate) enum PrerequisiteReview {
 pub(crate) struct AcceptedReview {
     flow: WorkflowPrerequisiteFlow,
     report: WorkflowPrerequisiteReport,
-    can_ask: bool,
+    pub(super) can_ask: bool,
 }
 
 pub(crate) use crate::command::work_item::FrozenWorkItem;
@@ -373,29 +374,168 @@ impl ExecWorkflowCommand {
                 })
             });
         }
-        let image_result = plan
-            .prepare_images(
-                &mut prepared.report,
-                &self.engines,
-                &self.session,
-                (!can_ask).then_some(prepared.flow.options().headless.clone()),
-                images_prepared,
-                &self.cancel,
-                &mut frontend.clone(),
-            )
-            .await;
-        // A cancelled run ends here: nothing was decided to report.
-        if let Err(CommandError::Aborted) = image_result {
-            return Err(CommandError::Aborted);
+        // An aw approval is about the checkout the agent will actually
+        // see. Defer image work until that checkout exists.
+        if !plan.image_agents()?.iter().any(|a| a.as_str() == "aw") {
+            self.finish_images(plan, &mut prepared, can_ask, images_prepared, frontend)
+                .await?;
         }
-        if !can_ask {
-            frontend.with(|f| {
-                f.show_workflow_prerequisites(&prepared.report, PrerequisiteReportNext::Decided)
-            })?;
-        }
-        self.record_prerequisite_report(&prepared.report).await;
-        image_result?;
         Ok(Box::new(prepared))
+    }
+
+    fn finish_images<'a>(
+        &'a self,
+        plan: &'a WorkflowPreflightPlan,
+        prepared: &'a mut PreparedPrerequisites,
+        can_ask: bool,
+        images_prepared: bool,
+        frontend: &'a SharedWorkflowFrontend,
+    ) -> Boxed<impl std::future::Future<Output = Result<(), CommandError>> + 'a> {
+        Box::pin(async move {
+            let image_result = plan
+                .prepare_images(
+                    &mut prepared.report,
+                    &self.engines,
+                    &self.session,
+                    (!can_ask).then_some(prepared.flow.options().headless.clone()),
+                    images_prepared,
+                    &self.cancel,
+                    &mut frontend.clone(),
+                )
+                .await;
+            // A cancelled run ends here: nothing was decided to report.
+            if let Err(CommandError::Aborted) = image_result {
+                return Err(CommandError::Aborted);
+            }
+            if !can_ask {
+                frontend.with(|f| {
+                    f.show_workflow_prerequisites(&prepared.report, PrerequisiteReportNext::Decided)
+                })?;
+            }
+            self.record_prerequisite_report(&prepared.report).await;
+            image_result
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_aw_before_images<'a>(
+        &'a self,
+        plan: &'a WorkflowPreflightPlan,
+        prepared: &'a mut PreparedPrerequisites,
+        can_ask: bool,
+        images_prepared: bool,
+        run: &'a super::execute::RunWorktrees,
+        workflow: Option<&'a Workflow>,
+        mount: &'a Path,
+        frontend: &'a SharedWorkflowFrontend,
+    ) -> Boxed<impl std::future::Future<Output = Result<(), CommandError>> + 'a> {
+        Box::pin(async move {
+            use crate::data::workflow_definition::AgentSource;
+            let Some(agent) = plan
+                .image_agents()?
+                .into_iter()
+                .find(|a| a.as_str() == "aw")
+            else {
+                return Ok(());
+            };
+            let session = if let Some(p) = &run.path {
+                Session::open_worktree_with_invoker_config(p.clone(), p.clone(), &self.session)?
+            } else if run.project.is_none()
+                && mount != self.session.git_root()
+                && !self
+                    .session
+                    .workspace_exclusion_declarations()
+                    .map_err(crate::data::error::DataError::from)?
+                    .is_empty()
+            {
+                self.session.scoped_to_directory(mount)?
+            } else {
+                self.session.clone()
+            };
+            let admission = self.run_admission()?;
+            let config = super::factory::workflow_agent_flags(
+                &self.session,
+                workflow
+                    .and_then(|w| w.agent.clone())
+                    .or_else(|| self.flags.agent.clone()),
+                self.flags.agent_flags.clone(),
+            );
+            let steps = match workflow {
+                Some(w) => admission
+                    .launched(w)?
+                    .into_iter()
+                    .filter(|a| a.agent == "aw")
+                    .map(|a| match a.source {
+                        AgentSource::Step(s) => Some(s),
+                        AgentSource::Remediation(_) => None,
+                    })
+                    .collect::<Vec<_>>(),
+                None => vec![None],
+            };
+            let mut reviewed = Vec::new();
+            for step in steps {
+                let access = step.map_or_else(
+                    || admission.access().agent(),
+                    |s| admission.access().step(s),
+                );
+                let (workspace_plan, working_dir_override) = super::factory::step_project_view(
+                    run.project.as_ref().map(|p| &p.plan),
+                    step.and_then(|s| s.repo.as_deref()),
+                    step.and_then(|s| s.repos.as_deref()),
+                    access,
+                )?;
+                let mut options = AgentRunOptions {
+                    workspace_plan,
+                    working_dir_override,
+                    command_secrets: self.engines.command_secrets(),
+                    agent_flags: Some(config.agent_flags("aw")),
+                    agent_flags_origin: Some(super::factory::flag_origin(&config)),
+                    non_interactive: frontend.with(|f| self.unattended(f)),
+                    ..Default::default()
+                };
+                let collected = self.session.collected_overlays_from(
+                    admission.overlays().to_vec(),
+                    self.flags.overlay_source,
+                    workflow.and_then(|w| w.overlays.as_deref()),
+                    step.and_then(|s| s.overlays.as_deref()),
+                )?;
+                crate::command::commands::launch_policy::apply_collected_overlays(
+                    collected,
+                    &mut options,
+                );
+                let engine = crate::command::commands::workspace_access::agent_engine_for(
+                    access,
+                    &self.engines.agent_engine,
+                );
+                let engine = std::sync::Arc::new(
+                    (*engine)
+                        .clone()
+                        .with_workspace_exclusion_session(self.session.clone()),
+                );
+                let inspection = crate::command::commands::aw_manifest_trust::inspect(
+                    &engine, &session, &agent, &options,
+                )
+                .await?;
+                frontend.with(|f| {
+                    crate::command::commands::aw_manifest_trust::review(
+                        inspection,
+                        &session,
+                        &mut options,
+                        f,
+                    )
+                })?;
+                reviewed.extend(options.aw_manifest);
+            }
+            self.finish_images(plan, prepared, can_ask, images_prepared, frontend)
+                .await?;
+            crate::command::launch::off_executor(move || {
+                for admitted in reviewed {
+                    admitted.revalidate()?;
+                }
+                Ok(())
+            })
+            .await
+        })
     }
 
     /// An interactively accepted name was claimed between the review and

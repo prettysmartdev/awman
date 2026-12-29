@@ -41,8 +41,8 @@ capability and either gets it or the run is `blocked`.
 |---|---|---|---|
 | `unit` | pure contract modules and doctests | pure functions and data; files in a private temp directory only | never: no sockets, no processes |
 | `component` | `tests/component/` (package `awman-cli`, target `component`) | commands, engine, daemon, squad, worker and frontends against fakes; runs both the builtin and the daemon backend | never |
-| `boundary` | `tests/boundary/` (target `boundary`) | the real Docker Engine, registry, Git transports, and Apple Containers, to prove the fakes tell the truth | only those named in `AWMAN_TEST_HOST_RESOURCES` |
-| `guest` | `tests/guest/` (target `guest`, feature `guest-drivers`) | real builtin microVM guests: boot, exec, import, network, upgrade, builder, strategy | hypervisor, verified payload, pinned fixtures |
+| `boundary` | `tests/boundary/` (target `boundary`) | the real Docker Engine, registry, Git transports, and Apple Containers, to prove the fakes tell the truth; also the built [default agent images](#default-agent-images) | only those named in `AWMAN_TEST_HOST_RESOURCES` |
+| `guest` | `tests/guest/` (target `guest`, feature `guest-drivers`) | real builtin microVM guests: boot, exec, import, network, upgrade, builder, strategy, aw | hypervisor, verified payload, pinned fixtures |
 | `artifact` | `tests/artifact/` (target `artifact`) | the exact signed release executables, run as a user would, with no access to library code | the executable under test |
 | `soak` | `tests/boundary/soak/`, guest soak | hosted latency, fuzz and registry runs nightly; long guest runs only in the operator-run native diagnostic | as the suite declares |
 
@@ -87,6 +87,12 @@ implemented as probes in `crates/awman-test-support/src/capability.rs`.
 | `offline` | enforced offline network | `offline` |
 | `public-network` | public registry access | `public-network` |
 | `registry-credentials` | private registry credentials | `registry-credentials=<file>` |
+| `agent-images` | built default agent images, one OCI layout tar each | `agent-images=<absolute dir>` |
+
+`agent-images` is provided by no platform, so no gate can place
+`boundary-agent-images` and a `--tier boundary` run leaves it out. The job that
+built the images names the suite with `--suite`; without the directory it is
+`BLOCKED`, never a pass.
 
 `previous-release` is required by published-predecessor upgrade suites, rather
 than every guest test. The first Linux builtin release runs separate cached
@@ -263,6 +269,16 @@ runtime exceeds the tier deadline. Preserve the assertions and deadline.
 - `sandbox.fixture(id)` returns a file from the content-addressed fixture store,
   verified against `[fixtures.<id>]` `sha256` in `ci/gates.toml`. A fixture whose
   pin is still `pending` produces `BLOCKED[fixture:<id>]`.
+- **aw journeys.** `boundary-aw-docker`, `boundary-aw-apple` and `guest-aw` run
+  the same steps (`tests/boundary/support/aw_journey.rs`) through the real
+  `awman`: one-shot, interactive, reviewed workspace setup, and resume in a new
+  container. The image is the shipped `templates/Dockerfile.aw` plus one layer
+  that starts a scripted model (`tests/fixtures/aw/journey/`) on loopback beside
+  the unmodified aw, so no key, provider or network is used at run time. The
+  template's reviewed digests are the only source of aw's identity; while any is
+  missing the suites report `BLOCKED[aw-release-pins]`. The microVM suite takes
+  its image from the host's container store, so it needs Docker (Linux) or Apple
+  Containers (macOS) as well as a hypervisor.
 
 ### Evidence and goldens
 
@@ -347,8 +363,8 @@ A test's id is `<package>::<target> <module path>::<test name>`, for example
 | `tests/component/command/` | `command::`, `command::builtin::`, `command::daemon::`, `command::differential::` | `component-command*` |
 | `tests/component/frontend/`, `daemon/`, `squad/`, `worker/`, `security/`, `tools/` | the directory name | `component-<name>` |
 | `tests/component/parity/` | `parity::builtin::`, `parity::daemon::`, `parity::differential::` | `component-parity-*` |
-| `tests/boundary/docker/`, `registry/`, `git/`, `apple/`, `conformance/`, `templates/`, `soak/` | the directory name | `boundary-*`, `soak-*` |
-| `tests/guest/boot/`, `exec/`, `import/`, `network/`, `upgrade/`, `builder/`, `strategy/`, `soak/` | the directory name | `guest-*` |
+| `tests/boundary/docker/`, `registry/`, `git/`, `apple/`, `conformance/`, `templates/`, `aw/`, `agent_images/`, `soak/` | the directory name | `boundary-*`, `soak-*` |
+| `tests/guest/boot/`, `exec/`, `import/`, `network/`, `upgrade/`, `builder/`, `strategy/`, `aw/`, `soak/` | the directory name | `guest-*` |
 | `tests/artifact/entrypoints/`, `deps_scan/`, `signed_boot/`, `apple_smoke/`, `docker_smoke/`, `upgrade_policy/`, `smoke/`, `switches/`, `measure/` | the directory name | `artifact-*` |
 | inline `#[cfg(test)]` in a crate | the crate's module path | `unit-<crate>` |
 
@@ -437,6 +453,21 @@ test success; implementation runs the applicable manifest gates and architecture
    rewrite when `CI` is set); review the diff like source. The command
    reference is one: `make docs-reference` regenerates
    `docs/14-command-reference.md`.
+
+### Where recovery and leases are tested
+
+| What | Where |
+|---|---|
+| What becomes of each kind of interrupted command, and the hold on its session | `daemon::restart_recovery` |
+| Owner leases: routes, epochs, expiry, takeover, and the work that a lease ends | `daemon::session_leases` |
+| Snapshots, also at scale, with other methods and under a lease | `daemon::session_snapshots::*` |
+| `agents` on session create | `daemon::session_agents` |
+| The settings profile of a lost run: proof, waiting, refusal, held containers | `command::settings_profiles::recovery` |
+| A real daemon process killed at each point of a command, counting launches | `daemon::kill_points` |
+| The same promises against a real Docker Engine: a container that ignores SIGTERM or was never started, and the address of `host.awman.internal` | `docker::recovery`, `docker::host_access` (boundary) |
+
+A test that says "after a crash" either kills a real process or writes the exact
+state that a kill leaves. A clean shutdown is not a crash.
 
 Property tests use `proptest` and snapshot tests use `insta` (pinned in
 [localdev.md](localdev.md)). Record the seed of a property test with
@@ -590,7 +621,10 @@ interruption boundaries, bounded `gh` transfers, upload and publication
 reconciliation, and timing completeness. The fake-SSH tests that execute the
 Linux payload are Linux-only: on macOS and Windows they are absent from the
 suite, not passing. Suite `xtask-pipeline` runs the fault-world scenarios of
-`make release-rehearse` and requires its list to equal the compiled registry.
+`make release-rehearse` and requires its list to equal the compiled registry;
+they include failed, private, unrecorded and partly tagged agent images. The
+image phases, including the dry run of the tagging job, are covered in
+`unit-xtask`.
 The image build-lease and credential-deduplication races are product contracts in
 `component-core-internals` and `component-data`; the focused release gate does
 not run them. None of this is evidence that a real Apple Containers service,
@@ -636,6 +670,49 @@ throughput, `strip` output or kit size. Those and the Linux predecessor pin and 
 are **BLOCKED** evidence until run on the selected hosts, and fault-world
 durations (modelled virtual time and driver overhead) are never publication
 timing.
+
+### Default agent images
+
+Each image is checked at three points; none starts an agent session or holds a
+credential.
+
+1. **While it is built** (`cargo xtask images build`): `verify.sh` runs inside the
+   image, first without network: user, home and working folder, no `sudo` and no
+   password, only the expected setuid files, every tool of the base, the agent's
+   version and the licence notices. Then, with network, `npm`, `pip`, `uv` and
+   `rustup` install without root.
+2. **From the host, on the exported bytes** (`xtask/src/images/inspect.rs`), since a
+   program in the image could answer `verify.sh` as it likes: user, folder,
+   entrypoint, labels, size, and in every layer unexpected setuid files, file
+   capabilities, `sudo` or `doas`, accounts with uid 0 or a password,
+   credentials, and proxy, mirror or CA settings of the build machine. Files over
+   1 MiB and Debian's own files under `/usr` are not searched for credentials.
+   The build runs this on its export, and the publishing job again on the accepted
+   archives.
+3. **By awman** (`boundary-agent-images`): the exact archives go through awman's own
+   archive import, up to the builtin runtime's import; a second test proves that a
+   changed archive is refused.
+
+`boundary-agent-images` is in no gate: `images.yml` and `images-check.yml` name it
+explicitly and grant `agent-images=<dir>`, a directory of OCI layout archives. A
+missing archive is `BLOCKED`, never a pass.
+
+`unit-xtask` covers the rest with small synthetic images and a fake registry:
+
+- each finding of the host-side check, and that only an archive with the
+  accepted hash is read, into a new folder;
+- push by digest, fixed and moving tags, the nightly decision, and that `nightly`
+  never moves to an older build;
+- that no release tag is written unless every sealed digest is attested, and that
+  the dry run checks every pushed image and writes nothing;
+- the nightly audit of release tags: moved, missing and unknown tags, missing
+  evidence, and a release that is still being published;
+- the clean-up plan, incomplete listings and refused deletions;
+- the lint rules for the publishing workflows.
+
+`boundary-templates` builds the base template. Real `ghcr.io` behaviour, including
+where it stores attestations, and pulling a published image with `awman ready` are
+not covered by any suite.
 
 ### Broad native diagnostic
 

@@ -153,6 +153,7 @@ fn phase_shell_and_reuse_use_the_same_plan_and_reject_old_identity() {
     let f = fixture(&s, "phase", ONE_STEP);
     let env = Default::default();
     let spec = awman::engine::container::PhaseStepContainerSpec {
+        host_access: false,
         private_git: None,
         builtin_launch: None,
         image: "fixture",

@@ -4,9 +4,12 @@ mod resident;
 mod api;
 mod automation_routes;
 mod git_results;
+#[cfg(unix)]
+mod host_access;
 mod init_api;
 mod read_only_status;
 mod reload;
+mod session_agents;
 mod session_git_auth;
 mod session_snapshots;
 mod snapshot_release;
@@ -19,7 +22,10 @@ mod local_security;
 mod contexts;
 
 mod cancel_cleanup;
+mod kill_points;
 pub(crate) mod lease_exec;
+mod restart_recovery;
+mod session_leases;
 mod workflow_context;
 
 mod credential_updates;

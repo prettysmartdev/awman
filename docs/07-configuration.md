@@ -120,7 +120,7 @@ How values combine:
 - **Two keys are additive.** `overlays` and `workflows.dynamic.guidance` concatenate across layers (global, then project, then repo, then task, then environment, then `--set`), with duplicates dropped, keeping the first occurrence. `AWMAN_OVERLAYS=ssh()` therefore *adds* to the overlays in your files. The table below marks them "(additive)". `workflows.dynamic.guidance` may hold at most 50 entries after merging.
 - **`null` resets.** A `null` from a higher layer (`--set agents.default=null`) puts the key back to its built-in default.
 - **Scope limits where a key may live.** Each key has a scope. A `global` key may appear only in the global file. A `repo` key may appear in the global or repo file. A `task` key may also appear in a squad task file. A project file may hold the same settings as a repo file. Credential policy (`agents.auth.*`), `runtime.*`, `tui.*`, `daemon.*`, `workServers.*` and `remote.*` are never task scope.
-- **Repo files can only narrow trust-sensitive settings.** A repository file ships with the checkout and may be untrusted, so it cannot widen credential and network policy the global file sets: it may only narrow `runtime.builtin.network.*` (a stricter `mode`, a subset of the global `allow` list and `hostPorts`), and `workflows.prerequisites.*` follows the narrowing rules in [Workflow prerequisites](#workflow-prerequisites).
+- **Repo files can only narrow trust-sensitive settings.** A repository file ships with the checkout and may be untrusted, so it cannot widen credential and network policy the global file sets: it may only narrow `network.hostPorts` (a subset of the global list) and `runtime.builtin.network.*` (a stricter `mode`, a subset of the global `allow` list), and `workflows.prerequisites.*` follows the narrowing rules in [Workflow prerequisites](#workflow-prerequisites).
 
 ### Live and restart-only keys
 
@@ -892,7 +892,7 @@ awman config set agents.default cursor --global   # for all projects
 awman config set agents.default codex             # for this repo only
 ```
 
-Valid agents: `claude`, `codex`, `opencode`, `opencode-v2`, `cursor`, `cline`, `copilot`, `antigravity`, or the name of a [custom agent](15-custom-agents.md). Custom definitions are TOML files:
+Valid agents: `claude`, `codex`, `opencode`, `opencode-v2`, `cursor`, `cline`, `copilot`, `antigravity`, [`aw`](03-agent-sessions.md#aw-agent-wasm), or the name of a [custom agent](15-custom-agents.md). Custom definitions are TOML files:
 
 | Path | Scope |
 |---|---|
@@ -1281,12 +1281,14 @@ the whole execution. States you may see in `awman agents profile list`:
 A `closing` profile cannot be launched with or deleted. Run
 `awman agents profile close NAME --agent AGENT` to retry cleanup; if awman still
 cannot sanitize the new snapshot, close keeps the previous consistent one. The next
-launch with the profile also retries that cleanup and releases it by itself once the
-container is gone, unless a cancelled run may still create its container. A profile
+launch with the profile, or a running daemon, also retries that cleanup and releases it
+by itself once the container is gone, unless a cancelled run may still create its
+container. A profile
 used by a live command is never taken over by `close` — cancel that command instead.
 `awman agents profile delete NAME --agent AGENT --yes` removes an inactive profile and
-its history; two simultaneous commands on one profile name get `settings_profile_busy`
-(HTTP 409) rather than sharing it.
+its history. Two commands never share one profile name: the second waits up to a
+second for a command that only looks at the profile, and otherwise gets
+`settings_profile_busy` (HTTP 409).
 
 
 ### Control credential refresh (`agents.auth.refresh.*`)
@@ -1350,9 +1352,10 @@ The `runtime.builtin.*` keys are read only when `runtime.kind` is `builtin`. The
           "auth": { "type": "env", "usernameVar": "REG_USER", "passwordVar": "REG_PASS" }
         }
       },
-      "network": { "mode": "public", "hostPorts": [8765] }
+      "network": { "mode": "public" }
     }
-  }
+  },
+  "network": { "hostPorts": [8765] }
 }
 ```
 
@@ -1397,13 +1400,30 @@ To build with Apple Containers instead of Docker, use an `apple-local` source:
 | `runtime.builtin.builder.enabled` | `false` | Opt in to local source-matched Docker or Apple Containers builds during `awman ready`, launches and workflow prerequisites (including worker leases and squad) when an agent image is missing; see [Building from a local image source](11-runtimes.md#building-from-a-local-image-source). Repository value overrides global |
 | `runtime.builtin.images.<tag>` | `{}` | Per-image source; wins over `imageSource` for that tag |
 | `runtime.builtin.registries.<host>` | `{}` | Per-registry `insecure`, `caCert`, and `auth` |
-| `runtime.builtin.network.*` | `mode: public` | Guest network policy: `mode` (`public`/`allowlist`/`none`), `allow` (allowlist names), `hostPorts` (host loopback ports the guest may reach), `nameservers` and `trustHostCas` (global config only) — see [Runtimes: Network](11-runtimes.md#network) |
+| `runtime.builtin.network.*` | `mode: public` | Guest network policy: `mode` (`public`/`allowlist`/`none`), `allow` (allowlist names), `nameservers` and `trustHostCas` (global config only) — see [Runtimes: Network](11-runtimes.md#network) |
 
 Every source object, its fields, the registry settings, and the supported `apple-local` (Apple Containers) releases are described in [Runtimes: Image sources](11-runtimes.md#image-sources). There is no default image source: an interactive CLI or TUI `ready` run offers setup, while non-interactive and service flows report the missing fields without prompting or writing config.
 
 The scalar keys can be set with `awman config set`; the object-valued ones (`imageSource`, `images.*`, `registries.*`) show as read-only in `awman config show` and are edited in the JSON file. A setting that fails validation (zero vCPUs or memory, a root disk under 256MiB, a zero mount quota, an empty source field, a `tls` block on a non-`tcp://` Docker host, an unsupported Docker host scheme) is an error that names the offending key.
 
-`runtime.builtin.network` layers global and repo config so that a repo block may only narrow what the global block allows (a stricter `mode`, a subset of the global `allow` list, a subset of the global `hostPorts`) — never widen it, since repo config ships with the checkout and may be untrusted. This effective policy applies to every builtin launch in that repo, including TUI, API, and squad sessions. `nameservers` and `trustHostCas` are read from the global config only. A block that widens the ceiling, mixes `allow`/`hostPorts` with an incompatible `mode`, or names an IP/CIDR/`localhost` in `allow` is a validation error naming the offending key.
+`runtime.builtin.network` layers global and repo config so that a repo block may only narrow what the global block allows (a stricter `mode`, a subset of the global `allow` list) — never widen it, since repo config ships with the checkout and may be untrusted. This effective policy applies to every builtin launch in that repo, including TUI, API, and squad sessions. `nameservers` and `trustHostCas` are read from the global config only. A block that widens the ceiling, mixes `allow` or [`network.hostPorts`](#host-ports) with an incompatible `mode`, or names an IP/CIDR/`localhost` in `allow` is a validation error naming the offending key.
+
+<a id="host-ports"></a>
+### Services on your machine (`network.hostPorts`)
+
+An agent reaches a service on your machine, such as an MCP server, at `host.awman.internal:<port>`. List the TCP ports that agents may use:
+
+```json
+{ "network": { "hostPorts": [8765] } }
+```
+
+A repository file may only narrow the global list, and an empty list switches the access off. `AWMAN_NETWORK_HOST_PORTS=8765,9000` sets it from the environment.
+
+**Only the builtin runtime enforces the list.** On Docker and Apple Containers awman applies no egress policy: an agent can reach every port of your machine that its container network can reach, listed or not. On Docker the list only decides whether containers get the name. Apple Containers has no option that gives a container such a name. See [Runtimes](11-runtimes.md#services-on-the-host) for the address at which a service must listen.
+
+`runtime.builtin.network.hostPorts` is the older name of this key. It still works, and awman warns when it finds it. If one file sets both, `network.hostPorts` counts and the other is ignored.
+
+**Older versions.** An awman that predates `network` refuses every file that has it. In a repository file that you share, keep the older name until everyone has updated. Before downgrading, unset `network.hostPorts` in each layer that sets it.
 
 ---
 
@@ -1459,9 +1479,10 @@ the obsolete entries are dropped the next time awman writes the global config.
 | `runtime.builtin.registries.*` | object | `{}` | repo | no | no | — | Registry host settings keyed by host[:port]. |
 | `runtime.builtin.network.mode` | enum `none\|allowlist\|public` | `null` | repo | no | no | `AWMAN_RUNTIME_BUILTIN_NETWORK_MODE` | Builtin guest network policy; a repo may only narrow the global one. |
 | `runtime.builtin.network.allow` | list<string> | `null` | repo | no | no | `AWMAN_RUNTIME_BUILTIN_NETWORK_ALLOW` | Names a builtin guest may reach in allowlist mode. |
-| `runtime.builtin.network.hostPorts` | list<int> | `null` | repo | no | no | `AWMAN_RUNTIME_BUILTIN_NETWORK_HOST_PORTS` | Host ports a builtin guest may reach. |
+| `runtime.builtin.network.hostPorts` | list<int> | `null` | repo | no | no | `AWMAN_RUNTIME_BUILTIN_NETWORK_HOST_PORTS` | Deprecated: use network.hostPorts, which wins when one file sets both. |
 | `runtime.builtin.network.nameservers` | list<string> | `null` | repo | no | no | `AWMAN_RUNTIME_BUILTIN_NETWORK_NAMESERVERS` | DNS servers a builtin guest uses. |
 | `runtime.builtin.network.trustHostCas` | bool | `null` | repo | no | no | `AWMAN_RUNTIME_BUILTIN_NETWORK_TRUST_HOST_CAS` | Install the host's trusted CA certificates in builtin guests. |
+| `network.hostPorts` | list<int> | `null` | repo | no | no | `AWMAN_NETWORK_HOST_PORTS` | Host ports an agent may use as host.awman.internal:<port>; a repo may only narrow the global list. Enforced on the builtin runtime only. |
 | `overlays` (additive) | list<string> | `[]` | task | no | no | `AWMAN_OVERLAYS` | Overlays applied to every agent container; layers add to each other. |
 | `workItems.dir` | string | `"aspec/work-items"` | repo | no | yes | `AWMAN_WORK_ITEMS_DIR` | Work items directory, relative to the repo root. |
 | `workItems.template` | string | `null` | repo | no | no | `AWMAN_WORK_ITEMS_TEMPLATE` | Work item template (default <dir>/0000-template.md). |

@@ -197,7 +197,9 @@ fn render_config_show(o: &ConfigShowOutcome) -> String {
         .rows
         .iter()
         .map(|r| {
-            let label = if r.read_only {
+            let label = if let Some(replacement) = &r.meta.replaced_by {
+                format!("{} (deprecated: use {replacement})", r.field)
+            } else if r.read_only {
                 format!("{} (read-only)", r.field)
             } else {
                 r.field.clone()
@@ -228,7 +230,7 @@ fn render_config_show(o: &ConfigShowOutcome) -> String {
 
 fn render_config_get(o: &ConfigGetOutcome) -> String {
     let na = || "—".to_string();
-    format!(
+    let mut out = format!(
         "Key: {}\n  Global:    {}\n  Repo:      {}\n  Effective: {}\n  Source:    {}\n  Type:      {}",
         o.field,
         o.global_value.clone().unwrap_or_else(na),
@@ -236,7 +238,11 @@ fn render_config_get(o: &ConfigGetOutcome) -> String {
         o.effective_value.clone().unwrap_or_else(na),
         layer_label(o.source),
         o.type_name,
-    )
+    );
+    for note in &o.notes {
+        out.push_str(&format!("\n\nNote: {note}"));
+    }
+    out
 }
 
 /// `wrote <path>` first, always, then the live-apply line.

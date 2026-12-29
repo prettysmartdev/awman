@@ -16,6 +16,7 @@ use crate::data::program_status::EffectiveStatus;
 use crate::engine::agent_runtime::frontend::AgentFrontend;
 use crate::engine::agent_runtime::output_tail::OutputTail;
 use crate::engine::agent_runtime::program_status::SharedProgramStatusTracker;
+use crate::engine::agent_runtime::StopRequest;
 use crate::engine::error::EngineError;
 
 pub use crate::data::session::AgentHandle;
@@ -429,11 +430,13 @@ enum ExecutionState {
 /// for its real exit status (128 + SIGKILL, the code `docker kill` yields).
 pub const KILLED_EXIT_CODE: i32 = 137;
 
+type CancelFn = dyn Fn(&StopRequest) -> Result<(), EngineError> + Send + Sync;
+
 /// Standalone cancel handle — extracted before `wait()` moves the backend,
 /// so the engine can cancel an agent mid-step while the wait future is
 /// in flight. Backends produce these via `ExecutionBackend::cancel_handle`.
 pub struct CancelHandle {
-    cancel: Box<dyn Fn() -> Result<(), EngineError> + Send + Sync>,
+    cancel: Box<CancelFn>,
     stops_agent: bool,
 }
 
@@ -442,19 +445,27 @@ impl CancelHandle {
     /// stopped separately.
     pub fn new(f: impl Fn() -> Result<(), EngineError> + Send + Sync + 'static) -> Self {
         Self {
-            cancel: Box::new(f),
+            cancel: Box::new(move |_| f()),
             stops_agent: false,
         }
     }
-    /// A handle whose `Ok` means the runtime resource is stopped and removed.
-    pub fn stopping(f: impl Fn() -> Result<(), EngineError> + Send + Sync + 'static) -> Self {
+    /// A handle whose `Ok` means the runtime resource is stopped and removed,
+    /// within the deadline of the request it is given.
+    pub fn stopping(
+        f: impl Fn(&StopRequest) -> Result<(), EngineError> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             cancel: Box::new(f),
             stops_agent: true,
         }
     }
     pub fn cancel(&self) -> Result<(), EngineError> {
-        (self.cancel)()
+        self.cancel_by(&StopRequest::graceful())
+    }
+    /// [`Self::cancel`], where a handle that [stops the agent](Self::stopping)
+    /// follows `request`.
+    pub fn cancel_by(&self, request: &StopRequest) -> Result<(), EngineError> {
+        (self.cancel)(request)
     }
     /// See [`Self::stopping`].
     pub fn stops_agent(&self) -> bool {

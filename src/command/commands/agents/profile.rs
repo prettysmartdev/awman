@@ -1,6 +1,9 @@
 //! Owner-local, image-independent profile management.
 use super::AgentsCommandFrontend;
-use crate::command::commands::{launch_policy::settings_profile as policy, Command};
+use crate::command::commands::{
+    launch_policy::{profile_recovery::ProfileRecovery, settings_profile as policy},
+    Command,
+};
 use crate::command::dispatch::{BuildContext, Engines};
 use crate::command::error::CommandError;
 use crate::data::fs::{agent_profiles::*, DataPaths};
@@ -211,40 +214,17 @@ impl Command for ProfileCommand {
             }
         } else {
             let already_inactive = m.state.admits_writer();
-            let m = if already_inactive {
-                m
-            } else {
-                let runtime =
-                    policy::recorded_runtime(&self.session, &m, self.engines.runtime.clone());
-                match self
-                    .engines
-                    .agent_engine
-                    .resolve_definition(&self.session, &agent)
-                    .ok()
-                    .and_then(|def| def.profile_state.clone())
-                {
-                    Some(spec) => {
-                        policy::reconcile(
-                            &lease,
-                            m,
-                            policy::ReconcileMode::StopOwned,
-                            runtime,
-                            &spec,
-                            TurnStateAtExit::Unknown,
-                        )
-                        .await?
-                    }
-                    None => {
-                        policy::reconcile_retaining_previous(
-                            &lease,
-                            m,
-                            policy::ReconcileMode::StopOwned,
-                            runtime,
-                        )
-                        .await?
-                    }
-                }
-            };
+            // Also an inactive profile can have histories that wait for their
+            // secrets: closing it ends the wait.
+            let spec = self
+                .engines
+                .agent_engine
+                .resolve_definition(&self.session, &agent)
+                .ok()
+                .and_then(|def| def.profile_state.clone());
+            let m = ProfileRecovery::new(&self.engines)
+                .close(&self.session, &agent, &lease, m, spec)
+                .await?;
             let snapshot = if already_inactive {
                 "unchanged"
             } else {

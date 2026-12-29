@@ -143,6 +143,10 @@ pub enum DataError {
     #[error("invalid configuration: {0}")]
     BuiltinConfig(String),
 
+    /// A command is not the session owner's.
+    #[error("the session's owner lease refuses this command: {0:?}")]
+    SessionLease(crate::data::worker::owner_leases::LeaseRefusal),
+
     #[error("{0}")]
     Other(String),
 

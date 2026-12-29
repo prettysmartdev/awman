@@ -58,6 +58,8 @@ pub enum SystemPromptMode {
     /// Append to default system prompt by passing it inline as `<key>=<text>`
     /// to a CLI flag (e.g. codex `--config developer_instructions=<text>`).
     AppendInline { key: String },
+    /// Raw appended instructions in one --flag=TEXT argument.
+    AppendValue { flag: String },
     /// Replace default system prompt with inline text (destructive; preamble
     /// prepended). Used by agents like cline `--system <text>`.
     Replace,
@@ -94,6 +96,10 @@ pub enum SettingsMount {
     /// token read from the host keychain, synthesized when the host dir is
     /// absent but a keychain token exists.
     Antigravity,
+    /// aw's active home ([`super::aw::home::active`]): a private copy of
+    /// `~/.aw` when the host has it (even empty), otherwise of
+    /// `~/.config/aw`. Neither is mounted when the host has neither.
+    Aw,
 }
 
 /// A private host directory mounted for one agent execution. The directory
@@ -377,6 +383,12 @@ impl LaunchCapabilities {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PingEnvironment {
+    Snapshot,
+    AwHostSetup,
+}
+
 /// Per-agent metadata used by `AgentEngine::build_options` and every other
 /// agent-aware consumer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,8 +526,15 @@ pub struct AgentDefinition {
     /// the binary is called `agy`; correcting it is a behaviour change and
     /// needs its own work item.
     pub ping_argv: Option<Vec<String>>,
+    pub ping_environment: PingEnvironment,
     /// Environment variables always set for this agent, on every launch.
     pub static_env: Vec<(String, String)>,
+    /// Environment variables always set to a directory below the effective
+    /// guest HOME, on every launch: `(variable, HOME-relative path)`.
+    pub home_env: Vec<(String, String)>,
+    /// Name `/awman` through `additional_dirs` when a launch mounts files
+    /// there that the agent is told to use.
+    pub add_awman_dir: bool,
     /// Host env vars passed through when set (a custom definition's
     /// `auth.env`). Empty for every first-party agent.
     pub auth_env: Vec<String>,
@@ -525,6 +544,8 @@ pub struct AgentDefinition {
     /// A requested `--yolo` or `--auto` with no flags is
     /// [`EngineError::AgentModeUnsupported`] rather than a silent no-op.
     pub strict_modes: bool,
+    /// Selectors owned exclusively by the shared launch builder.
+    pub reserved_flags: &'static [&'static str],
     /// Agent-specific refusal text for a strict mode it has no flags for.
     /// A mode without an entry gets a generic sentence.
     pub mode_refusals: Vec<ModeRefusal>,
@@ -575,6 +596,8 @@ pub(crate) enum SettingsSource<'a> {
     Direct { relative: &'a str, required: bool },
     /// `.gemini`, with the agent's secret files planted.
     Antigravity,
+    /// One candidate aw home. Only the active one is ever read or mounted.
+    Aw { relative: &'static str },
 }
 
 impl<'a> SettingsSource<'a> {
@@ -582,6 +605,7 @@ impl<'a> SettingsSource<'a> {
         match self {
             Self::Claude => ".claude",
             Self::Direct { relative, .. } => relative,
+            Self::Aw { relative } => relative,
             Self::Antigravity => ".gemini",
         }
     }
@@ -595,6 +619,10 @@ impl AgentDefinition {
             SettingsMount::None => Vec::new(),
             SettingsMount::Claude => vec![SettingsSource::Claude],
             SettingsMount::Antigravity => vec![SettingsSource::Antigravity],
+            SettingsMount::Aw => super::aw::home::CONFIG_ROOTS
+                .into_iter()
+                .map(|relative| SettingsSource::Aw { relative })
+                .collect(),
             SettingsMount::Direct(root) => std::iter::once(SettingsSource::Direct {
                 relative: root,
                 required: true,
@@ -680,9 +708,7 @@ impl AgentDefinition {
     /// nothing but its arguments.
     pub fn validate_capabilities(&self, req: &LaunchCapabilities) -> Result<(), EngineError> {
         if req.plan && self.native_plan.is_none() {
-            return Err(EngineError::PlanModeUnsupported {
-                agent: self.name.clone(),
-            });
+            return Err(self.unsupported_plan());
         }
         // Every launch path funnels through admission and an option builder,
         // so this guard keeps an agent that does not speak ACP out of a
@@ -798,6 +824,20 @@ impl AgentDefinition {
             .unwrap_or_default()
     }
 
+    /// Report the same refusal at admission and delivery.
+    pub(crate) fn unsupported_plan(&self) -> EngineError {
+        if self.strict_modes {
+            return EngineError::AgentModeUnsupported {
+                agent: self.name.clone(),
+                mode: "plan",
+                reason: format!("agent '{}' has no --plan mode. Use --read-only-workspace to protect the workspace", self.name),
+            };
+        }
+        EngineError::PlanModeUnsupported {
+            agent: self.name.clone(),
+        }
+    }
+
     /// What this run must do to start in the native plan mode, or why its
     /// route cannot. `Ok(None)` when `--plan` is not requested. Pure.
     pub fn native_plan_delivery(
@@ -808,9 +848,7 @@ impl AgentDefinition {
             return Ok(None);
         }
         let Some(spec) = &self.native_plan else {
-            return Err(EngineError::PlanModeUnsupported {
-                agent: self.name.clone(),
-            });
+            return Err(self.unsupported_plan());
         };
         let route = self.plan_route(run);
         let refuse = |reason: &str| EngineError::NativePlanRouteUnsupported {
@@ -865,8 +903,7 @@ impl AgentDefinition {
         Ok(Some(delivery))
     }
 
-    /// Refuse user agent flags that contradict a requested plan, and drop a
-    /// matching duplicate selector once. No-op when plan is not requested.
+    /// Refuse owned selectors on every route and reconcile plan duplicates.
     ///
     /// Only whole tokens are inspected: a selector spelling, its next-token
     /// value or its `=value` form. Prose inside a token is never scanned.
@@ -878,15 +915,26 @@ impl AgentDefinition {
         agent_flags: Vec<String>,
         origin: &'static str,
     ) -> Result<Vec<String>, EngineError> {
-        if !matches!(run.plan, Some(PlanMode::Enabled)) {
-            return Ok(agent_flags);
-        }
         let conflict = |selector: String, reason: &str| EngineError::AgentModeConflict {
             agent: self.name.clone(),
             selector,
             origin,
             reason: reason.to_string(),
         };
+        for token in &agent_flags {
+            let selector = token.split('=').next().unwrap_or(token);
+            if let Some(flag) = self.reserved_flags.iter().find(|&&flag| {
+                selector == flag || (flag.len() == 2 && flag != "--" && selector.starts_with(flag))
+            }) {
+                return Err(conflict(
+                    (*flag).into(),
+                    "remove this flag so it cannot override the selected route, task, resume ID or permissions",
+                ));
+            }
+        }
+        if !matches!(run.plan, Some(PlanMode::Enabled)) {
+            return Ok(agent_flags);
+        }
         // Generic rule: awman's own --yolo / --auto spelled through agent flags.
         for (mode, sequence) in [("--yolo", &self.yolo_flags), ("--auto", &self.auto_flags)] {
             if !sequence.is_empty()
@@ -1269,7 +1317,7 @@ mod native_plan_tests {
         }
     }
 
-    /// The design's per-agent table (§A.4.1), every route, for all eight.
+    /// The design's per-agent table (§A.4.1), every route.
     #[test]
     fn every_built_in_delivers_plan_on_its_declared_routes() {
         use Expect::*;
@@ -1339,7 +1387,13 @@ mod native_plan_tests {
                 RouteRefused,
             ),
         ];
-        assert_eq!(table.len(), FIRST_PARTY_AGENTS.len());
+        assert_eq!(
+            table.len(),
+            FIRST_PARTY_AGENTS
+                .iter()
+                .filter(|a| def(a).native_plan.is_some())
+                .count()
+        );
         for (agent, interactive, headless, model, acp) in table {
             assert_eq!(
                 outcome(agent, &plan_run(false)),
@@ -1367,7 +1421,9 @@ mod native_plan_tests {
     #[test]
     fn kinds_and_start_modes_are_reported_per_agent() {
         for agent in FIRST_PARTY_AGENTS {
-            let expected = if *agent == "codex" {
+            let expected = if *agent == "aw" {
+                NativeStartMode::Default
+            } else if *agent == "codex" {
                 NativeStartMode::ReadOnly
             } else {
                 NativeStartMode::Plan
@@ -1639,7 +1695,13 @@ mod native_plan_tests {
                 ],
             ),
         ];
-        assert_eq!(table.len(), FIRST_PARTY_AGENTS.len());
+        assert_eq!(
+            table.len(),
+            FIRST_PARTY_AGENTS
+                .iter()
+                .filter(|a| def(a).native_plan.is_some())
+                .count()
+        );
         for (agent, cases) in table {
             for flags in *cases {
                 conflicts(agent, flags);

@@ -53,9 +53,18 @@ pub struct StatusResponse {
     pub uptime_ms: u64,
     pub listeners: crate::command::daemon_runtime::ListenerStatus,
     pub agents: Vec<String>,
+    /// Commands whose containers are not confirmed gone yet. Absent from an
+    /// older daemon.
+    #[serde(default)]
+    pub cleanups_pending: u64,
     /// How workspace snapshots are stored. Absent from an older daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshots: Option<super::worker_snapshots::SnapshotStatus>,
+    /// How a service on this machine is reached from an agent. Only for the
+    /// local owner, and only while it works; the `host_access` capability
+    /// comes and goes with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_access: Option<super::host_access::HostAccess>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReloadResponse {
@@ -102,7 +111,10 @@ pub fn request_shutdown(api: &DaemonApi) -> u32 {
     api.runtime.exit_signal().cancel();
     std::process::id()
 }
-pub async fn status(api: &DaemonApi) -> Result<StatusResponse, CommandError> {
+pub async fn status(
+    api: &DaemonApi,
+    viewer: &crate::data::terminal::ViewerIdentity,
+) -> Result<StatusResponse, CommandError> {
     let mut status = api.runtime.status_snapshot();
     if let Some(worker) = status.features.remove(Feature::Worker.name()) {
         status
@@ -128,6 +140,18 @@ pub async fn status(api: &DaemonApi) -> Result<StatusResponse, CommandError> {
         status
             .capabilities
             .retain(|capability| capability != "interactive" && capability != "terminal");
+    }
+    // A network key must not learn this machine's addresses.
+    if crate::command::automation::controller::is_local_owner(viewer) {
+        status.host_access = api
+            .host_access
+            .current(&api.runtime.config(), &api.engines.runtime)
+            .await;
+        if status.host_access.is_some() {
+            status
+                .capabilities
+                .push(super::host_access::HOST_ACCESS_CAPABILITY.into());
+        }
     }
     Ok(status)
 }

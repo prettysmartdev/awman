@@ -45,6 +45,47 @@ fn release_workflow_accepts_exactly_the_inputs_the_command_dispatches() {
     );
 }
 
+/// xtask/src/release/phases/hosted.rs `inputs()` and phases/late.rs send
+/// exactly these.
+#[test]
+fn image_workflows_accept_exactly_the_inputs_the_command_dispatches() {
+    let images = yaml(".github/workflows/images.yml");
+    let mut inputs = dispatch_inputs(&images);
+    inputs.sort();
+    assert_eq!(inputs, ["commit", "image", "key", "mode", "version"]);
+    let modes =
+        serde_yaml::to_string(&images["on"]["workflow_dispatch"]["inputs"]["mode"]["options"])
+            .unwrap();
+    assert!(modes.contains("release") && modes.contains("rehearse"));
+
+    let tag = yaml(".github/workflows/images-tag.yml");
+    let mut inputs = dispatch_inputs(&tag);
+    inputs.sort();
+    assert_eq!(
+        inputs,
+        [
+            "commit",
+            "dry_run",
+            "key",
+            "late_image",
+            "seal_sha256",
+            "state_branch",
+            "version"
+        ]
+    );
+    // The tagging run of a release sends none of these, and only a late image
+    // is built alone.
+    let image = &images["on"]["workflow_dispatch"]["inputs"]["image"]["required"];
+    assert_ne!(image.as_bool(), Some(true));
+    for i in ["dry_run", "late_image", "seal_sha256", "state_branch"] {
+        let required = &tag["on"]["workflow_dispatch"]["inputs"][i]["required"];
+        assert_ne!(required.as_bool(), Some(true), "{i}");
+    }
+    for doc in [&images, &tag] {
+        assert!(doc["run-name"].as_str().unwrap().contains("inputs.key"));
+    }
+}
+
 #[test]
 fn partial_production_checkpoints_never_rebuild_retained_bytes() {
     let doc = yaml(".github/workflows/release.yml");

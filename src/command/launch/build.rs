@@ -197,6 +197,11 @@ pub(crate) async fn build_workflow_agent(
             crate::engine::auth::CredentialDelivery::File(_)
         )
         && !credentials::provider_env(&request.session, &agent, &request.run_opts);
+    if let Some(monitor) = &engines.credential_monitor {
+        // The launch options only name guest paths, and the host ping refuses
+        // to run when none of the checkouts it must avoid exists.
+        monitor.add_checkout_roots(credentials::ping_excluded_roots(&request.session, None));
+    }
     let staged = Arc::new(std::sync::OnceLock::new());
     let capture = staged.clone();
     let (instance, facts) = build_unreported::<EngineError, _>(
@@ -322,9 +327,11 @@ where
         .map_err(E::from)?;
     let check = Arc::new(check);
     let definition = request.definition.definition();
-    // A settings profile carries its own copy contract; host settings are
-    // never resolved or seeded for it.
-    let profiled = request.run_opts.profile_state.is_some();
+    let profiled = request.run_opts.profile_state.is_some()
+        && !definition
+            .profile_state
+            .as_ref()
+            .is_some_and(|s| s.fresh_settings());
     let mut recovered = request.run_opts.host_copy.is_some();
     let mut policy = if profiled {
         None

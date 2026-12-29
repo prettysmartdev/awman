@@ -131,6 +131,11 @@ pub(crate) fn register_container_leases(
     if options.refreshable_credentials.is_empty() {
         return Vec::new();
     }
+    // Also without a factory: the file is delivered whether or not it is
+    // kept fresh.
+    for delivery in &options.refreshable_credentials {
+        enroll_staged_credential(delivery, &options.output_redaction);
+    }
     match options.lease_factory.as_ref() {
         Some(factory) => options
             .refreshable_credentials
@@ -144,6 +149,21 @@ pub(crate) fn register_container_leases(
             })
             .collect(),
         None => Vec::new(),
+    }
+}
+
+/// Put the values of a staged credential file into the launch's redaction
+/// set, so that they are there before the agent starts. A value that a later
+/// refresh writes is added by the monitor and these stay.
+///
+/// The file is read where it was staged; the values never travel with the
+/// delivery.
+pub(crate) fn enroll_staged_credential(
+    delivery: &RefreshableCredentialDelivery,
+    redaction: &crate::engine::auth::redaction::RedactionSet,
+) {
+    for value in crate::engine::auth::redaction::login_values_at(&delivery.staged_path) {
+        redaction.add(value);
     }
 }
 

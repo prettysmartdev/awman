@@ -1,7 +1,9 @@
 //! Stable JSON boundary consumed by the independent release controller.
+use crate::images::list::{ImageList, LIST_PATH};
 use crate::{manifest::release_policy::native_tests, manifest::Manifest};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
+use std::path::Path;
 
 pub fn create(m: &Manifest) -> Result<Value> {
     crate::manifest::validate::validate(m, awman_time::Utc::now().date_naive())?;
@@ -58,11 +60,32 @@ pub fn create(m: &Manifest) -> Result<Value> {
             }),
             "budget_seconds":n.budget_seconds,"required":n.required,"kit_artifact":format!("native-kit-{id}")}))
     }).collect::<Result<Vec<_>>>()?;
-    Ok(
-        json!({"schema":2,"manifest_sha256":m.version(),"policy_sha256":crate::manifest::release_policy::digest(m)?,"evidence_validity_days":m.release.evidence_valid_days,"gate":"release",
+    let mut plan = json!({"schema":2,"manifest_sha256":m.version(),"policy_sha256":crate::manifest::release_policy::digest(m)?,"evidence_validity_days":m.release.evidence_valid_days,"gate":"release",
         "ci":{"workflow":"ci.yml","inputs":{"gate":"release"},"evidence_artifact_prefix":"gate-evidence-","evidence_file":"gate-evidence.json"},
-        "release_workflow":"release.yml","checksums":m.release.checksums,"evidence":m.release.evidence,"assets":assets,"native":native}),
-    )
+        "release_workflow":"release.yml","checksums":m.release.checksums,"evidence":m.release.evidence,"assets":assets,"native":native});
+    // Written only when there are images: the plan bytes of a checkout from
+    // before images existed must not change.
+    if let Some(list) = image_list(&m.root)? {
+        let images: Vec<Value> = list
+            .images()
+            .iter()
+            .map(|i| {
+                json!({"name":i.name,"repository":i.repository,
+                "platforms":list.platforms,"agent":i.agent})
+            })
+            .collect();
+        plan["images"] = json!(images);
+    }
+    Ok(plan)
+}
+
+/// The image list of a checkout, or `None` when it has none (a checkout from
+/// before images existed, or a manifest parsed without a checkout).
+pub fn image_list(root: &Path) -> Result<Option<ImageList>> {
+    if root.as_os_str().is_empty() || !root.join(LIST_PATH).exists() {
+        return Ok(None);
+    }
+    Ok(Some(crate::images::list::load(root)?))
 }
 
 /// Exact bytes of the CLI plan, including its single trailing newline. Native

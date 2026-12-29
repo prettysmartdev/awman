@@ -1583,3 +1583,325 @@ fn unsafe_antigravity_onboarding_refuses_and_cleans_private_copy() {
     assert_eq!(entries(), before, "failed staging left a private copy");
     assert_eq!(fs::read(source.join("settings.json")).unwrap(), b"{}");
 }
+
+const AW_DEFAULT: &str =
+    include_str!("../../fixtures/aw/host-home/dot-aw/.aw/manifests/default.toml");
+const AW_LOCK: &str = include_str!("../../fixtures/aw/host-home/dot-aw/.aw/manifests/default.lock");
+const AW_PLUGIN: &str =
+    include_str!("../../fixtures/aw/host-home/dot-aw/.aw/plugins/notes/plugin.json");
+
+/// A complete aw home at `config`, beside everything that is not setup.
+fn aw_setup(world: &World, config: &str) -> std::path::PathBuf {
+    let root = world.s.home().join(config);
+    for (path, body) in [
+        ("manifests/default.toml", AW_DEFAULT),
+        ("manifests/default.lock", AW_LOCK),
+        ("manifests/components/local.wasm", "component"),
+        ("plugins/notes/plugin.json", AW_PLUGIN),
+        ("plugins/notes/node_modules/dep/index.js", "not delivered"),
+        ("state/trust/record.json", "host trust"),
+        ("state/sessions/one.jsonl", "host history"),
+        ("logs/aw.log", "host log"),
+        ("data/notes/kv", "plugin data"),
+        ("cache/component.wasm", "cache"),
+        ("history", "host history"),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    root
+}
+
+/// Every file below `root`, relative, sorted.
+fn files_below(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                walk(root, &entry.path(), out);
+            } else {
+                let path = entry.path();
+                out.push(path.strip_prefix(root).unwrap().display().to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+fn aw_run(engines: &Engines, session: &Session, run: AgentRunOptions) -> AgentRunOptions {
+    let review = engines
+        .agent_engine
+        .inspect_aw(session, &AgentName::new("aw").unwrap(), &run)
+        .unwrap();
+    AgentRunOptions {
+        aw_manifest: Some(review.admit().unwrap()),
+        ..run
+    }
+}
+
+fn aw_launch(
+    engines: &Engines,
+    session: &Session,
+    run: &AgentRunOptions,
+) -> Result<ResolvedContainerOptions, awman::engine::error::EngineError> {
+    let options =
+        engines
+            .agent_engine
+            .build_options(session, &AgentName::new("aw").unwrap(), run)?;
+    Ok(ResolvedContainerOptions::resolve_in(options, session.env()).unwrap())
+}
+
+#[test]
+fn aw_active_home_delivers_only_manifests_and_plugins() {
+    let world =
+        World::new("engine::host_settings::aw_active_home_delivers_only_manifests_and_plugins");
+    let session = policy_session(&world);
+    let engines = Engines::build(&session).unwrap();
+    // XDG first: `~/.aw` does not exist yet, and must then win.
+    for (config, absent) in [(".config/aw", Some(".aw")), (".aw", None)] {
+        let source = aw_setup(&world, config);
+        let run = aw_run(&engines, &session, AgentRunOptions::default());
+        let launch = aw_launch(&engines, &session, &run).unwrap();
+        let guest = Path::new("/home/awman").join(config);
+        let below = |path: &Path| {
+            launch
+                .overlays
+                .iter()
+                .filter(|m| m.container_path.starts_with(path))
+                .collect::<Vec<_>>()
+        };
+        let mount = below(&guest)
+            .into_iter()
+            .find(|m| m.container_path == guest)
+            .unwrap();
+        assert_eq!(
+            files_below(&mount.host_path),
+            [
+                "manifests/components/local.wasm",
+                "manifests/default.lock",
+                "manifests/default.toml",
+                "plugins/notes/plugin.json",
+            ],
+            "{config}"
+        );
+        assert_eq!(
+            fs::read_to_string(mount.host_path.join("manifests/default.toml")).unwrap(),
+            AW_DEFAULT,
+            "the manifest is delivered as written"
+        );
+        if let Some(absent) = absent {
+            assert!(
+                below(&Path::new("/home/awman").join(absent)).is_empty(),
+                "a created ~/.aw would hide the XDG setup: {:?}",
+                launch.overlays
+            );
+        } else {
+            assert!(
+                below(Path::new("/home/awman/.config/aw")).is_empty(),
+                "the inactive home is not delivered"
+            );
+        }
+        // An edit or a fork writes to the private copy and ends with the run.
+        let staged = mount.host_path.clone();
+        fs::write(staged.join("manifests/fork.toml"), "# fork").unwrap();
+        fs::write(staged.join("manifests/default.toml"), "# edited").unwrap();
+        drop(launch);
+        assert!(!staged.exists());
+        assert!(!source.join("manifests/fork.toml").exists());
+        assert_eq!(
+            fs::read_to_string(source.join("manifests/default.toml")).unwrap(),
+            AW_DEFAULT
+        );
+    }
+}
+
+/// An empty `~/.aw` still hides an XDG setup, in admission and in delivery,
+/// and queued work refuses only what would really be delivered.
+#[test]
+fn aw_empty_home_wins_for_every_consumer() {
+    let world = World::new("engine::host_settings::aw_empty_home_wins_for_every_consumer");
+    let session = policy_session(&world);
+    let engines = Engines::build(&session).unwrap();
+    let agent = AgentName::new("aw").unwrap();
+    let definition = awman::engine::agent::first_party::first_party("aw").unwrap();
+    let policy = HostCopyPolicy::builtin_default("aw");
+    let delivers = || {
+        engines
+            .overlay_engine
+            .delivers_project_host_settings(&agent, &definition, &policy, &AtomicBool::new(false))
+            .unwrap()
+    };
+    assert!(!delivers());
+    aw_setup(&world, ".config/aw");
+    assert!(delivers());
+    fs::create_dir(world.s.home().join(".aw")).unwrap();
+    assert!(!delivers());
+    let error = engines
+        .agent_engine
+        .inspect_aw(&session, &agent, &AgentRunOptions::default())
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "aw_setup_missing");
+
+    // A repository manifest launches; the empty home is still mounted empty.
+    fs::write(world.api.join("aw.toml"), "[aw]\nmanifest = 1\n").unwrap();
+    let mut run = AgentRunOptions::default();
+    crate::command::aw_manifest::approve(&engines.agent_engine, &session, &mut run);
+    let launch = aw_launch(&engines, &session, &run).unwrap();
+    let mount = launch
+        .overlays
+        .iter()
+        .find(|m| m.container_path == Path::new("/home/awman/.aw"))
+        .unwrap();
+    assert!(files_below(&mount.host_path).is_empty());
+    assert!(!launch
+        .overlays
+        .iter()
+        .any(|m| m.container_path.starts_with("/home/awman/.config/aw")));
+}
+
+#[test]
+fn aw_exclusions_budgets_and_late_changes_leave_nothing_behind() {
+    use awman::{data::config::host_settings::HostExcludePath, engine::error::EngineError};
+    use std::sync::Arc;
+    let world = World::new(
+        "engine::host_settings::aw_exclusions_budgets_and_late_changes_leave_nothing_behind",
+    );
+    let source = aw_setup(&world, ".aw");
+    let session = policy_session(&world);
+    let engines = Engines::build(&session).unwrap();
+    let agent = AgentName::new("aw").unwrap();
+    let with = |bytes, exclude: &[&str]| AgentRunOptions {
+        host_copy: Some(Arc::new(HostCopyPolicy::with_limits(
+            "aw",
+            bytes,
+            100,
+            exclude
+                .iter()
+                .map(|p| HostExcludePath::parse(p).unwrap())
+                .collect(),
+        ))),
+        ..Default::default()
+    };
+    // Excluding the default manifest is a missing setup, not another manifest.
+    let error = engines
+        .agent_engine
+        .inspect_aw(
+            &session,
+            &agent,
+            &with(1 << 20, &[".aw/manifests/default.toml"]),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "aw_setup_missing");
+    assert!(error.to_string().contains("hostSettings"), "{error}");
+
+    let run = aw_run(&engines, &session, with(1 << 20, &[".aw/plugins"]));
+    let launch = aw_launch(&engines, &session, &run).unwrap();
+    let staged = launch
+        .overlays
+        .iter()
+        .find(|m| m.container_path == Path::new("/home/awman/.aw"))
+        .unwrap()
+        .host_path
+        .clone();
+    assert!(staged.join("manifests/default.lock").exists());
+    assert!(!staged.join("plugins").exists());
+    drop(launch);
+
+    let staging = || {
+        let mut names: Vec<_> = fs::read_dir(world.s.tmp())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = staging();
+    let small = aw_run(&engines, &session, with(64, &[]));
+    let error = aw_launch(&engines, &session, &small).unwrap_err();
+    let EngineError::HostSettingsBudget(report) = error else {
+        panic!("expected a typed budget, got {error}");
+    };
+    assert_eq!((report.root.as_str(), report.limit), (".aw", 64));
+    assert_eq!(staging(), before, "a refused copy is removed");
+
+    // The setup changed after it was admitted: staged bytes are compared with
+    // the admitted ones, and the finished copy is removed again.
+    let run = aw_run(&engines, &session, with(1 << 20, &[]));
+    fs::write(source.join("manifests/default.toml"), "# replaced").unwrap();
+    assert_eq!(
+        aw_launch(&engines, &session, &run).unwrap_err().code(),
+        "aw_manifest_changed"
+    );
+    assert_eq!(staging(), before, "a failed delivery is removed");
+}
+
+/// A named project names its other repositories and `/awman` once each.
+#[test]
+fn aw_named_project_names_every_extra_directory_once() {
+    use awman::command::project::launch_plan::{resolve_launch_plan, LaunchPlanRequest};
+    let world =
+        World::new("engine::host_settings::aw_named_project_names_every_extra_directory_once");
+    aw_setup(&world, ".config/aw");
+    let project = world.create("Aw", awman::data::project::SetupSource::PrimaryRepo);
+    let session = policy_project_session(&world, project.metadata.id);
+    let engines = Engines::build(&session).unwrap();
+    let context = world.s.work().join("context-store");
+    fs::create_dir(&context).unwrap();
+    let workspace_plan = resolve_launch_plan(
+        &session,
+        engines.runtime.as_ref(),
+        &engines.git_engine,
+        LaunchPlanRequest {
+            access: awman::data::workspace::WorkspaceAccess::ReadWrite,
+            agent: Some(&AgentName::new("aw").unwrap()),
+            other_guest_paths: vec!["/awman/context/repo".into()],
+            checkouts: &[],
+        },
+    )
+    .unwrap();
+    let run = aw_run(
+        &engines,
+        &session,
+        AgentRunOptions {
+            workspace_plan,
+            context_overlays: vec![awman::engine::overlay::ContextOverlay {
+                scope: awman::data::config::overlays::ContextScope::Repo,
+                host_path: context,
+                container_path: "/awman/context/repo".into(),
+                permission: awman::engine::container::options::OverlayPermission::ReadWrite,
+            }],
+            ..Default::default()
+        },
+    );
+    let launch = aw_launch(&engines, &session, &run).unwrap();
+    let mut dirs: Vec<_> = launch
+        .agent_add_dirs
+        .iter()
+        .map(|(flag, dir)| {
+            assert_eq!(flag, "--add-dir");
+            dir.display().to_string()
+        })
+        .collect();
+    let count = dirs.len();
+    dirs.sort();
+    dirs.dedup();
+    assert_eq!(dirs.len(), count, "repeated: {:?}", launch.agent_add_dirs);
+    assert!(dirs.iter().any(|d| d == "/awman"), "{dirs:?}");
+    assert!(
+        dirs.iter().any(|d| d.ends_with("/web")),
+        "the extra repository: {dirs:?}"
+    );
+    assert!(
+        launch
+            .overlays
+            .iter()
+            .all(|m| m.container_path != Path::new("/awman")),
+        "naming a directory never mounts it"
+    );
+}

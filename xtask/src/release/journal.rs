@@ -11,7 +11,7 @@ use super::error::{Step, Stop};
 use super::util::{private_dir, read_json, write_atomic, write_json};
 use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const SCHEMA: u32 = 2;
@@ -138,6 +138,61 @@ pub struct BuildRecord {
     pub validated: Option<DateTime<Utc>>,
 }
 
+/// A run of an image workflow: `images.yml` builds every image of the
+/// release in one run, `images-tag.yml` writes their version tags.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ImagesRun {
+    pub dispatch: Dispatch,
+    #[serde(default)]
+    pub run_attempt: u32,
+    #[serde(default)]
+    pub auto_retried: bool,
+}
+
+/// The dry run of `images-tag.yml` that has to pass before the confirmation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ImagesTagCheck {
+    pub dispatch: Dispatch,
+    /// The seal digest a successful dry run read back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed_seal: Option<String>,
+}
+
+/// One default agent image whose attested record was verified. Digests keep
+/// their `sha256:` prefix, as registries and `docker pull` write them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ImageRecord {
+    pub repository: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub agent_version: Option<String>,
+    /// The multi-platform index: what `docker pull` resolves to.
+    pub index: String,
+    pub platforms: BTreeMap<String, String>,
+    /// Pushed (by digest only); `false` in every rehearsal.
+    pub pushed: bool,
+    /// The retained `image.json` and the artifact it came from.
+    pub record_sha256: String,
+    pub artifact_id: u64,
+    pub attestation: Attestation,
+    #[serde(default)]
+    pub validated: Option<DateTime<Utc>>,
+}
+
+/// A planned image that failed in this attempt's image run and that the
+/// operator named in `WITHOUT_IMAGES`. The release goes out without it, and
+/// `make release-image` can add it later.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LeftOutImage {
+    pub name: String,
+    pub repository: String,
+    /// The failed job and step.
+    pub reason: String,
+    /// When the choice was recorded.
+    pub at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NativeRecord {
@@ -247,6 +302,23 @@ pub struct Journal {
     /// The admission preflight report this attempt passed (WI 0140 §2.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight: Option<PreflightRef>,
+    /// Default agent images (issue #204). Absent from an attempt pinned
+    /// before images existed: it has no image obligation, and its files must
+    /// keep their exact bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images_run: Option<ImagesRun>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub images: BTreeMap<String, ImageRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images_tag_check: Option<ImagesTagCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images_tag: Option<ImagesRun>,
+    /// Images whose version tag was read back with the sealed digest.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub images_tagged: BTreeSet<String>,
+    /// Images the operator chose to release without (`WITHOUT_IMAGES`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images_left_out: Vec<LeftOutImage>,
 }
 
 /// Where a native check without a result currently is (WI 0140 §2.6):
@@ -302,6 +374,13 @@ impl Journal {
         } else {
             "production"
         }
+    }
+
+    /// Whether this attempt pushes, tags and verifies the real image
+    /// packages. No rehearsal ever does: neither `REHEARSE=1` nor a
+    /// disposable repository.
+    pub fn publishes_images(&self) -> bool {
+        !self.rehearsal && self.disposable_repo.is_none()
     }
 
     /// The tag (and release) name. A disposable-repository rehearsal only

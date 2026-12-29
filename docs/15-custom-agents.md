@@ -1,6 +1,6 @@
 # Custom Agents
 
-awman ships with eight built-in agents: `claude`, `codex`, `opencode` (OpenCode 1.x), `opencode-v2` (OpenCode 2.x), `cursor`, `copilot`, `cline` and `antigravity`. A **custom agent** lets you add any other command-line coding agent without waiting for awman to support it. You describe the agent in a small TOML file — how to install it, how to launch it, which flags it understands — and awman treats it like any other agent: `awman chat --agent pi`, `awman config set agents.default pi`, a `agent = "pi"` workflow step, and so on.
+awman ships with these built-in agents: `claude`, `codex`, `opencode` (OpenCode 1.x), `opencode-v2` (OpenCode 2.x), `cursor`, `copilot`, `cline`, `antigravity` and [`aw`](03-agent-sessions.md#aw-agent-wasm). A **custom agent** lets you add any other command-line coding agent without waiting for awman to support it. You describe the agent in a small TOML file — how to install it, how to launch it, which flags it understands — and awman treats it like any other agent: `awman chat --agent pi`, `awman config set agents.default pi`, a `agent = "pi"` workflow step, and so on.
 
 Custom agents still run only inside containers. Nothing about a definition lets the agent run on your host (the one optional exception, the `[ping]` host check, is covered in [The optional host check](#the-optional-host-check-ping) and is always shown to you before you approve it).
 
@@ -150,7 +150,7 @@ With no declared delivery for a route, `--plan` is refused with `native_capabili
 
 ### `[automation]`
 
-`[automation]` has one key, `adapter`, naming the first-party adapter whose native profile layout, resume selector and lifecycle observation your agent shares: `claude`, `codex`, `opencode`, `opencode-v2`, `cursor`, `copilot`, `cline`, `antigravity` or `osc7501`. Selecting it gives your agent `--settings-profile`, `--agent-session` and `--automation` using that adapter's mechanics. It does **not** grant a first-party credential source: credentials still come from your `[auth]` and `env()` overlays. `osc7501` provides best-effort interactive status only — no native identity, exact resume or structured headless result — and has no native full-lifecycle status, so `--automation=require_full` cannot deliver a task on it. Without `[automation]`, the profile and automation flags are refused for the agent.
+`[automation]` has one key, `adapter`, naming the first-party adapter whose native profile layout, resume selector and lifecycle observation your agent shares: `claude`, `codex`, `opencode`, `opencode-v2`, `cursor`, `copilot`, `cline`, `antigravity`, `aw` or `osc7501`. To run aw itself, use the built-in: manifest selection and review apply only to it. Selecting it gives your agent `--settings-profile`, `--agent-session` and `--automation` using that adapter's mechanics. It does **not** grant a first-party credential source: credentials still come from your `[auth]` and `env()` overlays. `osc7501` provides best-effort interactive status only — no native identity, exact resume or structured headless result — and has no native full-lifecycle status, so `--automation=require_full` cannot deliver a task on it. Without `[automation]`, the profile and automation flags are refused for the agent.
 
 ### `[workspace]`
 
@@ -341,6 +341,21 @@ dockerfile = "pi.Dockerfile"
 
 Start the file with `FROM {{AWMAN_BASE_IMAGE}}` to layer on top of your project's image; awman substitutes the placeholder when it copies the file into `.awman/`. If the line is missing, awman warns: `no FROM {{AWMAN_BASE_IMAGE}}; the project image will not be layered underneath`. If the image switches to a non-root `USER`, also set `ENV HOME` for that user: on Docker and Apple Containers, awman refuses an image whose non-root user has no declared `HOME`, because it cannot otherwise know where the agent reads its settings and credentials.
 
+### Building on the default base
+
+There is no published image for a custom agent: awman always builds it, on top of your project's image. If your project needs no image of its own yet, use awman's [default base](11-runtimes.md#what-the-default-base-holds) as the project image. It has Git, compilers, Python, Node.js and common command-line tools. Put one line in `Dockerfile.dev`:
+
+```dockerfile
+FROM ghcr.io/prettysmartdev/awman-base@sha256:<digest>
+```
+
+See [Pinning by digest](11-runtimes.md#pinning-by-digest) for how to read the digest. Two things differ in the definition of your agent:
+
+- **Leave out `needs_node`.** The base already has Node.js 24.
+- **Keep `--prefix=/usr/local` in `npm install -g` steps.** On this base, a global npm install without it goes to `/home/awman/.local`, the agent's home folder.
+
+During a session the agent has no root access. It can still [install tools into its home folder](11-runtimes.md#installing-more-without-root) with `npm`, `pip`, `uv` or `rustup`, but they are gone when the container ends. Put what every session needs in `Dockerfile.dev` instead; see [Moving to your own image](11-runtimes.md#moving-to-your-own-image).
+
 ### How images are rendered and rebuilt
 
 The generated file is `.awman/Dockerfile.<name>` and starts with a two-line header recording the hash of the definition it was generated from:
@@ -491,12 +506,26 @@ env = ["GEMINI_API_KEY"]
 
 [image]
 needs_node = true
-install = ["npm install -g @google/gemini-cli"]
+install = ["npm install -g --prefix=/usr/local @google/gemini-cli"]
 ```
+
+If your project image is awman's [default base](#building-on-the-default-base), leave out `needs_node`.
 
 Defining this agent is the whole migration: no built-in `gemini` is restored behind it. Until a `gemini` definition (or a switch to `antigravity`) exists, a `gemini` selection in `agents.default`, a workflow's `agent` field or a step is refused before any step starts, and the error names both options. Add `plan_kind = "plan"` to `[modes]` if you want `--plan` reported as a plan-mode launch.
 
 Then run `awman ready --agent gemini` to review, approve and build it. Existing `agents.default: "gemini"` settings work again once the definition exists; the definition is yours to maintain, including the CLI version you install.
+
+---
+
+## Renaming a custom agent called `aw`
+
+`aw` is now a built-in name. A custom definition at `.awman/agents/aw.toml` or `~/.awman/agents/aw.toml` is ignored, and awman warns that `'aw' is a first-party agent; custom definitions cannot replace it`. awman does not edit or delete your file. Before you upgrade:
+
+1. Rename the definition and any companion Dockerfile (for example to `my-aw.toml`), and rename `.awman/Dockerfile.aw` if you maintain one.
+2. Update every reference: `agents.default`, `agents.flags.aw`, `agent = "aw"` in workflows, agent-model maps and `--agent aw` in scripts.
+3. Review and build it again with `awman ready --agent my-aw`.
+
+To use the built-in instead, remove your definition and follow [aw setup](03-agent-sessions.md#set-up-aw).
 
 ---
 

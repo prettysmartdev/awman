@@ -170,9 +170,8 @@ pub trait SandboxDriver: Send + Sync {
     fn get(&self, id: &str) -> Result<SandboxSummary, EngineError>;
     fn list(&self) -> Result<Vec<SandboxSummary>, EngineError>;
     fn exec(&self, id: &str, request: ExecRequest) -> Result<ExecSession, EngineError>;
-    fn stop_owned(&self, id: &str, owner: &str, grace: Duration) -> Result<(), EngineError> {
-        self.finish_owned(id, owner, grace, false)
-    }
+    /// Stop the sandbox, killing it when `grace` ends (at once for zero), and
+    /// with `remove` also delete it. One that is already gone is finished.
     fn finish_owned(
         &self,
         id: &str,

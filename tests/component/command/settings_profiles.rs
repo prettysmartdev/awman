@@ -17,13 +17,15 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+mod recovery;
+
 #[derive(Default)]
 struct Resources {
     handle: Option<AgentHandle>,
     label: Option<String>,
     running: bool,
     unavailable: bool,
-    /// Created and not started: neither listing has it.
+    /// Created and not started: only the listings of every state have it.
     unlisted: bool,
     /// Still listed, but gone by the time it is inspected.
     vanished: bool,
@@ -34,17 +36,28 @@ struct Resources {
     replace_on_stop: bool,
 }
 pub(super) struct Runtime {
+    name: &'static str,
     caps: Capabilities,
     resources: Mutex<Resources>,
+    /// The guest HOME the image reports.
+    pub(super) home: Mutex<String>,
+    /// `None`: a runtime without an endpoint identity.
+    endpoint: Mutex<Option<&'static str>>,
 }
 impl Runtime {
     pub(super) fn new() -> Arc<Self> {
+        Self::named("profile-test")
+    }
+    fn named(name: &'static str) -> Arc<Self> {
         Arc::new(Self {
+            name,
             caps: Capabilities {
                 image_acquisition: awman::engine::agent_runtime::ImageAcquisition::Build,
                 per_launch_vm_settings: false,
             },
             resources: Default::default(),
+            home: Mutex::new("/root".into()),
+            endpoint: Default::default(),
         })
     }
 }
@@ -73,7 +86,13 @@ impl AgentRuntimeEngine for Runtime {
         self.import_image_cancellable(request, sink, cancel)
     }
     fn runtime_name(&self) -> &'static str {
-        "profile-test"
+        self.name
+    }
+    fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
+        let endpoint = *self.endpoint.lock().unwrap();
+        endpoint
+            .map(str::to_owned)
+            .ok_or(EngineError::NotImplemented("project_runtime_endpoint"))
     }
     fn display_name(&self) -> &'static str {
         "profile test"
@@ -106,6 +125,14 @@ impl AgentRuntimeEngine for Runtime {
     fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
         self.list_running_all()
     }
+    fn list_all_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        let r = self.resources.lock().unwrap();
+        Ok(r.handle.clone().into_iter().collect())
+    }
+    fn list_all_with_label(&self, _: &str, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        let r = self.resources.lock().unwrap();
+        Ok(r.handle.clone().into_iter().collect())
+    }
     fn resource_label(&self, h: &AgentHandle, _: &str) -> Result<Option<String>, EngineError> {
         let r = self.resources.lock().unwrap();
         if r.vanished || r.handle.is_none() {
@@ -113,7 +140,11 @@ impl AgentRuntimeEngine for Runtime {
         }
         Ok(r.label.clone())
     }
-    fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+    fn stop(
+        &self,
+        _: &AgentHandle,
+        _: &awman::engine::agent_runtime::StopRequest,
+    ) -> Result<awman::engine::agent_runtime::StopOutcome, EngineError> {
         let mut r = self.resources.lock().unwrap();
         r.stops += 1;
         if r.stop_uncertain {
@@ -128,7 +159,7 @@ impl AgentRuntimeEngine for Runtime {
             r.label = Some("replacement-execution".into());
         }
         r.running = false;
-        Ok(())
+        Ok(awman::engine::agent_runtime::StopOutcome::Gone)
     }
     fn remove_agent_checked(
         &self,
@@ -180,7 +211,7 @@ impl AgentRuntimeEngine for Runtime {
         panic!("no image inspection in this journey")
     }
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
-        Ok(Some("/root".into()))
+        Ok(Some(self.home.lock().unwrap().clone()))
     }
     fn build_image(
         &self,
@@ -243,6 +274,24 @@ fn transcript(p: &ProfileSession, id: &str) {
         format!("{{\"sessionId\":\"{id}\",\"type\":\"assistant\"}}\n"),
     )
     .unwrap();
+}
+/// A run with a settings profile whose awman was killed, in the Docker with
+/// this identity. Returns its execution.
+pub(crate) async fn lost_profile_run(
+    s: &TestSandbox,
+    checkout: &std::path::Path,
+    endpoint: &'static str,
+) -> awman::data::ids::ExecutionId {
+    let options = SessionOpenOptions {
+        env: Some(crate::support::env_snapshot(s)),
+        ..Default::default()
+    };
+    let session = Session::open_at_git_root(checkout.into(), checkout.into(), options).unwrap();
+    let runtime = Runtime::named("docker");
+    *runtime.endpoint.lock().unwrap() = Some(endpoint);
+    let mut run = start(&session, "review", runtime).await;
+    run.launch_attempted().unwrap();
+    run.execution_id().clone()
 }
 #[tokio::test]
 #[cfg(unix)] // settings profiles are unix-only
@@ -1054,6 +1103,8 @@ async fn profile_api_admission_requires_authenticated_local_owner() {
     let command = || CommandSubmission {
         secrets: None,
         allow_remote_input: false,
+        on_restart: None,
+        lease_epoch: None,
         interaction: None,
         subcommand: "agents profile list".into(),
         args: vec![],
@@ -1067,6 +1118,7 @@ async fn profile_api_admission_requires_authenticated_local_owner() {
     assert!(refused.is_err());
     let context = CommandRequestContext {
         profile_owner: true,
+        direct: true,
         listener: CommandListener::Local,
         ..Default::default()
     };
@@ -1289,6 +1341,7 @@ async fn a_resumed_run_that_ends_before_its_first_line_leaves_the_profile_usable
         "command::settings_profiles::a_resumed_run_that_ends_before_its_first_line_leaves_the_profile_usable",
     );
     std::fs::write(world.api.join(".awman/Dockerfile.claude"), "FROM scratch\n").unwrap();
+    world.docker.on(&["info"]).stdout("daemon-a\n");
     let session = world.default_session(&world.api);
     let engines = Engines::build(&session).unwrap();
     let id = "11111111-1111-4111-8111-111111111111";
@@ -1383,6 +1436,7 @@ async fn cancel_a_held_resume(
         }))
         .write(&world.s, None);
     std::fs::write(world.api.join(".awman/Dockerfile.claude"), "FROM scratch\n").unwrap();
+    world.docker.on(&["info"]).stdout("daemon-a\n");
     let session = world.default_session(&world.api);
     let engines = Engines::build(&session).unwrap();
     let runtime: Arc<dyn AgentRuntimeEngine> = engines.runtime.clone();
@@ -1462,51 +1516,31 @@ async fn a_runtime_client_that_ends_after_the_deadline_releases_the_profile() {
 }
 
 /// A cancel that reaches its deadline while the runtime client is still
-/// creating the container finds no container, yet one may still start. Only
-/// `agents profile close` releases the profile.
+/// creating the container finds no container, yet one may still start. The
+/// profile stays locked until the next recovery has ended that client.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg(unix)] // settings profiles are unix-only
-async fn a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked() {
+async fn a_cancel_keeps_the_profile_locked_until_the_runtime_client_is_ended() {
     let id = "11111111-1111-4111-8111-111111111111";
     let (world, session, runtime) = cancel_a_held_resume(
-        "command::settings_profiles::a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked",
+        "command::settings_profiles::a_cancel_keeps_the_profile_locked_until_the_runtime_client_is_ended",
         false,
     )
     .await;
-    let manifest = || {
-        let lease = layout(&session, "review")
-            .try_lock(Duration::ZERO)
-            .unwrap()
-            .unwrap();
-        let m = lease.read_manifest().unwrap().unwrap();
-        (lease, m)
-    };
-    let (lease, m) = manifest();
+    let lease = layout(&session, "review")
+        .try_lock(Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    let m = lease.read_manifest().unwrap().unwrap();
     drop(lease);
     assert_eq!(m.state, ProfileState::Closing);
     let owner = m.owner.unwrap();
-    assert!(owner.native_identity_rejected && owner.stop_unconfirmed);
-    // The next launch looks again and still finds nothing.
-    assert!(matches!(
-        resume(&session, id, runtime.clone()).await,
-        Err(CommandError::SettingsProfileBusy(_))
-    ));
-    world.docker.release();
-    let (lease, m) = manifest();
-    let spec = first_party("claude").unwrap().profile_state.unwrap();
-    let m = reconcile(
-        &lease,
-        m,
-        ReconcileMode::StopOwned,
-        runtime.clone(),
-        &spec,
-        TurnStateAtExit::Unknown,
-    )
-    .await
-    .unwrap();
-    drop(lease);
-    assert_eq!(m.state, ProfileState::Inactive, "{:?}", m.cleanup);
+    assert!(owner.native_identity_rejected && owner.stop_unconfirmed && owner.launch_attempted);
+    assert_eq!(owner.runtime_endpoint.as_deref(), Some("docker:daemon-a"));
+    // Nobody releases `docker run`: the next launch ends it, still finds no
+    // container, and only then takes the profile.
     assert!(resume(&session, id, runtime).await.unwrap().is_some());
+    world.docker.release();
 }
 
 /// A cancelled run's container that was seen once is gone when no lookup finds
@@ -2030,9 +2064,20 @@ async fn retired_or_lost_profile_redaction_withholds_new_history() {
         awman::data::fs::agent_profiles::PublicationStatus::RetainedPrevious
     ));
     assert!(before.try_lock(Duration::ZERO).unwrap().is_some());
+    // A run that was lost with its set publishes nothing. Without any
+    // credential this process cannot tell that one changed, so it waits, and
+    // the rest of the profile stays usable.
     let mut profile = start(&session, "lost-redaction", runtime.clone()).await;
-    transcript(&profile, "11111111-1111-4111-8111-111111111111");
-    profile.bind_redaction(RedactionSet::new()).unwrap();
+    let id = NativeSessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+    transcript(&profile, id.as_str());
+    profile
+        .bind_redaction({
+            let set = RedactionSet::new();
+            set.add(SecretString::new("test-secret-lost"));
+            set
+        })
+        .unwrap();
+    profile.observe_native_session(id.clone()).unwrap();
     drop(profile);
     let lease = layout(&session, "lost-redaction")
         .try_lock(Duration::ZERO)
@@ -2052,10 +2097,12 @@ async fn retired_or_lost_profile_redaction_withholds_new_history() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        manifest.history_unavailable.as_deref(),
-        Some("output_incomplete")
-    );
+    assert_eq!(manifest.state, ProfileState::Inactive);
+    assert_eq!(manifest.history_unavailable, None);
+    assert!(manifest.refused.is_empty());
+    assert_eq!(manifest.pending.len(), 1);
+    assert_eq!(manifest.pending[0].native_sessions, [id]);
+    assert!(manifest.native_sessions.is_empty());
     s.finish();
 }
 
@@ -2740,4 +2787,344 @@ fn write_host_in(root: &std::path::Path, rel: &str, text: &str) {
     let path = root.join(rel);
     create_private_dir(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn aw_discovery_validation_and_hook_qualification_are_independent() {
+    use awman::data::fs::path_guard::TrustedBase;
+    use awman::engine::agent::profile_state::resume_manifest;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let s = TestSandbox::new();
+    let spec = first_party("aw").unwrap().profile_state.unwrap();
+    let run = s.tmp().join("run");
+    let state = run.join(".local/state/aw");
+    let id = "0193f3c2-0000-7000-8000-00000000000a";
+    let root = state.join("sessions").join(id);
+    let hooks = root.join("hooks/approvals");
+    create_private_dir(&hooks).unwrap();
+    let record = root.join("session.json");
+    let metadata=include_bytes!("../../fixtures/aw/sessions/state/sessions/0193f3c2-0000-7000-8000-00000000000a/session.json");
+    let native = NativeSessionId::parse(id).unwrap();
+    fs::write(&record, metadata).unwrap();
+    fs::write(hooks.join("always-by-origin"), "not even JSON").unwrap();
+    fs::write(root.join("conversation.jsonl"),include_bytes!("../../fixtures/aw/sessions/state/sessions/0193f3c2-0000-7000-8000-00000000000a/conversation.jsonl")).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("conversation.jsonl"))
+        .unwrap()
+        .set_len(8 * 1024 * 1024)
+        .unwrap();
+    symlink(
+        &root,
+        state.join("sessions/0193f3c2-0000-7000-8000-000000000099"),
+    )
+    .unwrap();
+    assert_eq!(
+        spec.list_sessions(&run).unwrap(),
+        std::slice::from_ref(&native)
+    );
+    fs::remove_file(state.join("sessions/0193f3c2-0000-7000-8000-000000000099")).unwrap();
+    assert_eq!(
+        resume_manifest(&run, &native).unwrap(),
+        std::path::Path::new("/workspace/aw.toml")
+    );
+    let stage = s.tmp().join("stage");
+    create_private_dir(&stage.join("tree")).unwrap();
+    let snapshot = spec
+        .export_qualified(
+            &run,
+            &stage,
+            None,
+            &[("approvals".into(), "gate-ask".into())].into(),
+        )
+        .unwrap();
+    assert_eq!(snapshot.sessions, std::slice::from_ref(&native));
+    let tree = stage.join("tree");
+    let retained = tree.join(".local/state/aw/sessions").join(id);
+    assert!(!retained.join("hooks").exists());
+    create_private_dir(&retained.join("hooks/approvals")).unwrap();
+    fs::write(retained.join("hooks/approvals/always-by-origin"), "[]").unwrap();
+    let dest = s.tmp().join("dest");
+    create_private_dir(&dest).unwrap();
+    assert!(spec.import(&TrustedBase::resolve(&tree), &dest).is_err());
+    let integrity = s.tmp().join("invalid");
+    create_private_dir(&integrity.join("tree")).unwrap();
+    let blob = root.join("blobs").join("f".repeat(64));
+    create_private_dir(blob.parent().unwrap()).unwrap();
+    fs::write(&blob, b"private-token").unwrap();
+    let secrets = awman::engine::auth::redaction::RedactionSet::new();
+    secrets.add(awman::engine::auth::credential::SecretString::new(
+        "private-token",
+    ));
+    let hooks = [("approvals".into(), "gate-ask".into())].into();
+    let redacted = spec
+        .export_qualified(&run, &integrity, Some(&secrets), &hooks)
+        .unwrap();
+    assert_eq!(redacted.sessions, std::slice::from_ref(&native));
+    let retained_blob = integrity
+        .join("tree")
+        .join(blob.strip_prefix(&run).unwrap());
+    assert_eq!(fs::read(retained_blob).unwrap(), b"***");
+    let other = s.tmp().join("other");
+    create_private_dir(&other.join("tree")).unwrap();
+    let unsupported = spec.export(&run, &other).unwrap();
+    assert!(unsupported.sessions.is_empty());
+    assert!(unsupported.refused[id].contains("approvals"));
+    fs::write(&record, vec![b' '; 16385]).unwrap();
+    assert_eq!(
+        spec.list_sessions(&run).unwrap(),
+        std::slice::from_ref(&native)
+    );
+    assert!(resume_manifest(&run, &native).is_err());
+    fs::remove_file(&record).unwrap();
+    symlink(&stage, &record).unwrap();
+    assert!(spec.list_sessions(&run).unwrap().is_empty());
+    assert!(resume_manifest(&run, &native).is_err());
+}
+
+/// Each session of a stopped aw run is judged alone, and nothing but history
+/// is left in the run tree before its profile can persist.
+#[cfg(unix)]
+#[test]
+fn aw_refuses_one_session_and_purges_the_rest_of_a_stopped_run() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let s = TestSandbox::new();
+    let spec = first_party("aw").unwrap().profile_state.unwrap();
+    let run = s.tmp().join("run");
+    let state = run.join(".local/state/aw");
+    let id = |n: u32| format!("0193f3c2-0000-7000-8000-{n:012x}");
+    let record = include_str!("../../fixtures/aw/sessions/state/sessions/0193f3c2-0000-7000-8000-00000000000a/session.json");
+    let dir = |n: u32| state.join("sessions").join(id(n));
+    for n in 1..=9 {
+        create_private_dir(&dir(n).join("hooks/gate")).unwrap();
+        fs::write(
+            dir(n).join("session.json"),
+            record.replace("0193f3c2-0000-7000-8000-00000000000a", &id(n)),
+        )
+        .unwrap();
+        fs::write(dir(n).join("conversation.jsonl"), "{\"version\":1}\n{}\n").unwrap();
+        fs::write(dir(n).join("hooks/gate/always-by-origin"), "[]").unwrap();
+        fs::write(dir(n).join("lock"), "").unwrap();
+    }
+    let outside = s.tmp().join("outside");
+    create_private_dir(&outside).unwrap();
+    fs::write(outside.join("kept"), "host file").unwrap();
+    // 1 and 9 are sound. Each other session has one defect.
+    fs::write(dir(2).join("session.json"), "{}").unwrap();
+    fs::write(dir(3).join("session.json"), vec![b' '; 16385]).unwrap();
+    fs::write(dir(4).join("conversation.jsonl"), "not a header\n").unwrap();
+    fs::write(dir(5).join("hooks/loose"), "").unwrap();
+    create_private_dir(&dir(6).join("hooks/gate/nested")).unwrap();
+    create_private_dir(&dir(7).join("blobs")).unwrap();
+    symlink(
+        outside.join("kept"),
+        dir(7).join("blobs").join("a".repeat(64)),
+    )
+    .unwrap();
+    fs::write(dir(8).join("hooks/gate/deny-list"), "SECRET-VALUE").unwrap();
+    symlink(&outside, state.join("sessions").join(id(10))).unwrap();
+    symlink(&outside, dir(9).join("extra")).unwrap();
+    symlink(&outside, state.join("logs")).unwrap();
+    create_private_dir(&state.join("trust")).unwrap();
+    fs::write(state.join("trust/record.json"), "{}").unwrap();
+
+    let hooks = [("gate".into(), "gate-ask".into())].into();
+    let sound = [1, 9].map(|n| NativeSessionId::parse(&id(n)).unwrap());
+    let check = |stage: &str| {
+        let stage = s.tmp().join(stage);
+        create_private_dir(&stage.join("tree")).unwrap();
+        let snapshot = spec.export_qualified(&run, &stage, None, &hooks).unwrap();
+        assert_eq!(snapshot.sessions, sound);
+        for n in [1, 9] {
+            let kept = stage.join("tree/.local/state/aw/sessions").join(id(n));
+            let mut names: Vec<_> = fs::read_dir(kept)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["conversation.jsonl", "session.json"]);
+        }
+        snapshot.refused
+    };
+    let refused = check("before");
+    assert_eq!(
+        refused.keys().cloned().collect::<Vec<_>>(),
+        (2..=8).map(id).collect::<Vec<_>>()
+    );
+    for n in [5, 6, 8] {
+        assert!(refused[&id(n)].starts_with("aw_hook_state_unqualified"));
+    }
+    assert!(refused[&id(8)].contains("gate/deny-list"));
+    assert!(!format!("{refused:?}").contains("SECRET-VALUE"));
+
+    assert_eq!(spec.purge_excluded(&run, None, &hooks).unwrap(), refused);
+    assert_eq!(fs::read(outside.join("kept")).unwrap(), b"host file");
+    let names = |dir: &std::path::Path| {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&state), ["sessions"]);
+    assert_eq!(names(&state.join("sessions")), [id(1), id(9)]);
+    assert_eq!(names(&dir(9)), ["conversation.jsonl", "session.json"]);
+    // A later pass, for example after a crash, reaches the same result.
+    assert!(spec.purge_excluded(&run, None, &hooks).unwrap().is_empty());
+    assert!(check("after").is_empty());
+
+    // The guest cannot aim the purge at a host directory.
+    fs::remove_dir_all(state.join("sessions")).unwrap();
+    symlink(&outside, state.join("sessions")).unwrap();
+    let _ = spec.purge_excluded(&run, None, &hooks);
+    assert_eq!(fs::read(outside.join("kept")).unwrap(), b"host file");
+}
+
+/// Every `env()` value of a manifest joins the redaction set. Ordinary ones
+/// such as `1` or `default` occur in every record and conversation, and must
+/// neither refuse a session nor rewrite its history. A credential still does.
+#[cfg(unix)]
+#[test]
+fn aw_history_survives_ordinary_env_values() {
+    use awman::engine::auth::{credential::SecretString, redaction::RedactionSet};
+    use std::fs;
+    let s = TestSandbox::new();
+    let spec = first_party("aw").unwrap().profile_state.unwrap();
+    let run = s.tmp().join("run");
+    let id = |n: u32| format!("0193f3c2-0000-7000-8000-{n:012x}");
+    let record = include_str!("../../fixtures/aw/sessions/state/sessions/0193f3c2-0000-7000-8000-00000000000a/session.json");
+    let dir = |n: u32| run.join(".local/state/aw/sessions").join(id(n));
+    let credential = "test-secret-0123456789abcdef";
+    let conversation =
+        "{\"version\":1}\n{\"role\":\"user\",\"n\":1,\"ok\":true,\"text\":\"default mid-value9 \
+                        test-secret-0123456789abcdef\"}\n";
+    for n in 1..=2 {
+        create_private_dir(&dir(n)).unwrap();
+        fs::write(
+            dir(n).join("session.json"),
+            record.replace("0193f3c2-0000-7000-8000-00000000000a", &id(n)),
+        )
+        .unwrap();
+        fs::write(dir(n).join("conversation.jsonl"), conversation).unwrap();
+    }
+    // Session 2's record holds the credential itself.
+    let leaked = fs::read_to_string(dir(2).join("session.json"))
+        .unwrap()
+        .replace(
+            "\"name\":\"workspace\"",
+            &format!("\"name\":\"{credential}\""),
+        );
+    assert!(leaked.contains(credential));
+    fs::write(dir(2).join("session.json"), leaked).unwrap();
+
+    let secrets = RedactionSet::new();
+    // `1`, `true`, `default` and `workspace` all occur in the sound record.
+    for value in [
+        "1",
+        "true",
+        "default",
+        "workspace",
+        "mid-value9",
+        credential,
+    ] {
+        secrets.add(SecretString::new(value));
+    }
+    let hooks = Default::default();
+    let stage = s.tmp().join("stage");
+    create_private_dir(&stage.join("tree")).unwrap();
+    let snapshot = spec
+        .export_qualified(&run, &stage, Some(&secrets), &hooks)
+        .unwrap();
+    assert_eq!(snapshot.sessions, [NativeSessionId::parse(&id(1)).unwrap()]);
+    assert_eq!(
+        snapshot.refused.keys().cloned().collect::<Vec<_>>(),
+        [id(2)]
+    );
+    assert!(!format!("{:?}", snapshot.refused).contains(credential));
+    let kept = stage.join("tree/.local/state/aw/sessions").join(id(1));
+    let json = |path: std::path::PathBuf| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    assert_eq!(
+        json(kept.join("session.json")),
+        json(dir(1).join("session.json"))
+    );
+    // Short values stay; longer ones are masked.
+    assert_eq!(
+        fs::read_to_string(kept.join("conversation.jsonl")).unwrap(),
+        "{\"version\":1}\n{\"role\":\"user\",\"n\":1,\"ok\":true,\"text\":\"default *** ***\"}\n"
+    );
+    assert!(!stage
+        .join("tree/.local/state/aw/sessions")
+        .join(id(2))
+        .exists());
+
+    // The purge of a stopped run judges the same way.
+    let refused = spec.purge_excluded(&run, Some(&secrets), &hooks).unwrap();
+    assert_eq!(refused.keys().cloned().collect::<Vec<_>>(), [id(2)]);
+    assert!(dir(1).join("session.json").exists());
+    assert!(!dir(2).exists());
+}
+
+/// A stopped aw run that cannot be reduced to history is discarded at once,
+/// and the previous generation stays current.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_aw_run_that_cannot_be_reduced_is_not_left_in_a_closing_profile() {
+    use std::fs;
+    let s = TestSandbox::new();
+    let session = session(&s);
+    let runtime = Runtime::new();
+    let def = first_party("aw").unwrap();
+    let agent = AgentName::new("aw").unwrap();
+    let p = enter(
+        &session,
+        &agent,
+        &request("review", None),
+        &AgentRunOptions::default(),
+        &def,
+        runtime.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let outside = s.tmp().join("outside");
+    create_private_dir(&outside).unwrap();
+    fs::write(outside.join("kept"), "host file").unwrap();
+    let run = p.run_state().run_dir;
+    let state = run.join(".local/state/aw");
+    create_private_dir(&state.join("trust")).unwrap();
+    fs::write(state.join("trust/record.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(&outside, state.join("sessions")).unwrap();
+    let m = p
+        .leave(runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    assert_eq!(m.state, ProfileState::Closing);
+    assert!(!run.exists());
+    assert_eq!(fs::read(outside.join("kept")).unwrap(), b"host file");
+    let generation = m.current_generation;
+    let layout = ProfileLayout::new(
+        &DataPaths::from_env(session.env()).unwrap(),
+        &ProfileRepoBinding::from_session(&session).unwrap(),
+        &agent,
+        &SettingsProfileName::parse("review").unwrap(),
+    );
+    let lease = layout.try_lock(Duration::ZERO).unwrap().unwrap();
+    let m = reconcile(
+        &lease,
+        m,
+        ReconcileMode::VerifyOnly,
+        runtime,
+        def.profile_state.as_ref().unwrap(),
+        TurnStateAtExit::Unknown,
+    )
+    .await
+    .unwrap();
+    assert_eq!(m.state, ProfileState::Inactive);
+    assert_eq!(m.current_generation, generation);
 }

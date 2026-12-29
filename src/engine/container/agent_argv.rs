@@ -101,6 +101,9 @@ impl AgentArgv {
         if let Some((_host, container_path, flag)) = &options.system_prompt_file {
             argv.extend([flag.clone(), paths.arg(container_path)?]);
         }
+        if let Some(value) = &options.system_prompt_value {
+            argv.push(value.clone());
+        }
         if let Some((flag, text)) = &options.system_prompt_inline {
             argv.extend([flag.clone(), text.clone()]);
         }

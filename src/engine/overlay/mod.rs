@@ -157,6 +157,9 @@ impl StagedSettings {
 pub struct ResolvedOverlays {
     pub overlays: Vec<OverlaySpec>,
     pub credentials: Vec<StagedCredentialFile>,
+    /// The login files and folders that awman copied or wrote into this
+    /// launch's private settings.
+    pub login_files: Vec<PathBuf>,
     pub settings: Vec<StagedSettings>,
     pub settings_skills: Vec<crate::engine::container::options::SettingsSkillMount>,
     pub skill_warnings: Vec<crate::data::skill_warning::SkillWarning>,
@@ -547,6 +550,7 @@ impl OverlayEngine {
             .map_err(|e| EngineError::Config(format!("lease mount scope: {e}")))?;
         let mut by_key: HashMap<String, OverlaySpec> = HashMap::new();
         let mut staged_credentials = Vec::new();
+        let mut login_files = Vec::new();
         let mut settings = Vec::new();
         let mut settings_keys = std::collections::HashSet::new();
         // (settings mount, skill mount) guest paths, validated below.
@@ -639,7 +643,7 @@ impl OverlayEngine {
                 .container_home
                 .as_deref()
                 .unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME);
-            let (agent_overlays, staged) = if let Some(profile) = profile {
+            let (mut agent_overlays, mut staged) = if let Some(profile) = profile {
                 self.profile_settings_overlays(
                     agent,
                     definition
@@ -648,8 +652,18 @@ impl OverlayEngine {
                     profile,
                     container_home,
                     request.materialize_credentials,
+                    &mut login_files,
                 )?
-            } else if let Some(definition) = definition.as_deref() {
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            if let Some(definition) = definition.as_deref().filter(|def| {
+                profile.is_none()
+                    || def
+                        .profile_state
+                        .as_ref()
+                        .is_some_and(|s| s.fresh_settings())
+            }) {
                 let data_home = crate::data::fs::data_paths::data_home(session.env())?;
                 let policy = match &request.host_copy {
                     Some(policy) => policy.clone(),
@@ -670,15 +684,21 @@ impl OverlayEngine {
                         cancelled: &request.cancelled,
                     },
                 )?;
-                let overlays = staged_settings
+                agent_overlays.extend(staged_settings.iter().map(StagedSettings::overlay));
+                let logins = definition
+                    .host_settings
                     .iter()
-                    .map(StagedSettings::overlay)
-                    .collect();
+                    .flat_map(|spec| &spec.login_paths);
+                for login in logins {
+                    login_files.extend(staged_settings.iter().filter_map(|staged| {
+                        let inside = Path::new(login).strip_prefix(&staged.relative).ok()?;
+                        let path = staged.guard.host_path().join(inside);
+                        path.symlink_metadata().is_ok().then_some(path)
+                    }));
+                }
                 settings = staged_settings;
-                (overlays, credentials)
-            } else {
-                (Vec::new(), Vec::new())
-            };
+                staged.extend(credentials);
+            }
             staged_credentials.extend(staged);
             for spec in agent_overlays {
                 let key = OverlayPathResolver::conflict_key(&spec.host_path);
@@ -821,6 +841,7 @@ impl OverlayEngine {
         Ok(ResolvedOverlays {
             overlays: out,
             credentials: staged_credentials,
+            login_files,
             settings,
             settings_skills,
             skill_warnings,
@@ -841,6 +862,19 @@ impl OverlayEngine {
             return Err(EngineError::Other(
                 "daemon control paths cannot be mounted into an agent".into(),
             ));
+        }
+        // An agent that can write a trust store approves its own setup.
+        let home =
+            crate::data::fs::data_paths::data_home(&self.snapshot()).map_err(EngineError::Data)?;
+        for store in [
+            crate::data::fs::agent_trust::TrustStore::path_for(&home),
+            crate::data::fs::agent_trust::AwManifestTrustStore::path_for(&home),
+        ] {
+            if OverlayPathResolver::canonicalize_lossy(&store).starts_with(&host) {
+                return Err(EngineError::Other(
+                    "awman's approval records cannot be mounted into an agent".into(),
+                ));
+            }
         }
         Ok(())
     }

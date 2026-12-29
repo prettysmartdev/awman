@@ -1,0 +1,25 @@
+#!/bin/sh
+# Mounted at /journey. The journey image runs this as `aw`: it starts the
+# controlled model beside the unmodified aw, inside the same container, and
+# then becomes that aw. aw's arguments are unchanged; NO_COLOR is set here, as
+# a user's shell profile would, so that awman need not forward it.
+set -eu
+export NO_COLOR=1
+aw=/usr/local/bin/aw-released
+case "${1:-}" in
+check | update | --version) exec "$aw" "$@" ;;
+esac
+ready=$(mktemp -u /tmp/journey-ready.XXXXXXXX)
+perl /journey/model.pl 18791 /journey-log "$ready" </dev/null >/dev/null 2>&1 &
+tries=0
+while [ ! -e "$ready" ]; do
+    tries=$((tries + 1))
+    [ "$tries" -le 100 ] || { echo "journey: the model did not start" >&2; exit 97; }
+    sleep 0.1
+done
+# A test may replace the workspace manifest at the last moment: awman has made
+# its last check by now, and aw has not read the manifest yet.
+if [ -e /journey/replace-manifest ]; then
+    cat /journey/replace-manifest > aw.toml
+fi
+exec "$aw" "$@"

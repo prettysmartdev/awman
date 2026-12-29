@@ -18,6 +18,7 @@ pub(crate) mod doctor;
 pub(crate) mod exercise;
 pub(crate) mod fake;
 pub(crate) mod fixtures;
+mod images;
 pub(crate) mod record;
 pub(crate) mod runner;
 

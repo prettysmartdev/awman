@@ -58,6 +58,13 @@ fn check(id: &'static str, name: &str) {
             );
             let plan = plan.unwrap();
             let engines = engines(&world.s, session, runtime.clone());
+            let mut base = AgentRunOptions {
+                workspace_plan: plan.clone(),
+                ..Default::default()
+            };
+            if name == "aw" {
+                crate::command::aw_manifest::seed(&engines.agent_engine, session, &mut base);
+            }
             for mode in [LaunchMode::Stdio, LaunchMode::Acp] {
                 for non_interactive in [false, true] {
                     let context = format!(
@@ -70,6 +77,7 @@ fn check(id: &'static str, name: &str) {
                             non_interactive,
                             launch_mode: mode,
                             initial_prompt: Some("Review this workspace".into()),
+                            aw_manifest: base.aw_manifest.clone(),
                             workspace_plan: plan.clone(),
                             ..Default::default()
                         },
@@ -78,7 +86,7 @@ fn check(id: &'static str, name: &str) {
                     // Explicit supported combinations, independent of the
                     // implementation's capability predicates.
                     let project_supported =
-                        matches!(name, "claude" | "codex" | "copilot" | "antigravity");
+                        matches!(name, "claude" | "codex" | "copilot" | "antigravity" | "aw");
                     let acp_supported = matches!(name, "opencode" | "cline") && workspace == 0;
                     let supported = if mode == LaunchMode::Acp {
                         acp_supported
@@ -140,6 +148,7 @@ macro_rules! agent_case {
         }
     };
 }
+agent_case!(aw_launch_matrix, "aw");
 agent_case!(claude_launch_matrix, "claude");
 agent_case!(codex_launch_matrix, "codex");
 agent_case!(opencode_launch_matrix, "opencode");

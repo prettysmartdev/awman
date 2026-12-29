@@ -21,6 +21,11 @@ pub struct HostSettingsSpec {
     pub excluded_names: Vec<String>,
     /// Additional native skill discovery roots replaced in named projects.
     pub skill_paths: Vec<String>,
+    /// HOME-relative files and folders of the private copy that hold the
+    /// agent's login, whether copied from `paths` or written by awman. Their
+    /// values are hidden in output
+    /// ([`login_values`](crate::engine::auth::redaction::login_values)).
+    pub login_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +98,19 @@ pub(crate) struct SeedRequest<'a> {
 }
 
 impl SeedRequest<'_> {
+    /// Whether any of this root is selected. An aw home that is not the
+    /// active one is never opened, listed or copied.
+    fn selects_root(&self) -> Result<bool, EngineError> {
+        if self.definition.settings_mount == super::SettingsMount::Aw {
+            if let Some(home) = self.home {
+                if super::aw::home::active(home)?.0 != self.relative {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(self.select(Path::new("")) != session_seed::Selection::Skip)
+    }
+
     fn select(&self, path: &Path) -> session_seed::Selection {
         selection(
             self.definition,
@@ -105,7 +123,7 @@ impl SeedRequest<'_> {
 
     /// Selection precedes source opening, including a wholly excluded root.
     pub(crate) fn seed(&self, destination: Option<&Path>) -> Result<bool, EngineError> {
-        if self.select(Path::new("")) == session_seed::Selection::Skip {
+        if !self.selects_root()? {
             return Ok(false);
         }
         session_seed::seed_selected(
@@ -128,7 +146,7 @@ impl SeedRequest<'_> {
     pub(crate) fn selects_any(&self) -> Result<bool, EngineError> {
         #[cfg(not(unix))]
         {
-            if self.select(Path::new("")) == session_seed::Selection::Skip {
+            if !self.selects_root()? {
                 return Ok(false);
             }
             // Preserve the existing absence check on unsupported copy platforms.
@@ -180,7 +198,7 @@ impl SeedRequest<'_> {
             stopped: None,
         };
         let select = |path: &Path| self.select(path);
-        if select(Path::new("")) == session_seed::Selection::Skip {
+        if !self.selects_root()? {
             return Ok(result);
         }
         if self.cancelled.load(Ordering::Relaxed) {
@@ -362,7 +380,7 @@ fn selection(
     }
     if path
         .components()
-        .any(|part| part.as_os_str() == "node_modules" || part.as_os_str() == ".git")
+        .any(|part| crate::data::fs::safe_tree::host_copy_skips(part.as_os_str()))
     {
         return Selection::Skip;
     }

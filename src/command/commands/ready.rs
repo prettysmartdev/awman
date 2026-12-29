@@ -456,6 +456,37 @@ impl Command for ReadyCommand {
             return Err(e);
         }
 
+        if !self.flags.prepare_only && agent.as_str() == "aw" {
+            use crate::command::commands::aw_manifest_trust;
+            let mut run = aw_manifest_trust::base(&self.engines, &session, &agent)?;
+            run.non_interactive = self.flags.non_interactive
+                || self.flags.json
+                || self.headless.is_some()
+                || !self.local_user;
+            if let Err(error) = aw_manifest_trust::check(
+                &self.engines.agent_engine,
+                &session,
+                &agent,
+                &mut run,
+                frontend.as_mut(),
+            )
+            .await
+            {
+                if matches!(
+                    error,
+                    CommandError::Engine(crate::engine::error::EngineError::AwManifest(
+                        crate::engine::agent::aw::Refusal::Missing(_)
+                    ))
+                ) {
+                    frontend.write_message(UserMessage {
+                        level: MessageLevel::Warning,
+                        text: error.to_string(),
+                    });
+                } else {
+                    return Err(error);
+                }
+            }
+        }
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text: format!(
@@ -506,6 +537,7 @@ impl Command for ReadyCommand {
         );
         let options = ReadyEngineOptions {
             agent: agent.clone(),
+            only_agents: Vec::new(),
             refresh: self.flags.refresh.then(|| RefreshAudit {
                 launcher: crate::command::launch::audit::CommandAuditLauncher::shared(
                     self.engines.clone(),

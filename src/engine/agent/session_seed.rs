@@ -38,9 +38,6 @@ pub(crate) struct SeedLimits<'a> {
     pub root: &'a str,
 }
 
-#[cfg(unix)]
-const SKIPPED_NAMES: &[&str] = &["node_modules", ".git"];
-
 /// Most bytes one file of a profile tree may hold.
 #[cfg(unix)]
 const PROFILE_FILE_MAX_BYTES: u64 = 512 * 1024 * 1024;
@@ -58,6 +55,10 @@ pub(crate) enum Selection {
     /// other entry at this name is refused before traversal, so the name can
     /// never select an unexpected subtree.
     File,
+    /// Require a regular file with a tighter format-specific input limit.
+    BoundedFile(u64),
+    /// Copy a regular file through the stable streaming reader.
+    StreamFile,
 }
 
 /// Copy the selected entries of `<home>/<relative>` into `dest` (which must
@@ -391,7 +392,7 @@ fn copy_selected_dir(
         }
         let entry = entry.map_err(|e| EngineError::io(source, e.into()))?;
         let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
-        if name == "." || name == ".." || SKIPPED_NAMES.iter().any(|skip| name == *skip) {
+        if name == "." || name == ".." || safe_tree::host_copy_skips(name) {
             continue;
         }
         let rel = relative.join(name);
@@ -428,8 +429,11 @@ fn copy_selected_dir(
                 }));
             }
             budget.take_entry(&from, &rel)?;
-            let limit = budget.file_limit();
-            if transform.is_none() {
+            let limit = match selection {
+                Selection::BoundedFile(limit) => budget.file_limit().min(limit),
+                _ => budget.file_limit(),
+            };
+            if transform.is_none() || selection == Selection::StreamFile {
                 let copied = match &to {
                     Some(to) => safe_tree::copy_stable_at(
                         dir,
@@ -504,7 +508,10 @@ fn copy_selected_dir(
         if kind != SFlag::S_IFDIR {
             return Err(refused(&from, StableReadError::LinkOrSpecial));
         }
-        if selection == Selection::File {
+        if matches!(
+            selection,
+            Selection::File | Selection::BoundedFile(_) | Selection::StreamFile
+        ) {
             // Refused before opening, so no descendant is ever read.
             return Err(EngineError::Config(format!(
                 "{} must be a regular file, not a directory; remove the directory and retry",

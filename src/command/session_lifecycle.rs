@@ -95,6 +95,7 @@ impl SessionLifecycle {
         let session_id = admitted.session_id.clone();
         let plan = admitted.plan.clone();
         let run = admitted.run.clone();
+        let lease = admitted.lease_epoch;
         let token = api.setup_cancels.register(&session_id);
         let mut registration = SetupRegistration {
             registry: api.setup_cancels.clone(),
@@ -114,6 +115,9 @@ impl SessionLifecycle {
                 if let Err(error) = api.lifecycle().reconcile_setup_cancel(run, &token) {
                     tracing::error!(%error, %session_id, "Failed to read early setup cancellation");
                 }
+            }
+            if let Some(epoch) = lease {
+                api.leases.reconcile_setup(&session_id, epoch, &token);
             }
             // Publishing history may wait on an HTTP reader; cancellation and
             // shutdown must still be able to finish without that reader.

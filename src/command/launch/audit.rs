@@ -78,6 +78,12 @@ impl AuditLauncher for CommandAuditLauncher {
         // credentials and builds, as for every launch.
         let launch_engine =
             agent_engine_for(outcome.policy.workspace_access, &engines.agent_engine);
+        crate::command::commands::aw_manifest_trust::unattended(
+            &launch_engine,
+            session,
+            agent,
+            &mut options,
+        )?;
         let credentials =
             credentials::resolve(engines, &launch_engine, session, agent, &definition).await?;
         let recovery_authority =

@@ -13,11 +13,13 @@ use crate::command::error::CommandError;
 use crate::command::session_create::{
     SessionCreatePlan, SessionCreatePolicy, SessionCreateRequest,
 };
+use crate::command::session_leases::{epoch_field, parse_epoch, SessionLeases};
 use crate::data::api_lifecycle_store::{CommandLifecycleStore, RunRecord};
+use crate::data::command_status::OnRestart;
 use crate::data::error::DataError;
 use crate::data::fs::api_db::{
-    IdempotencyBegin, IdempotencyOwner, IdempotencyResource, IdempotencyScope, LabelOwner,
-    NewSessionRow, RemoteSessionFields, SessionCommandAdmission, SqliteSessionStore,
+    CommandTerms, IdempotencyBegin, IdempotencyOwner, IdempotencyResource, IdempotencyScope,
+    LabelOwner, NewSessionRow, RemoteSessionFields, SessionCommandAdmission, SqliteSessionStore,
 };
 use crate::data::fs::api_labels::Labels;
 use crate::data::fs::api_paths::ApiPaths;
@@ -41,6 +43,11 @@ pub struct SessionSubmission {
 pub struct CommandSubmission {
     pub secrets: Option<Arc<crate::data::secret::CommandSecrets>>,
     pub allow_remote_input: bool,
+    /// What happens to the command if awman stops while it runs. `None` is
+    /// the default of its kind.
+    pub on_restart: Option<OnRestart>,
+    /// The epoch of the owner lease that the sender works under.
+    pub lease_epoch: Option<serde_json::Number>,
     pub interaction: Option<crate::data::config::daemon::Interaction>,
     pub subcommand: String,
     pub args: Vec<String>,
@@ -55,6 +62,8 @@ pub struct AdmittedSession {
     pub session_id: String,
     pub plan: SessionCreatePlan,
     pub run: Option<RunRecord>,
+    /// Of the lease that the session was created with.
+    pub lease_epoch: Option<u64>,
     pub response_body: String,
 }
 
@@ -121,6 +130,15 @@ impl CommandSubmission {
         }
     }
 
+    /// The valid epoch that the sender names, if it names one.
+    fn epoch(&self) -> Result<Option<u64>, AdmissionError> {
+        let epoch = self.lease_epoch.as_ref();
+        epoch
+            .map(|epoch| epoch_field("lease_epoch", epoch))
+            .transpose()
+            .map_err(AdmissionError::CommandValidation)
+    }
+
     pub(crate) fn validate(&self) -> Result<ParsedArgs, AdmissionError> {
         self.validate_for(FrontendKind::WORKER_LOCAL)
     }
@@ -146,6 +164,20 @@ impl CommandSubmission {
             .parse_raw_args_with_profile(&path, &self.args, frontend)
             .map_err(AdmissionError::CommandValidation)?;
         self.validate_inline_work_item(&parsed, &catalogue.canonical_path(&path))?;
+        if self.on_restart == Some(OnRestart::Rerun) {
+            let refused = if parsed.automation_mode().is_some() {
+                Some("on_restart \"rerun\" is not possible with --automation: an automation run is never started again")
+            } else if self.lease_epoch.is_some() {
+                Some("on_restart \"rerun\" is not possible with lease_epoch: the owner of the lease starts a new command")
+            } else {
+                None
+            };
+            if let Some(refused) = refused {
+                return Err(AdmissionError::CommandValidation(
+                    CommandError::InvalidRequest(refused.into()),
+                ));
+            }
+        }
         Ok(parsed)
     }
 
@@ -190,9 +222,27 @@ pub struct ApiAdmission {
     sessions: Arc<SessionManager>,
     workdirs: Vec<PathBuf>,
     workdir_roots: Vec<PathBuf>,
+    leases: Option<Arc<SessionLeases>>,
 }
 
 impl ApiAdmission {
+    /// Without it, no session gets a lease, and a leased one no command.
+    pub fn with_leases(mut self, leases: Arc<SessionLeases>) -> Self {
+        self.leases = Some(leases);
+        self
+    }
+
+    /// Whether the sender may run `command` in the session now. Asked again
+    /// when the command is written, and when a worker claims it.
+    fn permit(&self, session: &str, command: &CommandSubmission) -> Result<(), AdmissionError> {
+        let epoch = command.epoch()?;
+        let permit = match &self.leases {
+            Some(leases) => leases.permit_from(self.may_use_leases(), session, epoch),
+            None => Ok(None),
+        };
+        permit.map(drop).map_err(AdmissionError::CommandAdmission)
+    }
+
     fn validate_profile_owner(
         &self,
         command: &CommandSubmission,
@@ -236,9 +286,12 @@ impl ApiAdmission {
         Ok(())
     }
     /// The request came from the daemon's own user over the local listener.
+    fn may_use_leases(&self) -> bool {
+        self.request_context.may_use_leases()
+    }
+
     fn is_local_owner(&self) -> bool {
-        self.request_context.profile_owner
-            && self.request_context.listener == crate::data::daemon_state::CommandListener::Local
+        self.request_context.is_local_owner()
     }
     fn frontend_kind(&self) -> FrontendKind {
         FrontendKind::Daemon {
@@ -359,6 +412,7 @@ impl ApiAdmission {
             sessions,
             workdirs,
             workdir_roots,
+            leases: None,
         }
     }
 
@@ -405,7 +459,36 @@ impl ApiAdmission {
             let error = CommandError::SnapshotsOwnerOnly;
             return Err(AdmissionError::SessionCreation(error));
         }
+        let lease = match &submission.request.lease {
+            None => None,
+            Some(_) if !self.may_use_leases() => {
+                let error = CommandError::LeaseOwnerOnly;
+                return Err(AdmissionError::SessionCreation(error));
+            }
+            Some(lease) => {
+                let leases = self.leases.clone().ok_or(AdmissionError::FeatureDisabled)?;
+                let terms = leases.check(lease);
+                terms.map_err(AdmissionError::SessionCreation)?;
+                Some((leases, lease))
+            }
+        };
         let command = command.map(|c| self.resolve_interaction(c)).transpose()?;
+        if let Some(command) = &command {
+            command.validate_for(self.frontend_kind())?;
+            if command.lease_epoch.is_some() && !self.may_use_leases() {
+                let error = CommandError::LeaseOwnerOnly;
+                return Err(AdmissionError::CommandAdmission(error));
+            }
+            let session = lease
+                .as_ref()
+                .and_then(|(_, lease)| parse_epoch(&lease.epoch));
+            if command.epoch()? != session {
+                let error = "command.lease_epoch must be session.lease.epoch, and go with it";
+                return Err(AdmissionError::CommandValidation(
+                    CommandError::InvalidRequest(error.into()),
+                ));
+            }
+        }
         let session_id = crate::data::ids::WorkerSessionId::new().to_string();
         let created_at = crate::data::wire::format_timestamp(awman_time::Utc::now());
         let session_dir = self.paths.session_dir(&session_id);
@@ -428,6 +511,14 @@ impl ApiAdmission {
                 .validate(&policy, self.engines.git_engine.as_ref())
         }
         .map_err(AdmissionError::SessionCreation)?;
+        if let Some(snapshots) = &plan.snapshots {
+            let methods = self.engines.git_engine.snapshot_methods();
+            crate::command::daemon_api::worker_snapshots::check_from(methods, snapshots)
+                .map_err(AdmissionError::SessionCreation)?;
+        }
+        // An agent that can't be prepared is refused before anything is cloned.
+        plan.validate_agents(self.engines.git_engine.env())
+            .map_err(AdmissionError::SessionCreation)?;
         // Refuse known repository conflicts before allocating durable state.
         // Remote repository config is unavailable until setup clones it.
         if let Some(authority) = &plan.mount_authority {
@@ -474,6 +565,11 @@ impl ApiAdmission {
         }
 
         let owner = reserve().await?;
+        // Its time runs from here, as the answer says.
+        let lease = lease
+            .map(|(leases, lease)| leases.check(lease).map(|terms| (leases, terms)))
+            .transpose()
+            .map_err(AdmissionError::SessionCreation)?;
         // Create session storage directories (Layer 0).
         if let Err(e) = self.paths.prepare_session_dirs(&session_id) {
             tracing::error!(error = %e, "Failed to create session directory");
@@ -504,6 +600,12 @@ impl ApiAdmission {
                     }
                     if let Some(snapshots) = &plan.snapshots {
                         body["snapshots"] = serde_json::json!(snapshots);
+                    }
+                    if !plan.agents.is_empty() {
+                        body["agents"] = serde_json::json!(plan.agents);
+                    }
+                    if let Some((_, terms)) = &lease {
+                        body["lease"] = serde_json::json!(terms.view());
                     }
                     // The kind only: the response never echoes a credential.
                     if let Some(credential) = &git_credential {
@@ -597,6 +699,23 @@ impl ApiAdmission {
             }
         }
 
+        // After the snapshots, whose first epoch it may only raise.
+        if let Some((leases, terms)) = &lease {
+            if let Err(error) = leases.grant(&session_id, terms) {
+                drop(owner);
+                self.compensate_session(&session_id, journal).await;
+                return Err(error);
+            }
+        }
+
+        if !plan.agents.is_empty() {
+            if let Err(error) = self.store.set_session_agents(&session_id, &plan.agents) {
+                drop(owner);
+                self.compensate_session(&session_id, journal).await;
+                return Err(storage("Failed to record the session's agents", error));
+            }
+        }
+
         if let Err(error) =
             self.store
                 .set_labels(LabelOwner::Session, &session_id, &submission.labels)
@@ -651,6 +770,7 @@ impl ApiAdmission {
                 session_id,
                 plan,
                 run,
+                lease_epoch: lease.map(|(_, terms)| terms.epoch()),
                 response_body,
             },
             owner,
@@ -702,11 +822,17 @@ impl ApiAdmission {
         let submission = self.resolve_interaction(submission)?;
         let parsed = submission.validate_for(self.frontend_kind())?;
         self.validate_profile_owner(&submission, &parsed)?;
-        match self
+        let admission = self
             .store
             .command_admission(session_id)
-            .map_err(|e| storage("Failed to validate session", e))?
-        {
+            .map_err(|e| storage("Failed to validate session", e))?;
+        if !matches!(
+            admission,
+            SessionCommandAdmission::NotFound | SessionCommandAdmission::Closed
+        ) {
+            self.permit(session_id, &submission)?;
+        }
+        match admission {
             SessionCommandAdmission::Accepted => {}
             other => return Err(AdmissionError::Session(other)),
         }
@@ -840,7 +966,7 @@ impl ApiAdmission {
                 .insert(id.clone(), secrets.clone());
         }
 
-        if let Err(e) = self.store.enqueue_command_with_terminal_input(
+        if let Err(e) = self.store.enqueue_command_with_terms(
             command_id,
             session_id,
             &body.subcommand,
@@ -848,11 +974,18 @@ impl ApiAdmission {
             &log_path.to_string_lossy(),
             &body.labels,
             &self.request_context,
-            body.allow_remote_input,
+            CommandTerms {
+                allow_remote_input: body.allow_remote_input,
+                on_restart: body.on_restart,
+                lease_epoch: body.epoch()?,
+            },
         ) {
             inline_store.discard(session_id, command_id);
             self.engines.ephemeral_secrets.remove(&id);
             let _ = self.lifecycle_store.remove_secret_names(&id);
+            if let DataError::SessionLease(refusal) = e {
+                return Err(AdmissionError::CommandAdmission(refusal.into()));
+            }
             tracing::error!(error = %e, "Failed to enqueue command");
             return Err(storage("Failed to enqueue command", e));
         }
@@ -1206,6 +1339,11 @@ impl IdempotentRun {
     /// replayable.
     pub fn finish(self, result: IdempotentResult<'_>) {
         match result {
+            // That passes, or the owner of a lease can put it right, and then
+            // the same request has to work.
+            IdempotentResult::Final { body, .. } if refused_for_now(body) => {
+                self.finish(IdempotentResult::ServerError)
+            }
             IdempotentResult::ServerError => {
                 if let Err(error) = self.journal.release() {
                     tracing::error!(%error, "Failed to release idempotency reservation");
@@ -1222,6 +1360,15 @@ impl IdempotentRun {
             },
         }
     }
+}
+
+fn refused_for_now(body: &str) -> bool {
+    let body: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let code = body.as_ref().and_then(|body| body.get("code")?.as_str());
+    matches!(
+        code,
+        Some("lease_required" | "lease_lost" | "session_cleanup_pending")
+    )
 }
 
 fn admission_body(

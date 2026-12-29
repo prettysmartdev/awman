@@ -141,10 +141,20 @@ impl AgentRuntimeEngine for InertRuntime {
     fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
         Ok(vec![])
     }
+    fn list_all_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
+    fn list_all_with_label(&self, _: &str, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
     fn stats(&self, _: &AgentHandle) -> Result<AgentStats, EngineError> {
         panic!("prerequisite checkpoints must not read stats")
     }
-    fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+    fn stop(
+        &self,
+        _: &AgentHandle,
+        _: &awman::engine::agent_runtime::StopRequest,
+    ) -> Result<awman::engine::agent_runtime::StopOutcome, EngineError> {
         panic!("prerequisite checkpoints must not stop an agent")
     }
     fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
@@ -203,7 +213,7 @@ fn parent_checkout(sandbox: &TestSandbox) -> PathBuf {
     std::fs::canonicalize(repo.path()).unwrap()
 }
 
-fn task(name: &str, root: &Path, mount_scope: MountScope) -> Task {
+pub(crate) fn task(name: &str, root: &Path, mount_scope: MountScope) -> Task {
     let now = awman_time::Utc::now();
     Task {
         id: TaskId::new(),

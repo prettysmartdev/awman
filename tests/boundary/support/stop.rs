@@ -11,6 +11,7 @@ use awman::data::session::AgentHandle;
 use awman::engine::agent_runtime::session::{self, SessionFrontend};
 use awman::engine::agent_runtime::{
     AgentExecution, AgentFrontend, AgentIo, AgentProgress, AgentRuntimeEngine, AgentStatus,
+    StopOutcome, StopRequest,
 };
 use awman::engine::container::options::{
     ContainerName, Entrypoint, ImageRef, ResolvedContainerOptions,
@@ -74,6 +75,8 @@ enum End {
     Cancel,
     /// Another caller stops it, as `agents kill` does.
     Kill,
+    /// Another caller stops it without a grace period.
+    KillAtOnce,
 }
 
 /// Run `script` as an agent, end it once its trap is installed, and return
@@ -113,23 +116,27 @@ async fn run_and_stop(proof: &Proof<'_>, label: &str, script: &str, end: End) ->
             seen.extend(output.recv().await.expect("the agent exited early"));
         }
         *started.lock().unwrap() = Some(Instant::now());
-        if matches!(end, End::Kill) {
+        if !matches!(end, End::Cancel) {
             let _ = ready.send(());
             std::future::pending::<()>().await;
         }
     };
-    // `agents kill`: stop then remove, from outside the session.
+    // `agents kill`: a stop from outside the session.
     let kill = tokio::spawn(async move {
         if is_ready.await.is_err() {
             return;
         }
         let handle = handle.lock().unwrap().clone().unwrap();
-        let removed = tokio::task::spawn_blocking(move || {
-            session::stop_and_remove_agent(runtime.as_ref(), &handle)
+        let stop = tokio::task::spawn_blocking(move || {
+            let request = match end {
+                End::KillAtOnce => StopRequest::kill(Duration::from_secs(10)),
+                _ => StopRequest::graceful(),
+            };
+            runtime.stop(&handle, &request)
         })
         .await
         .unwrap();
-        assert!(removed.unwrap(), "stopped but not removed");
+        assert_eq!(stop.unwrap(), StopOutcome::Gone);
     });
     let outcome = session::run(
         instance,
@@ -145,14 +152,16 @@ async fn run_and_stop(proof: &Proof<'_>, label: &str, script: &str, end: End) ->
     assert_eq!(frontend.stop_failed, Vec::<String>::new(), "{label}");
     assert_eq!(outcome.cancelled, matches!(end, End::Cancel), "{label}");
     let handle = frontend.handle.lock().unwrap().clone().unwrap();
-    let mut left = proof.runtime.list_running_all().unwrap();
-    left.extend(proof.runtime.list_stopped().unwrap());
-    assert!(
-        !left.iter().any(|agent| agent.name == name),
-        "{label}: the container is still listed"
-    );
+    let left = proof.runtime.list_all_with_name_prefix(&name).unwrap();
+    assert!(left.is_empty(), "{label}: the container is still listed");
     // Stopping what is already gone succeeds.
-    proof.runtime.stop(&handle).unwrap();
+    for request in [
+        StopRequest::graceful(),
+        StopRequest::kill(Duration::from_secs(10)),
+    ] {
+        let stop = proof.runtime.stop(&handle, &request).unwrap();
+        assert_eq!(stop, StopOutcome::Gone, "{label}");
+    }
     took
 }
 
@@ -173,5 +182,11 @@ pub async fn prove(proof: &Proof<'_>) {
     assert!(
         took >= grace - Duration::from_secs(1) && took < limit,
         "killing an agent that ignores SIGTERM took {took:?}"
+    );
+
+    let took = run_and_stop(proof, "ignores-grace", IGNORES_SIGTERM, End::KillAtOnce).await;
+    assert!(
+        took < grace - Duration::from_secs(1),
+        "killing an agent without a grace period took {took:?}"
     );
 }

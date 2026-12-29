@@ -42,17 +42,32 @@ impl ReadyEngine {
         self.summary.agent_credentials = credentials;
     }
 
+    /// The agents to look at beside the selected one: the listed ones, or
+    /// without a list every agent with a Dockerfile in the setup root.
+    fn agents_to_check(&self, setup_root: &std::path::Path) -> Vec<String> {
+        if !self.options.only_agents.is_empty() {
+            let listed = self.options.only_agents.iter();
+            return listed.map(|agent| agent.as_str().to_string()).collect();
+        }
+        crate::data::repo_dockerfile_paths::RepoDockerfilePaths::new(setup_root)
+            .discover_agent_dockerfiles()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// Whether every agent that this run prepares was asked for, so that a
+    /// failed image of any of them makes the run fail.
+    fn requires_every_agent(&self) -> bool {
+        self.options.image_policy.forces_build() || !self.options.only_agents.is_empty()
+    }
+
     async fn check_local_agents(
         &mut self,
         frontend: &mut dyn ReadyFrontend,
     ) -> Result<(), EngineError> {
-        let mut agents: Vec<String> = crate::data::repo_dockerfile_paths::RepoDockerfilePaths::new(
-            crate::engine::image_prep::image_setup_root(&self.session).path(),
-        )
-        .discover_agent_dockerfiles()
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
+        let mut agents =
+            self.agents_to_check(crate::engine::image_prep::image_setup_root(&self.session).path());
         agents.push(self.options.agent.as_str().to_string());
         agents.sort();
         agents.dedup();
@@ -106,8 +121,16 @@ impl ReadyEngine {
                     )
                     .await
                     .unwrap_or(LocalAgentPingResult::TimedOut);
+                    let isolated = def.ping_environment
+                        == crate::engine::agent::definition::PingEnvironment::AwHostSetup;
                     let status = match &result {
                         LocalAgentPingResult::Ok { .. } => StepStatus::Done,
+                        LocalAgentPingResult::Error if isolated => StepStatus::Failed(
+                            "aw: error (run aw on this machine to see why)".into(),
+                        ),
+                        LocalAgentPingResult::CouldNotRun if isolated => StepStatus::Warn(
+                            "aw: host check unavailable (could not validate host setup)".into(),
+                        ),
                         LocalAgentPingResult::Error => {
                             StepStatus::Failed(format!("{agent_name}: error (check auth)"))
                         }
@@ -201,7 +224,6 @@ impl ReadyEngine {
         &mut self,
         frontend: &mut dyn ReadyFrontend,
     ) -> Result<ReadyPhase, EngineError> {
-        use crate::data::repo_dockerfile_paths::RepoDockerfilePaths;
         use crate::data::templates;
 
         self.check_cancelled()?;
@@ -386,8 +408,7 @@ impl ReadyEngine {
                 ReadyPhase::CheckingNonDefaultAgents
             }
             ReadyPhase::CheckingNonDefaultAgents => {
-                let paths = RepoDockerfilePaths::new(&git_root);
-                let all_agents = paths.discover_agent_dockerfiles();
+                let all_agents = self.agents_to_check(&git_root);
                 let default_agent = self.options.agent.as_str().to_string();
 
                 let mut missing_agents: Vec<String> = Vec::new();
@@ -395,7 +416,7 @@ impl ReadyEngine {
                 let imports = self.imports_images();
                 let mut all_ok = true;
                 let mut count = 0usize;
-                for (agent_name, _agent_path) in &all_agents {
+                for agent_name in &all_agents {
                     if *agent_name == default_agent {
                         continue;
                     }
@@ -465,9 +486,10 @@ impl ReadyEngine {
                     }
                 }
 
-                if self.options.image_policy.forces_build() {
-                    // `--build` requested every discovered image, so a
-                    // failed or unfinished one is a required failure.
+                if self.requires_every_agent() {
+                    // `--build` requested every discovered image, and a list
+                    // of agents every listed one, so a failed or unfinished
+                    // one is a required failure.
                     for result in &mut self.summary.image_results {
                         if result.agent != default_agent {
                             result.optional = false;
@@ -641,17 +663,32 @@ impl ReadyEngine {
     /// ready; a probe that could not run is a warning, never `Done`. Agents
     /// without a major requirement keep the plain `Done`.
     pub(super) async fn verify_agent_cli(&mut self, frontend: &mut dyn ReadyFrontend, tag: &str) {
-        use crate::data::message::{MessageLevel, UserMessage};
-        use crate::engine::container::agent_version::{mismatch_message, CliVersionStatus};
         if self.summary.agent_image != StepStatus::Done {
             return;
         }
-        let Some(def) = self.definition.as_ref() else {
+        let Some(def) = self.definition.clone() else {
             return;
         };
-        let Some(requirement) = def.cli_version.clone() else {
+        let Some(status) = self.probe_agent_cli(&def, frontend, tag).await else {
             return;
         };
+        if let StepStatus::Failed(message) = &status {
+            self.image_error = Some(Arc::new(EngineError::Config(message.clone())));
+        }
+        self.summary.agent_image = status.clone();
+        frontend.report_step_status(&ReadyStep::BuildAgentImage.into(), status);
+    }
+
+    /// The CLI inside `def`'s image: `None` when it has no major requirement.
+    async fn probe_agent_cli(
+        &self,
+        def: &crate::engine::agent::ResolvedAgent,
+        frontend: &mut dyn ReadyFrontend,
+        tag: &str,
+    ) -> Option<StepStatus> {
+        use crate::data::message::{MessageLevel, UserMessage};
+        use crate::engine::container::agent_version::{mismatch_message, CliVersionStatus};
+        let requirement = def.cli_version.clone()?;
         let display = def.display_name.clone();
         let agent = def.name.clone();
         let (runtime, probe_tag, pin) =
@@ -672,9 +709,7 @@ impl ReadyEngine {
                 StepStatus::Done
             }
             CliVersionStatus::Mismatch { found, expected } => {
-                let message = mismatch_message(&display, &agent, tag, &found, &expected);
-                self.image_error = Some(Arc::new(EngineError::Config(message.clone())));
-                StepStatus::Failed(message)
+                StepStatus::Failed(mismatch_message(&display, &agent, tag, &found, &expected))
             }
             CliVersionStatus::Unknown { reason } => StepStatus::Warn(format!(
                 "could not verify the {} version inside {tag}: {reason}",
@@ -687,8 +722,43 @@ impl ReadyEngine {
                 text: text.clone(),
             });
         }
-        self.summary.agent_image = status.clone();
-        frontend.report_step_status(&ReadyStep::BuildAgentImage.into(), status);
+        Some(status)
+    }
+
+    /// Every listed agent must have an image that runs the right CLI. A pass
+    /// can end in a warning without one (a source that names only another
+    /// agent's image), and the ready phases look inside the selected agent's
+    /// image only.
+    async fn require_listed_agents(
+        &mut self,
+        status: &SetupImageStatus,
+        frontend: &mut dyn ReadyFrontend,
+    ) {
+        for (agent, outcome) in &status.agents {
+            let AgentImageOutcome::Prepared(prepared) = outcome else {
+                continue;
+            };
+            let tag = self.preparer.agent_tag(agent);
+            if let StepStatus::Warn(reason) = prepared {
+                if !matches!(self.preparer.installed(&tag).await, Ok(true)) {
+                    self.record_requested_image_failure(agent, reason.clone());
+                    continue;
+                }
+            }
+            if agent == self.options.agent.as_str() {
+                continue;
+            }
+            let definition = AgentName::new(agent)
+                .map_err(EngineError::from)
+                .and_then(|name| self.agent_engine.resolve_definition(&self.session, &name));
+            let probed = match definition {
+                Ok(definition) => self.probe_agent_cli(&definition, frontend, &tag).await,
+                Err(error) => Some(StepStatus::Failed(error.to_string())),
+            };
+            if let Some(StepStatus::Failed(message)) = probed {
+                self.record_requested_image_failure(agent, message);
+            }
+        }
     }
 
     /// The image phase: the base and the selected agent's image, and with
@@ -701,7 +771,9 @@ impl ReadyEngine {
         frontend: &mut dyn ReadyFrontend,
     ) {
         let policy = self.options.image_policy;
-        let scope = if policy.forces_build() {
+        let scope = if !self.options.only_agents.is_empty() {
+            SetupImageScope::Named(self.options.only_agents.clone())
+        } else if policy.forces_build() {
             SetupImageScope::All
         } else {
             SetupImageScope::Selected
@@ -714,7 +786,10 @@ impl ReadyEngine {
             .iter()
             .map(|(agent, _)| agent.clone())
             .collect();
-        if !policy.forces_build() {
+        if !self.options.only_agents.is_empty() {
+            self.require_listed_agents(&status, frontend).await;
+        }
+        if !self.requires_every_agent() {
             return;
         }
         for (agent, outcome) in status.agents {

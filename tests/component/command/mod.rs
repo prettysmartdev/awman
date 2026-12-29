@@ -5,6 +5,8 @@ mod agent_permissions;
 mod agent_version_policy;
 mod automation_admission;
 mod automation_observers;
+mod aw_journeys;
+pub(crate) mod aw_manifest;
 mod builtin;
 pub mod catalogue;
 mod clean;
@@ -37,7 +39,7 @@ mod workflow_context;
 mod worktree_naming;
 
 mod native_resume;
-mod settings_profiles;
+pub(crate) mod settings_profiles;
 mod skill_overlays;
 
 mod credential_rotation;

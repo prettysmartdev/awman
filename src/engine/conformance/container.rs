@@ -205,6 +205,7 @@ fn launch<'a>(
     static NO_LITERALS: std::sync::LazyLock<HashMap<String, String>> =
         std::sync::LazyLock::new(HashMap::new);
     BackgroundLaunchRequest {
+        host_access: false,
         private_git: None,
         labels,
         secret_env: secrets,

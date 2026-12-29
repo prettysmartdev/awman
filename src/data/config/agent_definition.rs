@@ -28,6 +28,7 @@ pub const FIRST_PARTY_AGENT_NAMES: &[&str] = &[
     "copilot",
     "cline",
     "antigravity",
+    "aw",
 ];
 
 /// A name that used to be built in, with migration guidance shown only when

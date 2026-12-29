@@ -216,6 +216,7 @@ impl PartialEq for MountGuard {
 /// variant and a single branch in `ResolvedContainerOptions::ingest`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContainerOption {
+    AwVerification(Arc<crate::engine::agent::aw::Verification>),
     AgentIdentity {
         agent: String,
         model: Option<String>,
@@ -319,6 +320,10 @@ pub enum ContainerOption {
     /// A refreshable credential already planted in a staged settings overlay.
     /// It carries paths and an opaque fingerprint only — never secret bytes.
     RefreshableCredential(RefreshableCredentialDelivery),
+    /// A login file or folder that awman copied or wrote into this launch's
+    /// private settings. The path only; its values are read at launch and
+    /// hidden in output.
+    LoginFile(PathBuf),
     /// Who registers the leases for this launch's refreshable credentials
     /// (F-38). Absent means leases are disabled — see
     /// [`ResolvedContainerOptions::lease_factory`].
@@ -377,6 +382,8 @@ pub enum ContainerOption {
         flag: String,
         text: String,
     },
+    /// A complete, single-element system instruction.
+    SystemPromptValue(String),
     /// Extra workspace dir for the agent (e.g. `--add-dir <container_path>`).
     AgentAddDir {
         flag: String,
@@ -395,6 +402,11 @@ pub enum ContainerOption {
     /// `EffectiveConfig`. Only the builtin backend reads them, and it refuses
     /// to launch without them; every other backend ignores them.
     BuiltinLaunch(BuiltinLaunchSettings),
+    /// Make `host.awman.internal` resolve to the host, because
+    /// `network.hostPorts` lists a port. Docker adds a host entry. Builtin
+    /// answers the name itself, from its network settings. Apple Containers
+    /// cannot add an entry and ignores this.
+    HostAccess,
 }
 
 /// Injection-time dedup: drop any entry from `agent_credentials` whose
@@ -577,11 +589,15 @@ fn covered_credential_services(
 /// Credential names only, allowing native Docker reattach to recover the
 /// same output protection from the container environment without persisting values.
 pub(crate) const OUTPUT_SECRET_ENV_LABEL: &str = "awman.output-secret-env";
+/// The host paths of the launch's login files, as a JSON array, for the same
+/// purpose: reattach reads the values from the files.
+pub(crate) const OUTPUT_SECRET_FILES_LABEL: &str = "awman.output-secret-files";
 
 /// Resolved option bag — all options merged into a single struct that the
 /// backend consumes. Conflicting options are detected here.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedContainerOptions {
+    pub aw_verification: Option<Arc<crate::engine::agent::aw::Verification>>,
     pub project_workspace: Option<crate::data::project::ProjectLaunchView>,
     /// From `ContainerOption::WorkspaceExclusions`; the sole runtime input
     /// for workspace exclusions. Empty (the default) changes nothing.
@@ -608,6 +624,8 @@ pub struct ResolvedContainerOptions {
     /// Apple accepts bare tmpfs destinations; Docker accepts mount options.
     /// Set by the Apple backend before handing options to the shared launcher.
     pub tmpfs_bare_paths: bool,
+    /// From `ContainerOption::HostAccess`; only Docker acts on it.
+    pub host_access: bool,
     pub env_passthrough: Vec<EnvVar>,
     /// Values selected for this execution; opaque, never serialized or placed in argv.
     pub resolved_env_grants: Option<Vec<(String, crate::engine::auth::credential::SecretString)>>,
@@ -646,6 +664,8 @@ pub struct ResolvedContainerOptions {
     pub agent_credentials: Vec<(String, String)>,
     /// File-delivered credentials that the refresh monitor will later lease.
     pub refreshable_credentials: Vec<RefreshableCredentialDelivery>,
+    /// From `ContainerOption::LoginFile`.
+    pub login_files: Vec<PathBuf>,
     /// Who hands out the leases for `refreshable_credentials`, carried
     /// explicitly rather than reached through a process-global (F-38).
     ///
@@ -672,6 +692,7 @@ pub struct ResolvedContainerOptions {
     pub remove_on_exit: bool,
     pub system_prompt_file: Option<(PathBuf, PathBuf, String)>,
     pub system_prompt_env_file: Option<(String, PathBuf, PathBuf)>,
+    pub system_prompt_value: Option<String>,
     pub system_prompt_inline: Option<(String, String)>,
     /// Keeps temporary mounts (prompt files and private directories) on disk.
     /// Each backend moves these into its execution at spawn.
@@ -1247,6 +1268,10 @@ impl ResolvedContainerOptions {
                     && !git_pair
                     && !exclusion_pair
                     && !self
+                        .aw_verification
+                        .as_ref()
+                        .is_some_and(|guard| guard.allows(a, b))
+                    && !self
                         .settings_skill_mounts
                         .iter()
                         .any(|pair| pair.allows(a, b))
@@ -1449,6 +1474,7 @@ impl ResolvedContainerOptions {
             ContainerOption::GitAliasBoundary { checkout, roots } => {
                 self.git_alias_boundaries.push((checkout, roots))
             }
+            ContainerOption::AwVerification(check) => self.aw_verification = Some(check),
             ContainerOption::MountSourceGuard(guard) => {
                 if self.mount_guard.replace(guard).is_some() {
                     return Err(ResolveError::Conflict(
@@ -1537,6 +1563,7 @@ impl ResolvedContainerOptions {
             ContainerOption::RefreshableCredential(credential) => {
                 self.refreshable_credentials.push(credential);
             }
+            ContainerOption::LoginFile(path) => self.login_files.push(path),
             ContainerOption::CredentialLeaseFactory(factory) => {
                 self.lease_factory = Some(factory);
             }
@@ -1553,6 +1580,7 @@ impl ResolvedContainerOptions {
             ContainerOption::KeepContainer => self.remove_on_exit = false,
             ContainerOption::StartupGrace(v) => self.startup_grace = Some(v),
             ContainerOption::FullTranscript => self.full_transcript = true,
+            ContainerOption::HostAccess => self.host_access = true,
             ContainerOption::BuiltinLaunch(v) => self.builtin_launch = Some(Box::new(v)),
             ContainerOption::SystemPromptFile {
                 host_path,
@@ -1572,6 +1600,7 @@ impl ResolvedContainerOptions {
                 self.prompt_files.push(guard);
                 self.system_prompt_env_file = Some((env_var, host_path, container_path));
             }
+            ContainerOption::SystemPromptValue(value) => self.system_prompt_value = Some(value),
             ContainerOption::SystemPromptInline { flag, text } => {
                 self.system_prompt_inline = Some((flag, text));
             }
@@ -1636,6 +1665,17 @@ impl ResolvedContainerOptions {
         for (_, value) in &self.agent_credentials {
             self.output_redaction
                 .add(crate::engine::auth::credential::SecretString::new(value));
+        }
+        self.labels
+            .retain(|(key, _)| key != OUTPUT_SECRET_FILES_LABEL);
+        if !self.login_files.is_empty() {
+            for path in &self.login_files {
+                for value in crate::engine::auth::redaction::login_values_at(path) {
+                    self.output_redaction.add(value);
+                }
+            }
+            let paths = serde_json::to_string(&self.login_files).expect("paths serialize");
+            self.labels.push((OUTPUT_SECRET_FILES_LABEL.into(), paths));
         }
     }
 

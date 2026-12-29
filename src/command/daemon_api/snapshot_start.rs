@@ -12,7 +12,8 @@ use crate::data::workspace_snapshot::{
 };
 use crate::engine::error::EngineError;
 use crate::engine::git::remote_push::RemotePushGit;
-use crate::engine::git::snapshot::{GitRefs, SnapshotMethod};
+use crate::engine::git::snapshot::SnapshotMethod;
+use crate::engine::git::snapshot_methods::SnapshotStore;
 use crate::engine::git::transport::TransportGuard;
 
 /// Runs in a fresh clone with the session's branch checked out, before any
@@ -23,7 +24,7 @@ pub struct SnapshotStart {
     pub clone: PathBuf,
     pub branch: Option<String>,
     pub snapshots: SessionSnapshots,
-    pub method: GitRefs,
+    pub method: SnapshotStore,
 }
 
 /// What the session starts with.
@@ -47,10 +48,11 @@ impl SnapshotStart {
         let from: SnapshotId = from
             .parse()
             .map_err(|_| CommandError::SnapshotNotFound { id: from.into() })?;
-        let mut git = self.method.engine.isolate_remote_push_guarded(
+        let git_refs = &self.method.git;
+        let mut git = git_refs.engine.isolate_remote_push_guarded(
             &self.clone,
-            &self.method.url,
-            self.method.transport.clone(),
+            &git_refs.url,
+            git_refs.transport.clone(),
             guard.clone(),
         )?;
         self.method.fetch(&from, &git, sink, guard)?;
@@ -125,7 +127,7 @@ impl SnapshotStart {
                 missing |= git.resolve_commit(id.commit(), guard)?.is_none();
             }
             if missing {
-                let now = self.method.fetch_branch(branch, git, guard)?;
+                let now = self.method.git.fetch_branch(branch, git, guard)?;
                 checked_out = now == tip;
                 tip = now;
             }

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use crate::command::daemon_api::worker_snapshots::validate_snapshots;
 use crate::command::error::CommandError;
 use crate::data::mount_authority::MountAuthority;
-use crate::data::session::{GitRootResolver, SessionKind};
+use crate::data::session::{AgentName, GitRootResolver, SessionKind};
 use crate::data::workspace_snapshot::SessionSnapshots;
 
 /// URL schemes accepted for `remote` session repository URLs. Bare paths and
@@ -65,6 +65,11 @@ pub struct SessionCreateRequest {
     pub project: Option<crate::data::project::ProjectLaunchRef>,
     /// Remote only. Lets the session's workspace be kept as snapshots.
     pub snapshots: Option<SessionSnapshots>,
+    /// The agents whose images setup prepares, in place of the default
+    /// agent's. Absent means the default agent.
+    pub agents: Option<Vec<String>>,
+    /// The owner lease that the session is created with.
+    pub lease: Option<crate::command::session_leases::LeaseRequest>,
 }
 
 /// The security policy a [`SessionCreateRequest`] is validated against. Carries
@@ -370,6 +375,8 @@ pub struct SessionCreatePlan {
     pub project: Option<Box<ProjectAdmission>>,
     /// The key and the snapshot to start from; `None` for local.
     pub snapshots: Option<SessionSnapshots>,
+    /// The agents whose images setup prepares. Empty: the default agent.
+    pub agents: Vec<AgentName>,
 }
 
 /// A project session admitted by policy: pinned once at admission; every
@@ -381,6 +388,37 @@ pub struct ProjectAdmission {
 }
 
 impl SessionCreatePlan {
+    /// Refuse, before setup starts, an agent that this session could never
+    /// prepare. A local or project session's definitions are all here. A
+    /// remote repository may bring its own, so there only a name that no
+    /// definition can have is refused; setup resolves the rest in the clone.
+    pub fn validate_agents(
+        &self,
+        env: &crate::data::config::env::EnvSnapshot,
+    ) -> Result<(), CommandError> {
+        use crate::engine::agent::AgentRegistry;
+        use crate::engine::error::EngineError;
+        let root = match (&self.project, &self.mount_authority) {
+            (Some(project), _) => Some(project.pin.setup_root.path()),
+            (None, authority) => authority.as_ref().map(MountAuthority::root),
+        };
+        for agent in &self.agents {
+            let resolved = AgentRegistry::resolve(env, agent, root).map(drop);
+            match resolved {
+                Err(_)
+                    if self.kind == SessionKind::Remote
+                        && AgentRegistry::may_be_defined(agent.as_str()) => {}
+                Err(error @ EngineError::UnknownAgent { .. }) => {
+                    return Err(CommandError::SessionAgentUnknown {
+                        message: error.to_string(),
+                    })
+                }
+                other => other?,
+            }
+        }
+        Ok(())
+    }
+
     /// A bare tag and branch have the same spelling. Check advertised namespaces
     /// before accepting tag-only merge targets; missing names still fail setup.
     pub async fn validate_merge_ref_kinds(
@@ -468,6 +506,29 @@ pub fn validate_repo_url(
 }
 
 impl SessionCreateRequest {
+    /// The agents to prepare: each a well-formed name, given once. Leaving
+    /// the field out selects the default agent; an empty list says nothing.
+    fn plan_agents(&self) -> Result<Vec<AgentName>, CommandError> {
+        let Some(names) = &self.agents else {
+            return Ok(Vec::new());
+        };
+        let invalid = |reason: String| CommandError::SessionAgentsInvalid { reason };
+        if names.is_empty() {
+            return Err(invalid(
+                "the list is empty; leave the field out to prepare the default agent".into(),
+            ));
+        }
+        let mut agents: Vec<AgentName> = Vec::with_capacity(names.len());
+        for name in names {
+            let agent = AgentName::new(name).map_err(|error| invalid(error.to_string()))?;
+            if agents.contains(&agent) {
+                return Err(invalid(format!("'{agent}' is listed twice")));
+            }
+            agents.push(agent);
+        }
+        Ok(agents)
+    }
+
     /// Validate this request against `policy`, returning a resolved plan or a
     /// typed [`CommandError`].
     ///
@@ -508,6 +569,8 @@ impl SessionCreateRequest {
         let kind: SessionKind = raw.parse().map_err(|_| CommandError::SessionInvalidType {
             got: raw.to_string(),
         })?;
+
+        let agents = self.plan_agents()?;
 
         match kind {
             SessionKind::Local => {
@@ -565,6 +628,7 @@ impl SessionCreateRequest {
                     mount_authority: Some(mount_authority),
                     project: None,
                     snapshots: None,
+                    agents,
                 })
             }
             SessionKind::Remote => {
@@ -654,6 +718,7 @@ impl SessionCreateRequest {
                     mount_authority: None,
                     project: None,
                     snapshots: self.snapshots.clone(),
+                    agents,
                 })
             }
         }
@@ -858,6 +923,7 @@ impl SessionCreateRequest {
             push: false,
             mount_authority: Some(primary.authority.clone()),
             project: Some(Box::new(ProjectAdmission { pin, record })),
+            agents: self.plan_agents()?,
             snapshots: None,
         })
     }

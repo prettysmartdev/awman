@@ -526,11 +526,14 @@ impl Workflow {
 
     /// Whether any agent of the run uses a settings profile: the command's
     /// `default`, or a step's own.
-    pub fn uses_settings_profiles(
+    pub fn settings_profiles(
         &self,
         default: Option<&crate::data::settings_profile::SettingsProfileName>,
-    ) -> bool {
-        default.is_some() || self.steps.iter().any(|s| s.settings_profile.is_some())
+    ) -> Vec<crate::data::settings_profile::SettingsProfileName> {
+        let steps = self.steps.iter();
+        let mut names: Vec<_> = steps.filter_map(|s| s.settings_profile.clone()).collect();
+        names.extend(default.cloned());
+        names
     }
 
     /// Every `on_failure` remediation of a setup or teardown entry, with the

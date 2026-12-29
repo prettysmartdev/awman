@@ -111,10 +111,20 @@ impl AgentRuntimeEngine for ForbiddenRuntime {
     fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
         panic!("runtime must not be reached")
     }
+    fn list_all_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        panic!("runtime must not be reached")
+    }
+    fn list_all_with_label(&self, _: &str, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        panic!("runtime must not be reached")
+    }
     fn stats(&self, _: &AgentHandle) -> Result<AgentStats, EngineError> {
         panic!("runtime must not be reached")
     }
-    fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+    fn stop(
+        &self,
+        _: &AgentHandle,
+        _: &awman::engine::agent_runtime::StopRequest,
+    ) -> Result<awman::engine::agent_runtime::StopOutcome, EngineError> {
         panic!("runtime must not be reached")
     }
     fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
@@ -215,4 +225,94 @@ async fn runtime_refusal_precedes_task_allocation_and_every_runtime_call() {
     drop(gateway);
     drop(store);
     sandbox.finish();
+}
+
+/// Squad cannot use aw, as leader or in the pool of a generated workflow. The
+/// refusal comes before any image work, container or host agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn aw_as_leader_or_in_the_pool_is_refused_before_any_image_or_container() {
+    use awman::command::commands::squad::evaluation::LocalTaskEvaluator;
+    use awman::data::config::{ConfigFile, FileKind};
+    use awman::engine::squad::evaluator::{EvaluationOutcome, EvaluationRequest, NoRunProgress};
+    use awman::engine::squad::TaskEvaluator;
+    let mut s = support::sandbox(
+        "squad::refusal::aw_as_leader_or_in_the_pool_is_refused_before_any_image_or_container",
+    );
+    s.env_mut().set("AWMAN_TEST_DOCKER", "1");
+    let docker = s.install_fake(support::fake_cli_exe(), "docker");
+    awman_test_support::fakes::docker_cli_baseline(&docker);
+    docker.on(&["image", "inspect"]).stdout("/home/awman\n");
+    let host_aw = s.install_fake(support::fake_cli_exe(), "aw");
+    std::fs::write(
+        s.awman_home().join("config.json"),
+        r#"{"agents":{"auth":{"mode":"none"}}}"#,
+    )
+    .unwrap();
+    let env = support::env_snapshot(&s);
+    let engines = awman::command::dispatch::Engines::for_env(env.clone()).unwrap();
+    let store = Arc::new(awman::data::fs::TaskStore::open(&s.work().join("resident.db")).unwrap());
+    let evaluator = LocalTaskEvaluator::new(
+        engines.clone(),
+        env.clone(),
+        super::resident::start(engines, env, store).1,
+    );
+    // Squad's implied yolo is no authority for aw's allow-all, whatever its
+    // setup, so that is what a run is told; nothing depends on the setup.
+    let reason = "requires an explicit --yolo";
+    for (leader, manifest) in [
+        ("codex", None),
+        ("codex", Some("[aw]\nmanifest = 1\n")),
+        ("aw", None),
+    ] {
+        let name = format!("{leader}-{}", manifest.is_some());
+        let root = s.work().join(&name);
+        std::fs::create_dir_all(root.join(".awman")).unwrap();
+        for agent in ["aw", "codex"] {
+            std::fs::write(
+                root.join(format!(".awman/Dockerfile.{agent}")),
+                "FROM scratch\n",
+            )
+            .unwrap();
+        }
+        if let Some(text) = manifest {
+            std::fs::write(root.join("aw.toml"), text).unwrap();
+        }
+        let config = s.work().join(format!("{name}.json"));
+        std::fs::write(
+            &config,
+            serde_json::json!({"workflows":{"dynamic":{"agentsToModels":{"aw":["m"]}}}})
+                .to_string(),
+        )
+        .unwrap();
+        let run_log_dir = s.work().join(format!("{name}-logs"));
+        std::fs::create_dir_all(&run_log_dir).unwrap();
+        let mut task =
+            super::prerequisites::task(&name, &root, awman::data::fs::MountScope::Directory);
+        task.agent = Some(leader.into());
+        let outcome = evaluator
+            .evaluate(EvaluationRequest {
+                task_config: Box::new(ConfigFile::load(&config, FileKind::Task).unwrap()),
+                cancel: tokio_util::sync::CancellationToken::new(),
+                task,
+                run_id: awman::data::ids::RunId::new(),
+                task_dir: root.clone(),
+                run_log_dir,
+                guidance: None,
+                progress: Arc::new(NoRunProgress),
+            })
+            .await;
+        let EvaluationOutcome::Failed { error, .. } = &outcome else {
+            panic!("{name}: the run must fail")
+        };
+        assert!(error.contains(reason), "{name}: {error}");
+    }
+    let calls = docker.calls();
+    assert!(
+        !calls.iter().any(|c| c
+            .argv
+            .first()
+            .is_some_and(|a| ["run", "build", "create", "pull"].contains(&a.as_str()))),
+        "{calls:?}"
+    );
+    assert!(host_aw.calls().is_empty());
 }

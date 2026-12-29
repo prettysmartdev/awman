@@ -8,7 +8,7 @@ use super::admit::{base_run_options, Admitted, Transport};
 use super::tail::LaunchTail;
 use super::{SessionLaunch, SessionLaunchFrontend};
 use crate::command::commands::launch_policy::{
-    apply_collected_overlays, settings_profile, LaunchPolicy,
+    apply_collected_overlays, profile_recovery::ProfileRecovery, LaunchPolicy,
 };
 use crate::command::commands::session_worktree::PreparedSession;
 use crate::command::commands::workspace_access;
@@ -117,16 +117,39 @@ pub(crate) async fn prepare(
     // Settings profile, entered against the run's base options.
     let base = base_run_options(intent, plan.clone(), admitted.launch_mode());
     tail.enter_profile(
-        settings_profile::enter(
+        ProfileRecovery::new(engines)
+            .enter(
+                &session,
+                agent,
+                &intent.flags.profile,
+                &base,
+                &admitted.definition,
+            )
+            .await?,
+    );
+
+    let mut base = base;
+    if agent.as_str() == "aw" {
+        base.command_secrets = engines.command_secrets();
+        base.native_session = intent.flags.profile.agent_session.clone();
+        base.profile_state = tail.profile_run_state();
+        base.host_copy = admitted.retry_policy.clone();
+        apply_collected_overlays(admitted.collected.clone(), &mut base);
+        if tail.worktree().is_some() {
+            crate::command::commands::session_worktree::anchor_relative_overlays(
+                &mut base.directory_overlays,
+                invoker.working_dir(),
+            )?;
+        }
+        crate::command::commands::aw_manifest_trust::check(
+            &admitted.launch_engine,
             &session,
             agent,
-            &intent.flags.profile,
-            &base,
-            &admitted.definition,
-            engines.runtime.clone(),
+            &mut base,
+            frontend,
         )
-        .await?,
-    );
+        .await?;
+    }
 
     // Image, then credentials, each stopped by a cancel. A queued project
     // job launches the immutable image it was admitted with, which was
@@ -146,6 +169,14 @@ pub(crate) async fn prepare(
             CommandError::Aborted => super::cancelled(&label, frontend),
             error => error,
         })?;
+        crate::command::commands::aw_manifest_trust::recheck_home(
+            &admitted.launch_engine,
+            &session,
+            agent,
+            &mut base,
+            frontend,
+        )
+        .await?;
     }
     frontend.write_message(UserMessage {
         level: MessageLevel::Info,
@@ -220,7 +251,8 @@ pub(crate) async fn prepare(
         yolo_authorized: intent.flags.yolo.explicit,
         plan: intent.flags.plan.then_some(PlanMode::Enabled),
         allow_docker: admitted.collected.docker.effective(),
-        structured_output: intent.output_dir.is_some() || tail.has_profile(),
+        structured_output: intent.output_dir.is_some()
+            || (tail.has_profile() && base.aw_manifest.is_none()),
         command_mounts,
         system_prompt,
         context_overlays,
@@ -265,6 +297,7 @@ pub(crate) async fn prepare(
     }
 
     // Interactive automation mounts its execution-private lifecycle channel.
+    tail.bind_aw_history(&run_opts)?;
     run_opts.automation_channel = match tail.profile() {
         Some(profile) if admitted.transport.withholds_task() => {
             crate::command::automation::launch::prepare_channel(

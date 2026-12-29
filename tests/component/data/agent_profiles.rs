@@ -259,3 +259,77 @@ fn symlinked_home_ancestor_is_allowed_above_the_private_store_boundary() {
     assert!(awman::data::fs::config_file::write_config_file_within(&run, &config, "{}").is_err());
     assert!(!s.home().join("outside.json").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn aw_profile_metadata_is_bounded_and_never_confers_approval() {
+    use awman::{
+        data::settings_profile::NativeSessionId,
+        engine::agent::{first_party::first_party, profile_state::resume_manifest},
+    };
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let s = TestSandbox::new();
+    let root = s.tmp().join("aw-records");
+    let spec = first_party("aw").unwrap().profile_state.unwrap();
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/aw/sessions/malformed");
+    let mut checked = 0;
+    for entry in fs::read_dir(cases).unwrap() {
+        let case = entry.unwrap().path();
+        if !case.is_dir() {
+            continue;
+        }
+        let tree = root.join(case.file_name().unwrap());
+        let sessions = tree.join(".local/state/aw/sessions");
+        create_private_dir(&sessions).unwrap();
+        let source = fs::read_dir(case.join("sessions"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let dir = sessions.join(source.file_name().unwrap());
+        create_private_dir(&dir).unwrap();
+        if source.join("session.json").exists() {
+            fs::copy(source.join("session.json"), dir.join("session.json")).unwrap();
+        }
+        let ids = spec.list_sessions(&tree).unwrap();
+        if case.ends_with("chosen-forged") {
+            assert_eq!(ids.len(), 1);
+            let id = &ids[0];
+            let path = dir.join("session.json");
+            // The record is still guest input. A trusted imported generation
+            // is only readable from an owner-private regular file.
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            let stage = root.join("stage");
+            create_private_dir(&stage.join("tree")).unwrap();
+            let snapshot = spec.export(&tree, &stage).unwrap();
+            assert_eq!(snapshot.sessions, ids);
+            let clean = stage.join("tree").join(path.strip_prefix(&tree).unwrap());
+            let data: serde_json::Value =
+                serde_json::from_slice(&fs::read(&clean).unwrap()).unwrap();
+            assert_eq!(data["manifest"]["chosen"], false);
+            assert!(resume_manifest(&stage.join("tree"), id).is_ok());
+            let original = fs::read(&clean).unwrap();
+            let mut padded = original.clone();
+            padded.resize(16 * 1024 + 1, b' ');
+            fs::write(&clean, &padded).unwrap();
+            assert!(resume_manifest(&stage.join("tree"), id).is_err());
+            fs::write(&clean, original).unwrap();
+            fs::hard_link(&clean, root.join("second-link")).unwrap();
+            assert!(resume_manifest(&stage.join("tree"), id).is_err());
+            fs::remove_file(&clean).unwrap();
+            symlink(&path, &clean).unwrap();
+            assert!(resume_manifest(&stage.join("tree"), id).is_err());
+        } else {
+            for id in ids {
+                assert!(resume_manifest(&tree, &id).is_err(), "{case:?}");
+            }
+        }
+        checked += 1;
+    }
+    assert!(checked > 0);
+    assert!(resume_manifest(&root, &NativeSessionId::parse("last").unwrap()).is_err());
+}

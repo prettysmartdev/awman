@@ -63,6 +63,7 @@ pub fn env_snapshot(sandbox: &TestSandbox) -> EnvSnapshot {
     EnvSnapshot::from_full_env(env).with_invocation(sandbox.work(), vec!["awman".to_string()])
 }
 
+pub mod aw_journey;
 pub mod project_mounts;
 pub mod protected_git;
 pub mod protected_git_probe;

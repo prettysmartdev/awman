@@ -592,16 +592,20 @@ async fn two_live_presenters_restore_and_transfer_the_same_task_terminal() {
         hub.snapshot(&terminal).unwrap().has_output.then_some(())
     });
     let second = RemoteInstanceBackend::connect(open()).await.unwrap();
-    awman_test_support::wait_for("both viewers see the task", DEADLINE, || {
-        (first
-            .engine_tab_order()
-            .is_some_and(|order| order.tabs.contains(&tab.tab_id))
-            && second
-                .engine_tab_order()
-                .is_some_and(|order| order.tabs.contains(&tab.tab_id)))
-        .then_some(())
-    });
-    assert_eq!(first.engine_tab_order(), second.engine_tab_order());
+    let (first_order, second_order) = awman_test_support::wait_for(
+        "both viewers share the complete task order",
+        DEADLINE,
+        || {
+            let first_order = first.engine_tab_order();
+            let second_order = second.engine_tab_order();
+            (first_order
+                .as_ref()
+                .is_some_and(|order| order.tabs.contains(&tab.tab_id))
+                && first_order == second_order)
+                .then_some((first_order, second_order))
+        },
+    );
+    assert_eq!(first_order, second_order);
     let mut first_tab = first.claim_engine_tab(&tab.tab_id).unwrap().opened;
     let mut second_tab = second.claim_engine_tab(&tab.tab_id).unwrap().opened;
     awman_test_support::wait_for("both viewers see the countdown", DEADLINE, || {

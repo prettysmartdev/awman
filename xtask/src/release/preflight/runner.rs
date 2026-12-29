@@ -367,7 +367,13 @@ fn run_one(w: &World, r: &Request<'_>, s: &CheckSpec, c: &mut CheckRecord) -> St
                 .any(|id| r.scope.plan.native(id).is_some_and(|n| n.host == "ssh")),
         ),
         "github.workflows" => {
-            for wf in [&r.scope.plan.ci.workflow, &r.scope.plan.release_workflow] {
+            let plan = r.scope.plan;
+            let mut workflows = vec![plan.ci.workflow.as_str(), &plan.release_workflow];
+            if !plan.images.is_empty() {
+                use crate::release::phases::images::{TAG_WORKFLOW, WORKFLOW};
+                workflows.extend([WORKFLOW, TAG_WORKFLOW]);
+            }
+            for wf in workflows {
                 if !w.forge.workflow_active(wf)? {
                     return Err(Stop::new(
                         "workflow-missing",
@@ -386,6 +392,12 @@ fn run_one(w: &World, r: &Request<'_>, s: &CheckSpec, c: &mut CheckRecord) -> St
                 ));
             }
             Ok(())
+        }
+        "github.image-packages" => {
+            c.proves = "each image package exists and is public".into();
+            c.does_not_prove =
+                "that the images workflow may write to the packages, or their future state".into();
+            super::images::check(w, r.scope.plan, r.version)
         }
         "source.kit-manifest" => r.scope.plan.validate(),
         "github.runner-capacity" => {
@@ -592,6 +604,7 @@ mod tests {
                     remaining: &remain,
                     linux_host: Some("build@selected"),
                     rehearsal: true,
+                    publishes_images: false,
                 },
                 version: "v0.15.0",
                 commit: "commit",

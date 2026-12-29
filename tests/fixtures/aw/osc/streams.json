@@ -1,0 +1,102 @@
+{
+  "note": "OSC 7501 root records exactly as upstream crates/aw-cli/src/osc.rs writes them (terminated by ST, ESC \\). Each stream is a list of chunks in arrival order; a chunk boundary is a read boundary. `expect` lists the program states the production parser must report, in order. aw writes these to stderr in terminal chat; `-p` and `-s` write none.",
+  "records": {
+    "idle": "\u001b]7501;app=aw:state=idle\u001b\\",
+    "working": "\u001b]7501;app=aw:state=working\u001b\\",
+    "blocked_permission": "\u001b]7501;app=aw:state=blocked:kind=permission\u001b\\",
+    "blocked_question": "\u001b]7501;app=aw:state=blocked:kind=question\u001b\\",
+    "done": "\u001b]7501;app=aw:state=done\u001b\\",
+    "error": "\u001b]7501;app=aw:state=error\u001b\\",
+    "clear_without_app": "\u001b]7501;state=clear\u001b\\"
+  },
+  "streams": [
+    {
+      "name": "startup-idle-then-turn-done-then-clean-exit",
+      "chunks": [
+        "\u001b[22;0t\u001b]2;aw\u001b\\\u001b]7501;app=aw:state=idle\u001b\\",
+        "\u001b]9;4;3;0\u001b\\\u001b]7501;app=aw:state=working\u001b\\",
+        "Added tests/parser.rs.\r\n",
+        "\u001b]9;4;0;0\u001b\\\u001b]7501;app=aw:state=done\u001b\\",
+        "\u001b[23;0t\u001b]7501;state=clear\u001b\\"
+      ],
+      "expect": ["idle", "working", "done", "clear"]
+    },
+    {
+      "name": "permission-block-then-resume",
+      "chunks": [
+        "\u001b]7501;app=aw:state=idle\u001b\\",
+        "\u001b]7501;app=aw:state=working\u001b\\",
+        "\u001b]9;4;4;0\u001b\\\u001b]7501;app=aw:state=blocked:kind=permission\u001b\\",
+        "\u001b]7501;app=aw:state=working\u001b\\",
+        "\u001b]7501;app=aw:state=done\u001b\\"
+      ],
+      "expect": ["idle", "working", "blocked:permission", "working", "done"]
+    },
+    {
+      "name": "question-block-never-answered",
+      "chunks": [
+        "\u001b]7501;app=aw:state=idle\u001b\\",
+        "\u001b]7501;app=aw:state=working\u001b\\",
+        "\u001b]7501;app=aw:state=blocked:kind=question\u001b\\"
+      ],
+      "expect": ["idle", "working", "blocked:question"]
+    },
+    {
+      "name": "turn-error-then-failed-exit",
+      "chunks": [
+        "\u001b]7501;app=aw:state=idle\u001b\\",
+        "\u001b]7501;app=aw:state=working\u001b\\",
+        "\u001b]9;4;2;0\u001b\\\u001b]7501;app=aw:state=error\u001b\\"
+      ],
+      "expect": ["idle", "working", "error"]
+    },
+    {
+      "name": "ctrl-c-returns-to-idle-not-done",
+      "chunks": [
+        "\u001b]7501;app=aw:state=idle\u001b\\",
+        "\u001b]7501;app=aw:state=working\u001b\\",
+        "\u001b]7501;app=aw:state=idle\u001b\\"
+      ],
+      "expect": ["idle", "working", "idle"]
+    },
+    {
+      "name": "split-records",
+      "chunks": [
+        "\u001b",
+        "]7501;app=aw:st",
+        "ate=working\u001b",
+        "\\text between\u001b]7501;app=aw:state=blocked:ki",
+        "nd=permission\u001b\\\u001b]7501;sta",
+        "te=clear",
+        "\u001b",
+        "\\"
+      ],
+      "expect": ["working", "blocked:permission", "clear"]
+    },
+    {
+      "name": "app-less-clear-only",
+      "chunks": ["\u001b]7501;state=clear\u001b\\"],
+      "expect": ["clear"]
+    },
+    {
+      "name": "suppressed-no-records",
+      "comment": "AW_PROGRAM_STATUS=off, manifest program_status=\"off\", or osc=\"off\" (which wins over AW_PROGRAM_STATUS=on): no 7501 record at all. Other escape sequences and prose are not status.",
+      "chunks": [
+        "\u001b]9;4;3;0\u001b\\working on it\r\n",
+        "state=done app=aw 7501\r\n",
+        "\u001b]9;4;0;0\u001b\\"
+      ],
+      "expect": []
+    },
+    {
+      "name": "foreign-and-malformed-records-are-not-aw-status",
+      "chunks": [
+        "\u001b]7501;app=other:state=done\u001b\\",
+        "\u001b]7501;app=aw:state=finished\u001b\\",
+        "\u001b]7501;app=aw:state=blocked:kind=unknown\u001b\\",
+        "\u001b]7501;app=aw:state=done"
+      ],
+      "expect_note": "What the generic parser reports for another app or an unknown state is the existing Osc7501 contract; the Aw adapter must not turn any of these into completion. The last record is unterminated and must never complete."
+    }
+  ]
+}

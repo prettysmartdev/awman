@@ -317,6 +317,18 @@ impl FromStr for DateTime<Utc> {
         Ok(DateTime::parse_from_rfc3339(s)?.with_timezone(&Utc))
     }
 }
+impl<Tz> ops::Add<std::time::Duration> for DateTime<Tz> {
+    type Output = Self;
+    fn add(self, duration: std::time::Duration) -> Self {
+        Self::new(self.inner + duration)
+    }
+}
+impl<Tz> ops::Sub<std::time::Duration> for DateTime<Tz> {
+    type Output = Self;
+    fn sub(self, duration: std::time::Duration) -> Self {
+        Self::new(self.inner - duration)
+    }
+}
 impl<Tz> serde::Serialize for DateTime<Tz> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&self.to_rfc3339_opts(SecondsFormat::AutoSi, true))
@@ -378,6 +390,9 @@ impl Duration {
     }
     pub const fn num_minutes(self) -> i64 {
         self.0.whole_minutes()
+    }
+    pub const fn num_days(self) -> i64 {
+        self.0.whole_days()
     }
     pub const fn num_hours(self) -> i64 {
         self.0.whole_hours()
@@ -480,6 +495,12 @@ impl NaiveDate {
             .ok()
     }
 }
+impl ops::Sub for NaiveDate {
+    type Output = Duration;
+    fn sub(self, other: Self) -> Duration {
+        Duration(self.0 - other.0)
+    }
+}
 impl fmt::Display for NaiveDate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
@@ -513,6 +534,25 @@ impl NaiveDateTimeExt for NaiveDateTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsigned_lease_duration_keeps_subsecond_precision() {
+        let at = DateTime::<Utc>::from_timestamp(0, 999_999_999).unwrap();
+        let ttl = std::time::Duration::new(30, 2);
+        let end = at + ttl;
+        assert_eq!(end.timestamp(), 31);
+        assert_eq!(end.timestamp_nanos_opt(), Some(31_000_000_001));
+        assert_eq!(end - ttl, at);
+    }
+    #[test]
+    fn whole_day_differences_preserve_calendar_and_signed_truncation() {
+        let leap = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        let march = NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
+        assert_eq!((march - leap).num_days(), 1);
+        assert_eq!((leap - march).num_days(), -1);
+        assert_eq!((march - march).num_days(), 0);
+        assert_eq!(Duration::hours(47).num_days(), 1);
+        assert_eq!(Duration::hours(-47).num_days(), -1);
+    }
     #[test]
     fn checked_seconds_preserve_the_persisted_duration_range() {
         assert_eq!(Duration::try_seconds(-1).unwrap().num_milliseconds(), -1000);

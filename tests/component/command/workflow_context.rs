@@ -264,6 +264,12 @@ impl AgentRuntimeEngine for Runtime {
     fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
         panic!("runtime must not be reached")
     }
+    fn list_all_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        panic!("runtime must not be reached")
+    }
+    fn list_all_with_label(&self, _: &str, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        panic!("runtime must not be reached")
+    }
     fn stats(&self, handle: &AgentHandle) -> Result<AgentStats, EngineError> {
         if self.scheduled_verdict.is_some() || self.parity_release.lock().unwrap().is_some() {
             return Ok(AgentStats {
@@ -274,9 +280,13 @@ impl AgentRuntimeEngine for Runtime {
         }
         panic!("runtime must not be reached")
     }
-    fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
+    fn stop(
+        &self,
+        handle: &AgentHandle,
+        request: &awman::engine::agent_runtime::StopRequest,
+    ) -> Result<awman::engine::agent_runtime::StopOutcome, EngineError> {
         if self.scheduled_verdict.is_some() || self.parity_release.lock().unwrap().is_some() {
-            return self.container.stop(handle);
+            return self.container.stop(handle, request);
         }
         panic!("runtime must not be reached")
     }

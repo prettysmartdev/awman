@@ -17,6 +17,7 @@ pub mod clock;
 pub mod checkout_allocation;
 pub mod checkout_paths;
 pub mod cleanup;
+pub mod command_cleanups;
 pub mod command_status;
 pub mod config;
 pub mod context;
@@ -128,3 +129,5 @@ pub mod host_settings_recovery;
 pub mod host_settings_report;
 
 pub mod squad_task_editor;
+
+pub mod aw_manifest;

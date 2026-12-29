@@ -88,7 +88,17 @@ async fn terminal(
                             }
                             if response.detached { break; }
                         }
-                        Err(_) => panic!("the client sent a frame refused by terminal policy"),
+                        Err(refusal) => {
+                            // Exit or a control transfer can fence an in-flight resize.
+                            // Match the production socket: refuse it, keep output alive,
+                            // and reach detach/cleanup instead of panicking the worker.
+                            let error = crate::frontend::api::terminals::refusal_error(&refusal);
+                            let frame = TerminalFrame::Error {
+                                code: error.code.to_owned(),
+                                error: error.message,
+                            };
+                            if socket.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.is_err() { break; }
+                        }
                     }
                 }
                 frame = session.next_frame() => {
@@ -391,6 +401,79 @@ fn workflow(phase: WorkflowPhase) -> WorkflowState {
         status: PhaseStepStatus::Pending,
     });
     state
+}
+
+// A new owner can take the terminal while a previous viewer's resize is in
+// flight. Policy must refuse those stale bytes, without killing that viewer's
+// output subscription or stranding the fixture's owned socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_viewer_resize_is_refused_and_output_and_cleanup_continue() {
+    let f = Fixture::new("frontend::tui::contracts::squad_follow::daemon_journey::stale_viewer_resize_is_refused_and_output_and_cleanup_continue").await;
+    let (producer, mut input) = f.gateway.register(None);
+    let mut stream = TerminalStream::connect_local(
+        &f.gateway.endpoint,
+        producer.id(),
+        &TerminalClientOptions::default(),
+    )
+    .await
+    .unwrap();
+    stream.send(TerminalClientFrame::TakeControl).await.unwrap();
+    awman_test_support::wait_for("first viewer holds control", Duration::from_secs(5), || {
+        f.daemon.ops.control_holder(producer.id())
+    });
+    let mut replacement = f
+        .daemon
+        .ops
+        .open_with(
+            producer.id(),
+            ViewerIdentity::local(),
+            SubscribeOptions::default(),
+        )
+        .unwrap();
+    replacement
+        .handle_client_frame(TerminalClientFrame::TakeControl)
+        .unwrap();
+    stream
+        .send(TerminalClientFrame::Resize {
+            cols: 101,
+            rows: 31,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let TerminalFrame::Error { code, .. } = stream
+                .next()
+                .await
+                .unwrap()
+                .expect("a refusal keeps the viewer connected")
+            {
+                assert_eq!(code, "input_not_allowed");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(replacement.holds_grant());
+    assert!(
+        input.try_recv().is_err(),
+        "the fenced resize reached the producer"
+    );
+    producer.push_output(b"still subscribed\r\n");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(TerminalFrame::Output { bytes }) = stream.next().await.unwrap() {
+                assert_eq!(bytes, b"still subscribed\r\n");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    stream.close().await.unwrap();
+    replacement.detach(crate::data::terminal::DetachReason::User);
+    f.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

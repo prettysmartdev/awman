@@ -129,12 +129,15 @@ pub(crate) struct PhaseContainerWorkspace {
     pub literal_env: HashMap<String, String>,
     pub overlays: Vec<OverlaySpec>,
     pub builtin_launch: Option<crate::data::config::builtin_launch::BuiltinLaunchSettings>,
+    pub host_access: bool,
 }
 
 /// The setup and teardown factories share this launch boundary. Resolve the
 /// session policy before choosing whether the step owns a foreground PTY.
 pub(crate) struct PhaseContainerFactory<'a> {
-    pub name_prefix: Option<&'a str>,
+    /// The engine that the command launches through, which names its
+    /// containers and says whether it may still start one.
+    pub engine: &'a dyn crate::engine::agent_runtime::AgentRuntimeEngine,
     pub runtime: &'a Arc<ContainerRuntime>,
     pub frontend: &'a SharedWorkflowFrontend,
     pub agent_engine: &'a crate::engine::agent::AgentEngine,
@@ -157,7 +160,9 @@ impl PhaseContainerFactory<'_> {
         env: &super::prepare::PhaseEnvironment,
         overlays: &[OverlaySpec],
     ) -> Result<Box<dyn AgentExec>, EngineError> {
+        self.engine.may_launch()?;
         let launch = self.agent_engine.builtin_launch_settings(self.session)?;
+        let host_access = self.agent_engine.host_access_requested(self.session)?;
         let mut view = self
             .project
             .as_ref()
@@ -249,6 +254,7 @@ impl PhaseContainerFactory<'_> {
                             literal_env: env.literal_env.clone(),
                             overlays: overlays.to_vec(),
                             builtin_launch: launch,
+                            host_access,
                         },
                     )
                     .with_project(view.clone())
@@ -261,9 +267,13 @@ impl PhaseContainerFactory<'_> {
                     LaunchFacts::phase_step(step.kind, &step.description)
                         .on_runtime(self.runtime.runtime_kind()),
                 );
-                let name = self
-                    .name_prefix
-                    .map(|prefix| format!("{prefix}phase-{}", uuid::Uuid::new_v4().simple()));
+                let name = self.engine.container_name_prefix().map(|prefix| {
+                    format!(
+                        "{prefix}{}{}",
+                        crate::command::commands::api_server::owned_runtime::PHASE,
+                        uuid::Uuid::new_v4().simple()
+                    )
+                });
                 let request = crate::engine::container::background::BackgroundLaunchRequest {
                     private_git: self.transport,
                     labels: &[],
@@ -275,6 +285,7 @@ impl PhaseContainerFactory<'_> {
                     literal_env: &env.literal_env,
                     overlays,
                     builtin_launch: launch.as_ref(),
+                    host_access,
                 };
                 let background = match &view {
                     None => self
@@ -469,6 +480,7 @@ impl InteractivePhaseContainer {
         let spec = PhaseStepContainerSpec {
             private_git: self.workspace.private_git.as_ref(),
             builtin_launch: self.workspace.builtin_launch.as_ref(),
+            host_access: self.workspace.host_access,
             image: &self.image,
             workdir: &self.workspace.workdir,
             overlays: &self.workspace.overlays,

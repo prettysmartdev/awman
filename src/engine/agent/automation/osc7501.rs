@@ -3,8 +3,10 @@
 //! Consumes every decoded scanner event in receive order (not the debounced
 //! display aggregate) and emits typed observations bound to the execution,
 //! the stream generation and a monotone receive sequence. Only id-absent
-//! reports are root evidence; `app`, `msg`, `title` and `progress` are never
-//! lifecycle or identity evidence. Descendants can only veto root readiness.
+//! reports are root evidence; `msg`, `title` and `progress` are never
+//! lifecycle evidence, and `app` is never identity evidence. An adapter that
+//! names its own `app` only narrows which root states count
+//! ([`OscLifecycle::for_app`]). Descendants can only veto root readiness.
 
 use std::collections::BTreeSet;
 
@@ -26,6 +28,8 @@ pub const MAX_DESCENDANT_VETOES: usize = 64;
 pub struct OscLifecycle {
     execution_id: ExecutionId,
     enabled: bool,
+    /// See [`Self::for_app`].
+    app: Option<&'static str>,
     generation: u64,
     sequence: u64,
     /// Descendant ids currently working/blocked/error.
@@ -41,12 +45,22 @@ impl OscLifecycle {
         Self {
             execution_id,
             enabled,
+            app: None,
             generation: 1,
             sequence: 0,
             vetoes: BTreeSet::new(),
             overflowed: false,
             ended: false,
         }
+    }
+
+    /// Accept root states only from `app`
+    /// (`AgentAutomationAdapter::status_app`), so another program's report
+    /// in the same terminal cannot ready or complete a turn. A clear may omit
+    /// the name: it only invalidates.
+    pub fn for_app(mut self, app: Option<&'static str>) -> Self {
+        self.app = app;
+        self
     }
 
     pub fn generation(&self) -> u64 {
@@ -121,6 +135,15 @@ impl OscLifecycle {
     }
 
     fn root(&mut self, report: &ProgramStatusReport) -> Vec<Observation> {
+        if let Some(own) = self.app {
+            let accepted = match report.app.as_deref() {
+                Some(app) => app == own,
+                None => report.state == ReportState::Clear,
+            };
+            if !accepted {
+                return Vec::new();
+            }
+        }
         let kind = match report.state {
             ReportState::Clear => return self.reset("root status cleared"),
             ReportState::State(ProgramState::Idle) => ObservationKind::OscIdle,
@@ -263,6 +286,35 @@ mod tests {
         assert!(feed(&mut l, &osc("state=sleeping")).is_empty());
         assert!(feed(&mut l, &osc("id=../x:state=idle")).is_empty());
         assert!(feed(&mut l, b"\x1b]7501;?\x07").is_empty());
+    }
+
+    #[test]
+    fn a_named_app_accepts_only_its_own_root_states_and_a_nameless_clear() {
+        let mut l = OscLifecycle::new(ExecutionId::new(), true).for_app(Some("aw"));
+        for foreign in [
+            "app=other:state=done",
+            "state=done",
+            "app=other:state=error",
+            "app=other:state=clear",
+        ] {
+            assert!(feed(&mut l, &osc(foreign)).is_empty(), "{foreign}");
+        }
+        assert_eq!(
+            feed(&mut l, &osc("app=aw:state=working")),
+            vec![ObservationKind::OscWorking]
+        );
+        // Any program's running descendant still withholds readiness.
+        assert_eq!(
+            feed(&mut l, &osc("app=other:id=sub:state=working")),
+            vec![ObservationKind::OscDescendantVeto(true)]
+        );
+        assert!(matches!(
+            feed(&mut l, &osc("state=clear"))[..],
+            [
+                ObservationKind::OscInvalidated { .. },
+                ObservationKind::OscDescendantVeto(false)
+            ]
+        ));
     }
 
     #[test]

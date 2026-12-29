@@ -197,6 +197,8 @@ fn concurrent_workflow_events_have_one_order_and_done_fences_late_output() {
     s.finish();
 }
 
+mod aw_status;
+
 #[cfg(test)]
 mod work_item_execution {
     use crate::support;
@@ -361,10 +363,20 @@ mod work_item_execution {
         fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
             panic!("runtime must not be reached")
         }
+        fn list_all_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+            panic!("runtime must not be reached")
+        }
+        fn list_all_with_label(&self, _: &str, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+            panic!("runtime must not be reached")
+        }
         fn stats(&self, _: &AgentHandle) -> Result<AgentStats, EngineError> {
             panic!("runtime must not be reached")
         }
-        fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+        fn stop(
+            &self,
+            _: &AgentHandle,
+            _: &awman::engine::agent_runtime::StopRequest,
+        ) -> Result<awman::engine::agent_runtime::StopOutcome, EngineError> {
             panic!("runtime must not be reached")
         }
         fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {

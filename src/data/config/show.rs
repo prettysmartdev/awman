@@ -200,6 +200,9 @@ pub struct ConfigRowMeta {
     /// Why the row is restricted, ignored or file-only, in user words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The key that replaces this one, for a deprecated key that still works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
     /// Contextual help: where a relative path resolves, which layer wins,
     /// the `workItems.*` precedence exception.
     #[serde(default, skip_serializing_if = "Option::is_none")]

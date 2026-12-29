@@ -343,6 +343,8 @@ runtimes, images are acquired from the configured source. With builtin's
 builder enabled and a local `apple-local` or `docker-local` source, squad
 builds missing or stale images in that store before importing them.
 
+Squad cannot use [aw](03-agent-sessions.md#aw-agent-wasm), as leader or in the pool: aw needs an explicit `--yolo`, which Squad's automatic approval does not provide. A pool that includes `aw` (including a pool made from every agent with a Dockerfile) is refused, so set an agent pool without it if the repository has `.awman/Dockerfile.aw`.
+
 ### Task workspaces
 
 By default, a task uses its own durable workspace:

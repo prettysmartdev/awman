@@ -230,6 +230,25 @@ pub trait Forge {
         source_digest: &str,
     ) -> Step<Attestation>;
 
+    // Container packages of the default agent images. `repository` is the
+    // full name, e.g. `ghcr.io/prettysmartdev/awman-codex`.
+
+    /// Whether anyone can pull something from this package. `false` means it
+    /// does not exist or is private; an anonymous reader cannot tell which.
+    fn image_package(&self, repository: &str) -> Step<bool>;
+    /// The digest (`sha256:…`) a tag or digest resolves to for an anonymous
+    /// reader; `None` when missing or private.
+    fn image_digest(&self, repository: &str, reference: &str) -> Step<Option<String>>;
+    /// Verify the build provenance of a pushed image index, with the same
+    /// rules as `verify_attestation`.
+    fn verify_image_attestation(
+        &self,
+        repository: &str,
+        index: &str,
+        signer_workflow: &str,
+        source_digest: &str,
+    ) -> Step;
+
     /// All releases including drafts.
     fn releases(&self) -> Step<Vec<ReleaseInfo>>;
     fn create_draft(&self, tag: &str, name: &str, target: &str, body: &str) -> Step<ReleaseInfo>;

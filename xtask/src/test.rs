@@ -314,7 +314,9 @@ fn select<'m>(m: &'m Manifest, o: &Options, build: &str) -> Result<Vec<(&'m str,
 }
 
 /// True when some gate places `suite` on `build`. A suite that no gate places
-/// on any build (tier-only suites such as soak) is accepted on every build.
+/// on any build is accepted on each build whose platform provides what it
+/// requires. One that requires a capability the platform does not provide
+/// (`agent-images`) could only block, so it runs only when named by --suite.
 pub(crate) fn suite_runs_on_build(m: &Manifest, suite: &str, build: &str) -> bool {
     let mut placed = false;
     for gate in m.gates.values() {
@@ -327,7 +329,12 @@ pub(crate) fn suite_runs_on_build(m: &Manifest, suite: &str, build: &str) -> boo
             }
         }
     }
+    let provides = &m.platforms[&m.builds[build].platform].provides;
     !placed
+        && m.suites[suite]
+            .requires
+            .iter()
+            .all(|c| provides.contains(c))
 }
 
 /// The build cell a local run uses: the one whose platform triple is the
@@ -1416,6 +1423,35 @@ mod tests {
             .any(|(id, _)| *id == "component-parity-daemon"));
         assert!(!chosen.iter().any(|(id, _)| *id == "unit-awman-builtin"));
     }
+    #[test]
+    fn a_suite_no_platform_can_provide_for_runs_only_when_named() {
+        let m = crate::manifest::load(&crate::gates::root()).unwrap();
+        let id = "boundary-agent-images";
+        for gate in m.gates.keys() {
+            let cells = crate::manifest::validate::cells(&m, gate).unwrap();
+            assert!(cells.iter().all(|c| c.suite != id), "{gate}");
+        }
+        let ids = |o: &Options| -> Vec<String> {
+            select(&m, o, "linux-x64-default")
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id.to_string())
+                .collect()
+        };
+        // The nightly flake hunt and `make test-boundary` select by tier.
+        let tier = ids(&Options {
+            tiers: vec!["boundary".into()],
+            ..Default::default()
+        });
+        assert!(tier.iter().any(|s| s == "boundary-docker"));
+        assert!(!tier.iter().any(|s| s == id), "{tier:?}");
+        let named = ids(&Options {
+            suites: vec![id.into()],
+            ..Default::default()
+        });
+        assert_eq!(named, [id]);
+    }
+
     #[test]
     fn guest_tier_uses_native_contracts_and_requires_a_builtin_build() {
         let mut m = crate::manifest::load(&crate::gates::root()).unwrap();

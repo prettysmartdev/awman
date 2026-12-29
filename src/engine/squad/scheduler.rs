@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::data::config::{ConfigFile, EnvSnapshot, FileKind};
 use crate::data::fs::SquadRunPaths;
 use crate::data::fs::{RunDetail, RunId, RunStatus, SquadPaths, Task, TaskStore};
-use crate::engine::agent_runtime::AgentRuntimeEngine;
+use crate::engine::agent_runtime::{AgentRuntimeEngine, StopOutcome, StopRequest};
 use crate::engine::container::naming::parse_squad_task_slug;
 use crate::engine::squad::env_state::DaemonEnvState;
 
@@ -1070,7 +1070,8 @@ fn stop_task_containers(runtime: &dyn AgentRuntimeEngine, task_name: &str) -> us
         .iter()
         .filter(|handle| parse_squad_task_slug(&handle.name) == Some(task_name))
     {
-        match runtime.stop(handle) {
+        let stop = runtime.stop(handle, &StopRequest::graceful());
+        match stop.and_then(StopOutcome::into_result) {
             Ok(()) => stopped += 1,
             Err(error) => tracing::warn!(
                 task = %task_name,

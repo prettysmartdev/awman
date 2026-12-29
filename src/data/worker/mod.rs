@@ -12,6 +12,7 @@ pub mod lease_image_store;
 pub mod lease_images;
 pub mod lease_store;
 pub mod link_store;
+pub mod owner_leases;
 pub mod paths;
 pub mod wire;
 
