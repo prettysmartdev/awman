@@ -952,6 +952,47 @@ async fn a_lost_aw_run_that_waits_is_judged_by_the_hooks_it_was_admitted_with() 
     world.assert_no_secret_on_disk();
 }
 
+/// The agent can leave a tree that nobody can judge. A lost aw run with one
+/// must not wait: it would hold its profile and, in the daemon, its session.
+#[tokio::test]
+async fn a_lost_aw_run_whose_tree_cannot_be_judged_never_waits() {
+    let world = World::new().await;
+    world.offer(&[HOST], &[SENT]);
+    let agent = AgentName::new("aw").unwrap();
+    let definition = first_party("aw").unwrap();
+    let enter = || async {
+        world
+            .recovery()
+            .enter(
+                &world.session,
+                &agent,
+                &request("lost", None),
+                &run(),
+                &definition,
+            )
+            .await
+            .map(Option::unwrap)
+    };
+    let mut p = enter().await.unwrap();
+    let run_dir = p.run_state().run_dir.clone();
+    let state = run_dir.join(".local/state/aw");
+    aw_record(&state.join("elsewhere").join(LOST), LOST);
+    let _ = std::fs::remove_dir_all(state.join("sessions"));
+    std::os::unix::fs::symlink("elsewhere", state.join("sessions")).unwrap();
+    p.bind_run_redaction(set_of(&[HOST, SENT]), &set_of(&[SENT]))
+        .unwrap();
+    p.launch_attempted().unwrap();
+    p.observe_native_session(NativeSessionId::parse(LOST).unwrap())
+        .unwrap();
+    let id = p.execution_id().clone();
+    drop(p);
+
+    world.offer(&[HOST], &[]);
+    assert_eq!(world.recover(&id).await, discarded());
+    assert!(!run_dir.exists(), "its approvals stay on disk");
+    drop(enter().await.unwrap());
+}
+
 #[tokio::test]
 async fn every_built_in_agent_resumes_a_headless_conversation_after_a_crash() {
     let mut without_resume = vec![];

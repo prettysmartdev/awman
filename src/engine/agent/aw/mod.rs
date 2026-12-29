@@ -14,7 +14,7 @@ pub enum Refusal {
     Missing(String),
     #[error("aw manifest {0} was selected explicitly but does not exist. Select an existing mounted path or named manifest.")]
     NotFound(String),
-    #[error("Cannot inspect aw input {0}. Use regular, bounded files in the workspace, selected aw settings or an authorized dir() mount. Remove links and unsupported paths.")]
+    #[error("Cannot inspect aw input {0}. Use regular, bounded files in the workspace, selected aw settings or an authorized dir() mount. Remove links and unsupported paths. Settings in your aw home must belong to you and not be writable by everyone.")]
     Unsafe(String),
     #[error("Local aw component {0} has no pin. Run aw update -m <manifest> and keep the matching lock, or add sha256.")]
     Unpinned(String),

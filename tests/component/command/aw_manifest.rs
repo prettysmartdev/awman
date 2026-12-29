@@ -339,6 +339,44 @@ fn host_setup_secrets_and_relocation() {
     s.finish();
 }
 
+/// Where each user has a group of their own, `aw init` leaves its files
+/// writable by that group. Files that everyone may write are refused.
+#[cfg(unix)]
+#[test]
+fn an_aw_home_may_be_writable_by_the_users_group_but_not_by_everyone() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = crate::support::sandbox(
+        "command::aw_manifest::an_aw_home_may_be_writable_by_the_users_group_but_not_by_everyone",
+    );
+    let session = super::settings_profiles::session(&s);
+    let e = engine(&s);
+    let run = AgentRunOptions::default();
+    let home = s.home().join(".aw");
+    let manifests = home.join("manifests");
+    let manifest = manifests.join("default.toml");
+    fs::create_dir_all(&manifests).unwrap();
+    fs::write(&manifest, MINIMAL).unwrap();
+    let set = |path: &std::path::Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+    };
+    for path in [&home, &manifests] {
+        set(path, 0o775);
+    }
+    set(&manifest, 0o664);
+    let inspect = || e.inspect_aw(&session, &agent(), &run);
+    assert!(inspect().unwrap().pending().is_none());
+    for (path, open, closed) in [(&manifests, 0o777, 0o775), (&manifest, 0o666, 0o664)] {
+        set(path, open);
+        assert_eq!(
+            inspect().err().unwrap().code(),
+            "aw_manifest_uninspectable",
+            "{path:?}"
+        );
+        set(path, closed);
+    }
+    s.finish();
+}
+
 #[cfg(unix)]
 #[test]
 fn unpinned_and_unsafe_inputs_are_refused() {

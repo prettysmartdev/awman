@@ -38,7 +38,7 @@ use crate::data::fs::DataPaths;
 use crate::data::ids::ExecutionId;
 use crate::data::session::{AgentName, Session};
 use crate::data::settings_profile::{NativeSessionId, SettingsProfileName};
-use crate::engine::agent::profile_state::ProfileStateSpec;
+use crate::engine::agent::profile_state::{HistoryIdentity, ProfileStateSpec};
 use crate::engine::agent::{AgentDefinition, AgentRunOptions};
 use crate::engine::agent_runtime::{AgentHandle, AgentRuntimeEngine, StopRequest};
 use crate::engine::auth::redaction::RedactionSet;
@@ -287,7 +287,7 @@ pub(super) async fn settle(
         lease.read_redaction_record(&owner.execution_id),
         Ok(Some(_))
     );
-    let wait = match (&proof, unproven) {
+    let mut wait = match (&proof, unproven) {
         (RedactionProof::AwaitingCaller, Unproven::Keep) => Some(AWAITING_SECRETS),
         // A conversation that nobody can name is never resumed.
         (RedactionProof::AwaitingCaller, Unproven::AskCaller) => {
@@ -302,14 +302,23 @@ pub(super) async fn settle(
         },
         _ => None,
     };
+    if wait.is_some() {
+        // The set is not proven yet, so only hook state is judged here;
+        // the publication judges the records through the proven set.
+        match spec.purge_excluded(&lease.run_dir(&owner.execution_id), None, &owner.aw_hooks) {
+            Ok(purged) => record_refused(m, purged, &[]),
+            // The agent wrote this tree. One that cannot be reduced never can
+            // be: it is dropped, as at an ordinary end, and holds nobody up.
+            Err(error) if spec.identity == HistoryIdentity::Aw => {
+                tracing::warn!(execution = %owner.execution_id, %error, "a lost aw run cannot be reduced to its history");
+                wait = None;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     match (proof, wait) {
         (RedactionProof::Proven(set), _) => return Ok(Some(set)),
         (_, Some(reason)) => {
-            // The set is not proven yet, so only hook state is judged here;
-            // the publication judges the records through the proven set.
-            let purged =
-                spec.purge_excluded(&lease.run_dir(&owner.execution_id), None, &owner.aw_hooks)?;
-            record_refused(m, purged, &[]);
             let excess = (m.pending.len() + 1).saturating_sub(MAX_PENDING);
             let oldest: Vec<_> = m.pending.iter().take(excess).cloned().collect();
             discard(lease, m, &oldest)?;

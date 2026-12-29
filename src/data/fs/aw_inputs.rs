@@ -27,10 +27,13 @@ mod unix {
     };
     use std::os::fd::OwnedFd;
 
+    /// The user's own settings must be theirs, and not writable by everyone.
+    /// Group access alone is accepted: where each user has a group of their
+    /// own, as on Ubuntu, that is how `aw init` leaves its files.
     fn check(dir: &OwnedFd, trust: &TreeTrust) -> io::Result<()> {
         if matches!(trust, TreeTrust::HostOwned) {
             let stat = fstat(dir)?;
-            if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o022 != 0 {
+            if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o002 != 0 {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
         }
@@ -72,7 +75,7 @@ mod unix {
             result => result?,
         };
         match read_stable_at(&dir, name, trust, limit) {
-            Ok(f) if matches!(trust, TreeTrust::HostOwned) && f.mode & 0o022 != 0 => {
+            Ok(f) if matches!(trust, TreeTrust::HostOwned) && f.mode & 0o002 != 0 => {
                 Err(io::ErrorKind::PermissionDenied.into())
             }
             Ok(f) => Ok(Some(f.bytes)),
@@ -119,7 +122,7 @@ mod unix {
                 } else {
                     let f = read_stable_at(&dir, name.as_ref(), self.trust, self.remaining)
                         .map_err(io::Error::other)?;
-                    if matches!(self.trust, TreeTrust::HostOwned) && f.mode & 0o022 != 0 {
+                    if matches!(self.trust, TreeTrust::HostOwned) && f.mode & 0o002 != 0 {
                         return Err(io::ErrorKind::PermissionDenied.into());
                     }
                     self.remaining -= f.bytes.len() as u64;
