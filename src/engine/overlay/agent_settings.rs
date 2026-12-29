@@ -419,6 +419,7 @@ impl OverlayEngine {
         profile: &crate::engine::agent::profile_state::ProfileRunState,
         home: &str,
         materialize: bool,
+        login_files: &mut Vec<PathBuf>,
     ) -> Result<(Vec<OverlaySpec>, Vec<StagedCredentialFile>), EngineError> {
         let spec = def
             .profile_state
@@ -436,6 +437,7 @@ impl OverlayEngine {
                     materialize,
                     &mut staged,
                 )?;
+                login_files.extend(staged.iter().map(|file| file.path.clone()));
                 // CLAUDE_CONFIG_DIR places this file inside the writable
                 // directory, allowing the CLI's atomic replacements. The
                 // stored profile layout remains canonical; export maps the
@@ -457,6 +459,7 @@ impl OverlayEngine {
                 for file in (self.secret_files_provider)(agent) {
                     super::credential_file::write_secret_file(&root, &file)
                         .map_err(|e| EngineError::io(&root, e))?;
+                    login_files.push(root.join(&file.relative_path));
                 }
             }
             SettingsMount::Direct(_) | SettingsMount::Aw | SettingsMount::None => {}

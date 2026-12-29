@@ -13,6 +13,96 @@ use super::credential::SecretString;
 /// A live stream's held-back bytes, as registered with its set.
 type StreamBuffer = Weak<Mutex<Vec<u8>>>;
 
+/// A string in a login file is hidden when it has at least this many
+/// characters. Ordinary words, and the short names such files hold beside
+/// their tokens (`oauth`, `bearer`, a plan), are shorter and stay readable;
+/// tokens, keys and account identifiers are at least this long.
+pub const LOGIN_VALUE_MIN_CHARS: usize = 20;
+
+/// A larger login file is not read: it is no token store awman knows.
+const LOGIN_FILE_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The values to hide in output for one login file: every string value of
+/// its JSON of at least [`LOGIN_VALUE_MIN_CHARS`] characters, whatever its
+/// key. Comments are allowed, as Copilot writes them. A string that itself
+/// holds JSON is searched as well. In a file that is not JSON each word is a
+/// value (a bare token). An email address is not hidden: it
+/// is the one long value in these files that can be told from a secret by
+/// its form alone.
+pub fn login_values(contents: &[u8]) -> Vec<SecretString> {
+    fn strings(value: &serde_json::Value, found: &mut Vec<String>) {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => {
+                if let Ok(inner @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(text)
+                {
+                    strings(&inner, found);
+                }
+                found.push(text.clone());
+            }
+            Value::Array(items) => items.iter().for_each(|item| strings(item, found)),
+            Value::Object(fields) => fields.values().for_each(|field| strings(field, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    let text = std::str::from_utf8(contents).unwrap_or_default();
+    match crate::data::jsonc::parse_tolerant(text) {
+        Ok(value) => strings(&value, &mut found),
+        Err(_) => found.extend(
+            text.split(|c: char| c.is_whitespace() || "\"',".contains(c))
+                .map(str::to_owned),
+        ),
+    }
+    found
+        .into_iter()
+        .filter(|text| text.chars().count() >= LOGIN_VALUE_MIN_CHARS && !is_email(text))
+        .map(SecretString::new)
+        .collect()
+}
+
+/// `name@host.tld`, with only the characters that addresses commonly use.
+fn is_email(text: &str) -> bool {
+    let Some((name, host)) = text.split_once('@') else {
+        return false;
+    };
+    let plain = |part: &str, more: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || more.contains(c))
+    };
+    let tld = host.rsplit_once('.').map_or("", |(_, tld)| tld);
+    plain(name, "._%+-")
+        && plain(host, ".-")
+        && tld.len() >= 2
+        && tld.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// [`login_values`] of the login file at `path`, or of every file below a
+/// login folder, as it is now. Links are not followed. What is absent or
+/// cannot be read holds no value.
+pub fn login_values_at(path: &std::path::Path) -> Vec<SecretString> {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if metadata.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return Vec::new();
+        };
+        return entries
+            .flatten()
+            .flat_map(|entry| login_values_at(&entry.path()))
+            .collect();
+    }
+    if !metadata.is_file() || metadata.len() > LOGIN_FILE_MAX_BYTES {
+        return Vec::new();
+    }
+    std::fs::read(path)
+        .map(|contents| login_values(&contents))
+        .unwrap_or_default()
+}
+
 /// What must outlive this process about a run's set: a durable record of
 /// which values it holds, without the values (see
 /// [`redaction_proof`](super::redaction_proof)).
@@ -45,6 +135,9 @@ pub struct RedactionSet {
     /// Held-back plaintext of every live [`RedactionStream`] on this set, so
     /// retirement scrubs it at once rather than on the stream's next use.
     streams: Arc<Mutex<Vec<StreamBuffer>>>,
+    /// The last bytes that a person typed into the run's terminal, and when
+    /// the last of them was typed.
+    typed: Arc<Mutex<(Vec<u8>, Option<std::time::Instant>)>>,
 }
 
 impl RedactionSet {
@@ -54,8 +147,24 @@ impl RedactionSet {
     /// ordinary output without protecting anything meaningful.
     pub const MIN_LEN: usize = 1;
 
+    /// How much typed input is remembered for [`RedactionStream::for_terminal`].
+    const TYPED_KEPT: usize = 256;
+    /// A terminal echoes at once. Output that comes later than this after
+    /// the last typed byte is no echo.
+    const ECHO_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Remember what a person typed into the run's terminal. What they type
+    /// is theirs to show: see [`RedactionStream::for_terminal`].
+    pub fn typed(&self, bytes: &[u8]) {
+        let mut typed = self.typed.lock().unwrap_or_else(|e| e.into_inner());
+        typed.0.extend_from_slice(bytes);
+        let excess = typed.0.len().saturating_sub(Self::TYPED_KEPT);
+        typed.0.drain(..excess);
+        typed.1 = Some(std::time::Instant::now());
     }
 
     /// Register `secret`. Duplicates and values shorter than [`Self::MIN_LEN`]
@@ -194,9 +303,8 @@ impl RedactionSet {
         Self {
             inner: Arc::new(RwLock::new(kept)),
             retired: Arc::new(std::sync::atomic::AtomicBool::new(self.is_retired())),
-            streams: Default::default(),
             // A copy for comparison only: it proves nothing and has no ledger.
-            originals: Default::default(),
+            ..Self::default()
         }
     }
 
@@ -580,6 +688,10 @@ pub struct RedactionStream {
     masked: usize,
     /// The last emitted mark may still be extended by the next bytes.
     open: bool,
+    /// See [`Self::for_terminal`].
+    terminal: bool,
+    /// Leading bytes of `pending` already emitted as a typed echo.
+    shown: usize,
 }
 impl RedactionStream {
     pub fn new(set: RedactionSet) -> Self {
@@ -590,7 +702,37 @@ impl RedactionStream {
             pending,
             masked: 0,
             open: false,
+            terminal: false,
+            shown: 0,
         }
+    }
+    /// For the output of a terminal that a person types into. A terminal
+    /// echoes each typed character, and one that could begin a hidden value
+    /// would otherwise be held back until more output arrives. Held-back
+    /// bytes that are exactly what the person typed ([`RedactionSet::typed`])
+    /// are emitted at once and remembered: if the value goes on with bytes
+    /// that were not typed, the rest of it is still hidden. So a value that
+    /// someone types in full is shown, and a value that a program prints is
+    /// hidden, except for what the person typed just before
+    /// ([`RedactionSet::ECHO_WITHIN`]).
+    pub fn for_terminal(mut self) -> Self {
+        self.terminal = true;
+        self
+    }
+    fn release_typed(&mut self, pending: &[u8]) -> Vec<u8> {
+        if !self.terminal || self.masked > 0 || self.shown >= pending.len() {
+            return Vec::new();
+        }
+        let typed = self.set.typed.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = typed
+            .1
+            .is_some_and(|at| at.elapsed() <= RedactionSet::ECHO_WITHIN);
+        if !fresh || !typed.0.windows(pending.len()).any(|part| part == pending) {
+            return Vec::new();
+        }
+        let echo = pending[self.shown..].to_vec();
+        self.shown = pending.len();
+        echo
     }
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.drain(bytes, false)
@@ -607,6 +749,7 @@ impl RedactionStream {
         scrub_buffer(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()));
         self.masked = 0;
         self.open = false;
+        self.shown = 0;
     }
     fn drain(&mut self, bytes: &[u8], finished: bool) -> Vec<u8> {
         let shared = Arc::clone(&self.pending);
@@ -615,15 +758,19 @@ impl RedactionStream {
             scrub_buffer(&mut pending);
             self.masked = 0;
             self.open = false;
+            self.shown = 0;
             return RedactionSet::MARK.as_bytes().to_vec();
         }
         pending.extend_from_slice(bytes);
+        // A value that is typed whole is shown whole, its last byte included.
+        let echo = self.release_typed(&pending);
         let secrets = self.set.inner.read().unwrap_or_else(|e| e.into_inner());
         if self.set.is_retired() {
             drop(secrets);
             scrub_buffer(&mut pending);
             self.masked = 0;
             self.open = false;
+            self.shown = 0;
             return RedactionSet::MARK.as_bytes().to_vec();
         }
         let len = pending.len();
@@ -661,15 +808,23 @@ impl RedactionStream {
         }
         drop(secrets);
         if hold == 0 && !finished {
-            // Nothing can be released yet; keep the open-mark state as is.
-            return Vec::new();
+            // Nothing else can be released yet; keep the open-mark state as is.
+            return echo;
         }
-        let mut output = Vec::with_capacity(hold);
+        let mut output = echo;
         let mut at = 0;
         let mut open_after = false;
         let mut masked_after = 0;
+        // What was emitted as a typed echo is not emitted again.
+        let shown = self.shown;
+        let unshown = |from: usize, to: usize| from.max(shown).min(to)..to;
         for &(start, end) in merged.iter().take_while(|(start, _)| *start < hold) {
-            output.extend_from_slice(&pending[at..start]);
+            output.extend_from_slice(&pending[unshown(at, start)]);
+            if end <= shown {
+                // Typed whole and shown whole: there is nothing to mark.
+                at = end;
+                continue;
+            }
             if !(start == 0 && self.open) {
                 output.extend_from_slice(RedactionSet::MARK.as_bytes());
             }
@@ -682,11 +837,12 @@ impl RedactionStream {
                 break;
             }
         }
-        output.extend_from_slice(&pending[at..hold]);
+        output.extend_from_slice(&pending[unshown(at, hold)]);
         if finished {
             scrub_buffer(&mut pending);
             self.masked = 0;
             self.open = false;
+            self.shown = 0;
             return output;
         }
         pending[..hold].fill(0);
@@ -694,6 +850,8 @@ impl RedactionStream {
         zero_spare(&mut pending);
         self.masked = masked_after;
         self.open = open_after;
+        self.shown = shown.saturating_sub(hold);
+        output.extend(self.release_typed(&pending));
         output
     }
 }
@@ -762,6 +920,83 @@ mod tests {
     use super::*;
     use crate::data::execution_event::EventPayload;
     use serde_json::json;
+
+    fn found(contents: &str) -> Vec<String> {
+        let values = login_values(contents.as_bytes());
+        values.iter().map(|v| v.expose().to_owned()).collect()
+    }
+
+    #[test]
+    fn a_login_file_gives_its_long_strings_whatever_their_keys() {
+        let (at, below) = ("a".repeat(20), "b".repeat(19));
+        let inner = json!({"deep": [format!("inner-{at}")]}).to_string();
+        let file = json!({
+            "auth_mode": "chatgpt", "type": "oauth", "token_type": "bearer",
+            "access": format!("access-{at}"), "some new key": [{"x": at}],
+            "short": below, "expires": 4102444800000u64, "none": null,
+            "wrapped": inner,
+        });
+        let mut values = found(&file.to_string());
+        values.sort();
+        let mut expected = [
+            format!("access-{at}"),
+            at,
+            format!("inner-{}", "a".repeat(20)),
+            inner,
+        ];
+        expected.sort();
+        assert_eq!(values, expected);
+        // Characters are counted, not bytes.
+        assert!(found(&json!(["é".repeat(19)]).to_string()).is_empty());
+        assert_eq!(found(&json!(["é".repeat(20)]).to_string()).len(), 1);
+    }
+
+    #[test]
+    fn a_login_file_with_comments_gives_its_values_and_no_punctuation() {
+        let file = "// This file is managed automatically.\n{\n  \"tokens\": {\n    \"host\": \"synthetic-token-0123456789\"\n  }\n}\n";
+        assert_eq!(found(file), ["synthetic-token-0123456789"]);
+        // Also while it is only half written.
+        let set = RedactionSet::new();
+        for value in login_values(&file.as_bytes()[..file.len() - 4]) {
+            set.add(value);
+        }
+        assert_eq!(set.redact("fn main() {\n}\n"), "fn main() {\n}\n");
+        assert_eq!(set.redact("synthetic-token-0123456789"), "***");
+    }
+
+    #[test]
+    fn a_login_file_that_is_not_json_gives_its_long_words() {
+        assert_eq!(
+            found("  bare-token-0123456789\n"),
+            ["bare-token-0123456789"]
+        );
+        for ordinary in ["bearer\n", ""] {
+            assert!(found(ordinary).is_empty());
+        }
+        assert!(login_values(&[0xff; 40]).is_empty());
+    }
+
+    #[test]
+    fn a_login_path_is_a_file_or_every_file_below_a_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("logins");
+        std::fs::create_dir_all(folder.join("server")).unwrap();
+        std::fs::write(folder.join("one"), "first-token-0123456789").unwrap();
+        let second = json!({"kind": "oauth", "token": "second-token-0123456789"});
+        std::fs::write(folder.join("server/two.json"), second.to_string()).unwrap();
+        let at = |path: &std::path::Path| {
+            let values = login_values_at(path);
+            let mut values: Vec<_> = values.iter().map(|v| v.expose().to_owned()).collect();
+            values.sort();
+            values
+        };
+        assert_eq!(
+            at(&folder),
+            ["first-token-0123456789", "second-token-0123456789"]
+        );
+        assert_eq!(at(&folder.join("one")), ["first-token-0123456789"]);
+        assert!(at(&root.path().join("absent")).is_empty());
+    }
 
     #[test]
     fn all_event_payloads_and_nested_results_use_the_generic_string_walk() {
@@ -1183,5 +1418,104 @@ mod stream_tests {
             let set = set_of(&refs);
             prop_assert_eq!(stream(&set, &input, &cuts), whole(&set, &input));
         }
+    }
+}
+
+#[cfg(test)]
+mod typed_echo_tests {
+    use super::*;
+
+    const VALUE: &str = "sk-synthetic-typed-echo-canary";
+
+    fn terminal() -> (RedactionSet, RedactionStream) {
+        let set = RedactionSet::new();
+        set.add(SecretString::new(VALUE));
+        let stream = RedactionStream::new(set.clone()).for_terminal();
+        (set, stream)
+    }
+
+    fn text(bytes: Vec<u8>) -> String {
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn an_echoed_character_that_begins_a_hidden_value_waits_unless_it_was_typed() {
+        let (set, mut stream) = terminal();
+        assert_eq!(text(stream.feed(b"$ s")), "$ ");
+        assert_eq!(text(stream.feed(b"x")), "sx");
+        set.typed(b"s");
+        assert_eq!(text(stream.feed(b"s")), "s");
+        // Other streams of the run keep holding it back.
+        let mut log = RedactionStream::new(set);
+        assert_eq!(text(log.feed(b"s")), "");
+    }
+
+    #[test]
+    fn a_typed_value_shows_at_once_character_by_character() {
+        let (set, mut stream) = terminal();
+        for byte in VALUE.bytes() {
+            set.typed(&[byte]);
+            assert_eq!(stream.feed(&[byte]), [byte]);
+        }
+        assert_eq!(text(stream.feed(b"\r\n")), "\r\n");
+        assert_eq!(text(stream.finish()), "");
+    }
+
+    #[test]
+    fn a_printed_value_is_hidden_also_byte_by_byte_and_after_a_typed_beginning() {
+        let (set, mut stream) = terminal();
+        // Printed in pieces, nothing typed.
+        let mut seen = String::new();
+        for byte in format!("{VALUE}\n").bytes() {
+            seen += &text(stream.feed(&[byte]));
+        }
+        assert_eq!(seen, "***\n");
+        // The person typed its first three characters; the program goes on.
+        set.typed(b"sk-");
+        let mut seen = text(stream.feed(b"sk-"));
+        assert_eq!(seen, "sk-");
+        for byte in format!("{}\n", &VALUE[3..]).bytes() {
+            seen += &text(stream.feed(&[byte]));
+        }
+        assert_eq!(seen, "sk-***\n");
+        // Printed whole right after: typed text elsewhere changes nothing.
+        assert_eq!(text(stream.feed(format!("{VALUE}\n").as_bytes())), "***\n");
+    }
+
+    #[test]
+    fn what_was_typed_earlier_is_no_echo_when_a_program_prints_it_later() {
+        let (set, mut stream) = terminal();
+        set.typed(VALUE.as_bytes());
+        set.typed.lock().unwrap().1 =
+            std::time::Instant::now().checked_sub(RedactionSet::ECHO_WITHIN * 2);
+        assert_eq!(text(stream.feed(format!("{VALUE}\n").as_bytes())), "***\n");
+    }
+}
+
+#[cfg(test)]
+mod login_email_tests {
+    use super::*;
+
+    #[test]
+    fn an_email_address_in_a_login_file_stays_readable_and_other_long_values_do_not() {
+        let file = br#"{"email":"synthetic.person+tag@example-mail.org",
+            "account":"11111111-2222-3333-4444-555555555555",
+            "url":"https://user:synthetic-pass@example.org/x",
+            "almost":"synthetic-secret-with@sign.and-more/part",
+            "token":"synthetic-token-0123456789"}"#;
+        let mut hidden: Vec<String> = login_values(file)
+            .iter()
+            .map(|value| value.expose().to_owned())
+            .collect();
+        hidden.sort();
+        assert_eq!(
+            hidden,
+            [
+                "11111111-2222-3333-4444-555555555555",
+                "https://user:synthetic-pass@example.org/x",
+                "synthetic-secret-with@sign.and-more/part",
+                "synthetic-token-0123456789",
+            ]
+        );
     }
 }

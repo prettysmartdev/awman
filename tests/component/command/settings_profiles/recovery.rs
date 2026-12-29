@@ -768,6 +768,41 @@ async fn a_run_lost_before_its_launch_frees_the_profile() {
     world.resume(EARLIER).await.unwrap();
 }
 
+/// Only a run that was never launched is proven by having no redaction
+/// record. A launched one without it may have been given anything, so nothing
+/// of its history is published.
+#[tokio::test]
+async fn a_launched_run_without_a_redaction_record_is_refused() {
+    for launched in [true, false] {
+        let world = World::new().await;
+        world.offer(&[HOST], &[]);
+        let mut p = world.launch(true).await;
+        let said = if launched { &[HOST][..] } else { &[] };
+        world.write_history(&p, said);
+        if launched {
+            p.launch_attempted().unwrap();
+        }
+        p.observe_native_session(NativeSessionId::parse(LOST).unwrap())
+            .unwrap();
+        let id = p.execution_id().clone();
+        drop(p);
+        let owner = world.manifest().owner.unwrap();
+        assert_eq!(owner.launch_attempted, launched);
+        assert!(!owner.redaction_required);
+        assert!(!world.lease().redaction_record_path(&id).exists());
+
+        let outcome = world.recover(&id).await;
+        if launched {
+            assert_eq!(outcome, discarded());
+            assert!(!world.lease().run_dir(&id).exists());
+            world.assert_refused().await;
+        } else {
+            assert_eq!(outcome, Outcome::Published { generation: 3 });
+            world.resume(LOST).await.unwrap();
+        }
+    }
+}
+
 /// One saved conversation for each built-in agent that can resume one after a
 /// headless run. `Err` says why an agent has none.
 fn sample(agent: &str) -> Result<(String, String), &'static str> {

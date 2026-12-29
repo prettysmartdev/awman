@@ -157,6 +157,9 @@ impl StagedSettings {
 pub struct ResolvedOverlays {
     pub overlays: Vec<OverlaySpec>,
     pub credentials: Vec<StagedCredentialFile>,
+    /// The login files and folders that awman copied or wrote into this
+    /// launch's private settings.
+    pub login_files: Vec<PathBuf>,
     pub settings: Vec<StagedSettings>,
     pub settings_skills: Vec<crate::engine::container::options::SettingsSkillMount>,
     pub skill_warnings: Vec<crate::data::skill_warning::SkillWarning>,
@@ -547,6 +550,7 @@ impl OverlayEngine {
             .map_err(|e| EngineError::Config(format!("lease mount scope: {e}")))?;
         let mut by_key: HashMap<String, OverlaySpec> = HashMap::new();
         let mut staged_credentials = Vec::new();
+        let mut login_files = Vec::new();
         let mut settings = Vec::new();
         let mut settings_keys = std::collections::HashSet::new();
         // (settings mount, skill mount) guest paths, validated below.
@@ -648,6 +652,7 @@ impl OverlayEngine {
                     profile,
                     container_home,
                     request.materialize_credentials,
+                    &mut login_files,
                 )?
             } else {
                 (Vec::new(), Vec::new())
@@ -680,6 +685,17 @@ impl OverlayEngine {
                     },
                 )?;
                 agent_overlays.extend(staged_settings.iter().map(StagedSettings::overlay));
+                let logins = definition
+                    .host_settings
+                    .iter()
+                    .flat_map(|spec| &spec.login_paths);
+                for login in logins {
+                    login_files.extend(staged_settings.iter().filter_map(|staged| {
+                        let inside = Path::new(login).strip_prefix(&staged.relative).ok()?;
+                        let path = staged.guard.host_path().join(inside);
+                        path.symlink_metadata().is_ok().then_some(path)
+                    }));
+                }
                 settings = staged_settings;
                 staged.extend(credentials);
             }
@@ -825,6 +841,7 @@ impl OverlayEngine {
         Ok(ResolvedOverlays {
             overlays: out,
             credentials: staged_credentials,
+            login_files,
             settings,
             settings_skills,
             skill_warnings,

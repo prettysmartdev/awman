@@ -319,8 +319,10 @@ impl ExecBridge {
             None
         };
         let input_control = control.clone();
+        let typed = redaction.clone();
         let input_task = tokio::spawn(async move {
             while let Some(bytes) = io.stdin_rx.recv().await {
+                typed.typed(&bytes);
                 if input_control.send(Control::Stdin(bytes)).is_err() {
                     break;
                 }
@@ -389,6 +391,10 @@ impl ExecBridge {
         let mut prompt_files = ObservedPromptFiles(prompt_files);
         let mut stdout_status = ProgramStatusStream::new(program_status.clone(), status_config)
             .with_redaction(redaction.clone());
+        // A protocol client types nothing.
+        if acp_gates.is_none() {
+            stdout_status = stdout_status.for_terminal();
+        }
         let mut stderr_status = ProgramStatusStream::new(program_status.clone(), status_config)
             .with_redaction(redaction.clone());
         let query_control = control.clone();
@@ -659,7 +665,9 @@ async fn serve_client(
     let (mut reader, mut writer) = stream.into_split();
     let mut stdout_scanner =
         ProgramStatusStream::new(ProgramStatusTracker::shared(), Default::default())
-            .with_redaction(redaction.clone());
+            .with_redaction(redaction.clone())
+            .for_terminal();
+    let typed = redaction.clone();
     let mut stderr_scanner =
         ProgramStatusStream::new(ProgramStatusTracker::shared(), Default::default())
             .with_redaction(redaction);
@@ -672,7 +680,7 @@ async fn serve_client(
         loop {
             tokio::select! {
                 frame=&mut frame=>{match frame {
-                    Ok((Tag::Stdin,bytes))=>{if control.send(Control::Stdin(bytes)).is_err(){return;}},
+                    Ok((Tag::Stdin,bytes))=>{typed.typed(&bytes);if control.send(Control::Stdin(bytes)).is_err(){return;}},
                     Ok((Tag::Resize,bytes)) if parse_resize(&bytes).is_some()=>{let (cols,rows)=parse_resize(&bytes).unwrap_or_default();let _=control.send(Control::Resize(cols,rows));},
                     _=>return,
                 } break;},

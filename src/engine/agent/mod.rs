@@ -2247,6 +2247,7 @@ impl AgentEngine {
         let crate::engine::overlay::ResolvedOverlays {
             overlays,
             credentials: staged_credentials,
+            login_files,
             settings,
             settings_skills,
             mut skill_warnings,
@@ -2408,6 +2409,7 @@ impl AgentEngine {
             }
             options.push(ContainerOption::Overlay(spec));
         }
+        options.extend(login_files.into_iter().map(ContainerOption::LoginFile));
         for staged in staged_credentials {
             let Some(spec) = crate::engine::auth::keychain::refreshable_spec_for(&staged.agent)
             else {

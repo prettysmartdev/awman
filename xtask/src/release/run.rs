@@ -1141,11 +1141,18 @@ fn run_invocation(
     }
 }
 
+/// The digest of this program's file, read once: every invocation in one
+/// process is the same controller.
 fn controller_sha256() -> String {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| sha256_file(&p).ok())
-        .unwrap_or_default()
+    static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIGEST
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| sha256_file(&p).ok())
+                .unwrap_or_default()
+        })
+        .clone()
 }
 
 fn remaining(j: &Journal, plan: &Plan) -> (BTreeSet<&'static str>, Vec<String>) {
