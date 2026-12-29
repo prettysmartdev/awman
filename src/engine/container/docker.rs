@@ -803,24 +803,40 @@ fn attach_output_redaction(
     id: &str,
 ) -> Result<crate::engine::auth::redaction::RedactionSet, EngineError> {
     let set = crate::engine::auth::redaction::RedactionSet::new();
-    let label = format!(
-        "{{{{index .Config.Labels \"{}\"}}}}",
-        super::options::OUTPUT_SECRET_ENV_LABEL
-    );
-    let output = crate::engine::host_cli::checked_output(
-        cli.command().args(["inspect", "--format", &label, id]),
-        cli.bin,
-        crate::engine::host_cli::CLI_TIMEOUT,
-    )?;
-    if !output.status.success() {
-        return Err(EngineError::Container(
-            "cannot inspect output protection for attach".into(),
-        ));
+    let label = |name: &str| -> Result<String, EngineError> {
+        let format = format!("{{{{index .Config.Labels \"{name}\"}}}}");
+        let output = crate::engine::host_cli::checked_output(
+            cli.command().args(["inspect", "--format", &format, id]),
+            cli.bin,
+            crate::engine::host_cli::CLI_TIMEOUT,
+        )?;
+        if !output.status.success() {
+            return Err(EngineError::Container(
+                "cannot inspect output protection for attach".into(),
+            ));
+        }
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        // Older containers have no such label.
+        Ok(if value == "<no value>" {
+            String::new()
+        } else {
+            value
+        })
+    };
+    // The launch's login files, with the values they hold now.
+    let files = label(super::options::OUTPUT_SECRET_FILES_LABEL)?;
+    if !files.is_empty() {
+        let paths: Vec<PathBuf> = serde_json::from_str(&files).map_err(|_| {
+            EngineError::Container("invalid output protection metadata for attach".into())
+        })?;
+        for path in &paths {
+            for value in crate::engine::auth::redaction::login_values_at(path) {
+                set.add(value);
+            }
+        }
     }
-    let names = String::from_utf8_lossy(&output.stdout);
-    let names = names.trim();
-    // Older containers have no grant-name label.
-    if names.is_empty() || names == "<no value>" {
+    let names = label(super::options::OUTPUT_SECRET_ENV_LABEL)?;
+    if names.is_empty() {
         return Ok(set);
     }
     if !names.split(',').all(is_env_var_name) {

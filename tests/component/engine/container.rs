@@ -296,6 +296,13 @@ async fn native_docker_attach_recovers_env_redaction_before_output_and_failure_t
         ])
         .stdout("CURSOR_API_KEY\n");
     docker
+        .on(&[
+            "inspect",
+            "--format",
+            "{{index .Config.Labels \"awman.output-secret-files\"}}",
+        ])
+        .stdout("<no value>\n");
+    docker
         .on(&["inspect", "--format", "{{json .Config.Env}}"])
         .stdout(&serde_json::to_string(&vec![format!("CURSOR_API_KEY={KEY}")]).unwrap());
     docker
@@ -344,5 +351,127 @@ async fn native_docker_attach_recovers_env_redaction_before_output_and_failure_t
         .on(&["inspect", "--format", "{{json .Config.Env}}"])
         .stdout("[]\n");
     assert!(runtime.attach(&handle).is_err());
+    s.finish();
+}
+
+/// What a second awman sees when it attaches to a container that prints
+/// `printed` and then fails: its stdout, stderr and failure tail. `label` is
+/// the container's list of login files.
+#[cfg(unix)]
+pub(crate) async fn attached_output(
+    s: &awman_test_support::TestSandbox,
+    docker: &awman_test_support::fakes::FakeCli,
+    label: Option<&str>,
+    printed: &str,
+) -> [String; 3] {
+    use awman::data::message::{UserMessage, UserMessageSink};
+    use awman::data::session::AgentHandle;
+    use awman::engine::agent_runtime::{AgentFrontend, AgentIo, AgentProgress, AgentStatus};
+    struct Frontend(Option<AgentIo>);
+    impl UserMessageSink for Frontend {
+        fn write_message(&mut self, _: UserMessage) {}
+        fn replay_queued(&mut self) {}
+    }
+    impl AgentFrontend for Frontend {
+        fn report_status(&mut self, _: AgentStatus) {}
+        fn report_progress(&mut self, _: AgentProgress) {}
+        fn take_io(&mut self) -> AgentIo {
+            self.0.take().unwrap()
+        }
+    }
+    let protection = serde_json::json!({
+        "Mounts": [],
+        "Config": {"Labels": {
+            awman::data::git_layout::GIT_PROTECTION_LABEL:
+                awman::data::git_layout::git_protection_identity(&[])
+        }}
+    });
+    docker
+        .on(&["inspect", "--format", "{{json .}}"])
+        .stdout(&protection.to_string());
+    for (name, value) in [("env", None), ("files", label)] {
+        let format = format!("{{{{index .Config.Labels \"awman.output-secret-{name}\"}}}}");
+        // Docker's answer for a label that a container does not have.
+        let value = format!("{}\n", value.unwrap_or("<no value>"));
+        docker.on(&["inspect", "--format", &format]).stdout(&value);
+    }
+    docker
+        .on(&["attach"])
+        .stdout(&format!("{printed}\n"))
+        .stderr(&format!("{printed}\n"))
+        .exit(1);
+    let mut env = s.env().clone();
+    env.set("AWMAN_TEST_DOCKER", "1");
+    let env = env.iter().map(|(key, value)| {
+        let text = |part: &std::ffi::OsStr| part.to_string_lossy().into_owned();
+        (text(key), text(value))
+    });
+    let env = awman::data::config::env::EnvSnapshot::from_full_env(env.collect());
+    let runtime = awman::engine::container::ContainerRuntime::docker_in(env);
+    let instance = runtime
+        .attach(&AgentHandle {
+            id: "fixture".into(),
+            name: "fixture".into(),
+            image_tag: "awman-fixture".into(),
+            started_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    let (stdout, mut out) = tokio::sync::mpsc::unbounded_channel();
+    let (stderr, mut err) = tokio::sync::mpsc::unbounded_channel();
+    let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+    let io = AgentIo {
+        stdout,
+        stderr,
+        stdin_tx,
+        stdin_rx,
+        resize: None,
+        initial_size: None,
+    };
+    let mut execution = instance
+        .run_with_frontend(Box::new(Frontend(Some(io))))
+        .unwrap();
+    let tail = execution.output_tail().unwrap();
+    assert_eq!(execution.wait().await.unwrap().exit_code, 1);
+    assert!(tail.wait_for_writers(std::time::Duration::from_secs(3)));
+    let text = |received: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>| {
+        let mut bytes = Vec::new();
+        while let Ok(more) = received.try_recv() {
+            bytes.extend(more);
+        }
+        String::from_utf8(bytes).unwrap()
+    };
+    [text(&mut out), text(&mut err), tail.snapshot_text()]
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attach_hides_a_printed_login_of_every_agent() {
+    use crate::security::login_values::LOGINS;
+    for login in LOGINS {
+        let s = crate::support::sandbox(
+            "engine::container::attach_hides_a_printed_login_of_every_agent",
+        );
+        let docker = s.install_fake(crate::support::fake_cli_exe(), "docker");
+        let staged = s.work().join(login.file);
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, login.contents()).unwrap();
+        let label = serde_json::json!([s.work().join("removed-since"), staged]).to_string();
+        for text in attached_output(&s, &docker, Some(&label), &login.printed()).await {
+            login.assert_hidden(&text);
+        }
+        s.finish();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attach_works_without_a_list_of_login_files() {
+    let s =
+        crate::support::sandbox("engine::container::attach_works_without_a_list_of_login_files");
+    let docker = s.install_fake(crate::support::fake_cli_exe(), "docker");
+    let printed = "ordinary output with a-long-but-ordinary-identifier";
+    for text in attached_output(&s, &docker, None, printed).await {
+        assert!(text.contains(printed), "{text}");
+    }
     s.finish();
 }

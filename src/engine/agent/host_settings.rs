@@ -21,6 +21,11 @@ pub struct HostSettingsSpec {
     pub excluded_names: Vec<String>,
     /// Additional native skill discovery roots replaced in named projects.
     pub skill_paths: Vec<String>,
+    /// HOME-relative files and folders of the private copy that hold the
+    /// agent's login, whether copied from `paths` or written by awman. Their
+    /// values are hidden in output
+    /// ([`login_values`](crate::engine::auth::redaction::login_values)).
+    pub login_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

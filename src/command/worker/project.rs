@@ -131,6 +131,8 @@ impl AdmittedProjectJob {
             // Credentials: refused below unless empty.
             agent_credentials: _,
             refreshable_credentials: _,
+            // Read for output protection only; they add no mount.
+            login_files: _,
             env_passthrough: _,
             env_overrides: _,
             resolved_env_grants: _,

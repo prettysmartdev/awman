@@ -560,6 +560,11 @@ impl ProgramStatusStream {
         }
         self
     }
+    /// See [`RedactionStream::for_terminal`](crate::engine::auth::redaction::RedactionStream::for_terminal).
+    pub fn for_terminal(mut self) -> Self {
+        self.redaction = self.redaction.map(|stream| stream.for_terminal());
+        self
+    }
     pub fn new(tracker: SharedProgramStatusTracker, config: ProgramStatusBridgeConfig) -> Self {
         Self {
             scanner: Osc7501Scanner::new(),
