@@ -290,6 +290,24 @@ impl RedactionSet {
         Ok(())
     }
 
+    /// An independent copy without the values shorter than `min` characters.
+    /// A retired set stays retired, so the copy withholds everything too.
+    /// Later registrations on `self` are not followed.
+    pub fn at_least(&self, min: usize) -> Self {
+        let secrets = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let kept = secrets
+            .iter()
+            .filter(|s| s.expose().chars().count() >= min)
+            .cloned()
+            .collect();
+        Self {
+            inner: Arc::new(RwLock::new(kept)),
+            retired: Arc::new(std::sync::atomic::AtomicBool::new(self.is_retired())),
+            // A copy for comparison only: it proves nothing and has no ledger.
+            ..Self::default()
+        }
+    }
+
     /// Replace every exact occurrence of a registered secret with [`Self::MARK`].
     pub fn redact(&self, text: &str) -> String {
         if self.retired.load(std::sync::atomic::Ordering::SeqCst) {

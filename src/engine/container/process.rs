@@ -954,6 +954,9 @@ impl ExecutionBackend for ContainerExecution {
 }
 
 pub(super) fn verify_mount_sources(options: &ResolvedContainerOptions) -> Result<(), EngineError> {
+    if let Some(check) = &options.aw_verification {
+        check.verify()?;
+    }
     options.validate_read_only_workspace()?;
     if let Some(view) = &options.project_workspace {
         options.validate_project_workspace(view)?;

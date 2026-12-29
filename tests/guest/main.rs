@@ -6,6 +6,7 @@
 
 mod support;
 
+mod aw;
 mod boot;
 mod builder;
 mod exec;

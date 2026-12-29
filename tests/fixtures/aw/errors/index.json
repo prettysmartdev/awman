@@ -1,0 +1,11 @@
+{
+  "note": "Derived from the message, code, exit class and help strings in upstream crates/aw-command/src/error.rs and the plain layout in crates/aw-cli/src/render.rs; not captured from a binary. Location lines and source excerpts must be re-captured from the published v0.3.0 binary in Pass B. awman must forward aw's text unchanged and must not parse it for control flow; tests assert pass-through and exit codes only.",
+  "exit_classes": { "runtime": 1, "usage": 2, "integrity": 3, "not_found": 4, "interrupted": 130 },
+  "errors": [
+    { "code": "AW0114", "file": "AW0114-missing-secret.txt", "exit": 2, "when": "a secret reference names an unset (or empty) variable when hooks start" },
+    { "code": "AW0162", "file": "AW0162-add-dir-not-taken.txt", "exit": 2, "when": "--add-dir is given and no hook has an fs grant of {add-dir}" },
+    { "code": "AW0152", "file": "AW0152-manifest-untrusted.txt", "exit": 2, "when": "an unchosen manifest is not approved as it now is and nobody can be asked" },
+    { "code": "AW0500", "file": "AW0500-unknown-flag.txt", "exit": 2, "when": "a hook flag such as --approval, --model or --append-system whose hook or setting the manifest removed" },
+    { "code": "AW0509", "file": "AW0509-session-manifest.txt", "exit": 2, "when": "--resume ID with an explicit manifest that is not the recorded one" }
+  ]
+}

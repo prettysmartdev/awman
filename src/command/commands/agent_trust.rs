@@ -281,6 +281,12 @@ pub enum TrustOutcome {
 /// The default refuses: only a frontend with a person at it (the interactive
 /// CLI and the TUI) overrides it.
 pub trait AgentTrustFrontend {
+    fn confirm_aw_manifest(
+        &mut self,
+        _prompt: &Prompt<TrustDecision>,
+    ) -> Result<TrustDecision, CommandError> {
+        Err(EngineError::from(crate::engine::agent::aw::Refusal::Untrusted).into())
+    }
     /// Show `review` (its `render()` is `prompt.body`) and ask.
     fn confirm_agent_definition(
         &mut self,
@@ -424,14 +430,18 @@ fn first_party_settings_owner(dir: &str, own: &str) -> Option<(&'static str, Str
             return None;
         }
         let settings = match first_party(agent)?.settings_mount {
-            SettingsMount::Direct(d) => d,
-            SettingsMount::Claude => ".claude".to_string(),
-            SettingsMount::Antigravity => ".gemini".to_string(),
+            SettingsMount::Direct(d) => vec![d],
+            SettingsMount::Claude => vec![".claude".to_string()],
+            SettingsMount::Antigravity => vec![".gemini".to_string()],
+            SettingsMount::Aw => crate::engine::agent::aw::home::CONFIG_ROOTS
+                .map(String::from)
+                .to_vec(),
             SettingsMount::None => return None,
         };
-        let overlaps =
-            Path::new(dir).starts_with(&settings) || Path::new(&settings).starts_with(dir);
-        overlaps.then_some((*agent, settings))
+        let owned = settings.into_iter().find(|settings| {
+            Path::new(dir).starts_with(settings) || Path::new(settings).starts_with(dir)
+        })?;
+        Some((*agent, owned))
     })
 }
 

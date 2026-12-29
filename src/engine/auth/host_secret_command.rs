@@ -33,6 +33,7 @@ pub const HOST_SECRET_MAX_STDOUT_BYTES: usize = 8 * 1024;
 pub const HOST_SECRET_MAX_STDERR_SHOWN: usize = 4 * 1024;
 /// Known code agents, compared case-insensitively against the file name of argv[0] AND of its canonical target.
 pub const REFUSED_AGENT_BINARIES: &[&str] = &[
+    "aw",
     "claude",
     "codex",
     "opencode",

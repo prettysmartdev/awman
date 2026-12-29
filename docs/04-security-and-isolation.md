@@ -87,7 +87,7 @@ Settings, overlay, context, prompt and skill mounts keep their own boundaries de
 
 The one place awman runs an agent program on your host is the readiness and credential-refresh ping. It runs only for four reasons: `awman ready` with the full checks (not `--prepare-only`, which reports authentication as `not_checked` and never pings); the credential-refresh monitor keeping a live session's token fresh; a workflow step about to start with a credential close to expiry; and, at most once per step, recovery after a step fails with an authentication error the agent recognizes. It sends a fixed greeting only: no task, no repository content, and an empty private working directory.
 
-awman chooses the program conservatively. Only absolute entries of your `PATH` are considered, each is resolved to its real location, and anything that resolves inside the current repository, the working directory or a linked worktree of the repository (including a symbolic link pointing there) is refused; later `PATH` entries are tried. The program that was checked is the program that runs. There is no fallback to a bare name or a relative path. Results are reported truthfully: a missing agent is `not installed`, a refused one is `refused: resolves inside the checkout`, and neither counts as authenticated or blocks container work. A refresh with no session context to resolve against does not run anything and reports a stale refresh. Custom agents that declare `[ping]` follow their own approval rule (see [The optional host check](15-custom-agents.md#the-optional-host-check-ping)).
+awman chooses the program conservatively. Only absolute entries of your `PATH` are considered, each is resolved to its real location, and anything that resolves inside the current repository, the working directory or a linked worktree of the repository (including a symbolic link pointing there) is refused; later `PATH` entries are tried. The program that was checked is the program that runs. There is no fallback to a bare name or a relative path. Results are reported truthfully: a missing agent is `not installed`, a refused one is `refused: resolves inside the checkout`, and neither counts as authenticated or blocks container work. A refresh with no session context to resolve against does not run anything and reports a stale refresh. For [aw](03-agent-sessions.md#aw-agent-wasm), which has no login to refresh, only `awman ready` runs the check. An empty directory is not enough to keep aw away from repository settings, so awman also removes variables that would select a manifest, component or state location (`AW_MANIFEST`, `AW_HOME`, `AW_DEV_COMPONENTS`, `XDG_*_HOME` and related). It runs the check only when your default manifest and everything it loads are outside the repository and grant no programs or extra file access; otherwise it reports the check as unavailable and runs nothing. Custom agents that declare `[ping]` follow their own approval rule (see [The optional host check](15-custom-agents.md#the-optional-host-check-ping)).
 
 ### Private files
 
@@ -103,6 +103,22 @@ awman's own state (the data directory and files holding credentials, profiles an
 - **No shell.** Commands are argv arrays and install steps are written into the image build in a form that cannot run outside their own `RUN` step.
 - **Host-path deny-list.** A definition cannot mount `.ssh`, `.gnupg`, `.aws`, `.azure`, `.config/gcloud`, `.kube`, `.docker`, `.awman`, `.netrc`, `.git-credentials`, `.config/gh`, `.password-store`, `.local/share/keyrings` or `Library/Keychains` — or any directory above, inside, or symlinked onto them — as its settings directory. The same holds for awman's actual data directory and the real targets of these directories when they are themselves relocated by a symlink.
 - **Your Dockerfile, your responsibility.** If you [take ownership](15-custom-agents.md#taking-ownership-of-a-rendered-dockerfile) of a rendered Dockerfile by removing its header line, awman builds it as written and no longer checks it against the approved definition.
+
+---
+
+## aw manifests
+
+An [aw](03-agent-sessions.md#aw-agent-wasm) manifest chooses the code that runs with your model keys, so awman treats repository-controlled manifests like custom agent definitions:
+
+- **Approval before launch.** A manifest, lock, local component, plugin or process configuration that lives where an agent can write to it needs your approval, even when you select it with `-m` or `AW_MANIFEST`. So does a repository setting that points aw at a different manifest or directory. A setup made only of files in your host aw home does not.
+- **The approval covers exact contents.** Any change asks again, including the creation of a file that was absent. The check is repeated for every workflow step and retry, in the worktree that runs.
+- **What was reviewed is what aw loads.** awman starts aw with a record of the reviewed files, and aw compares what it loads against it. A change that widens permissions makes aw ask you, or stop, before any component runs.
+- **No unattended approval.** `--yes`, `--yolo`, API, worker and Squad runs never approve. Declining stops the launch; awman does not switch to another manifest.
+- **Separate store.** Approvals are in `~/.awman/trusted-aw-manifests.json`. They never count as custom agent approvals, and the reverse.
+
+Once the session is running, aw's own approval rules apply to what the agent does.
+
+**Profiles keep history only.** An aw [settings profile](03-agent-sessions.md#settings-profiles) retains validated conversation records. It never retains manifests, plugins, forks, trust records, logs, caches or hook state, so earlier "always" approvals do not carry over to a resumed session. A session whose state cannot be safely removed is not offered for resume.
 
 ---
 

@@ -10,7 +10,7 @@ use super::definition::{
     PlanConfigGuard, SelectorArity, SessionStorageDir, SettingsMount, SystemPromptMode,
 };
 
-/// The eight built-in agents. Same slice as the Layer 0 constant so Layer 0
+/// The built-in agents. Same slice as the Layer 0 constant so Layer 0
 /// (discovery, reserved stems) and Layer 1 agree without an import in the
 /// wrong direction.
 pub const FIRST_PARTY_AGENTS: &[&str] =
@@ -75,7 +75,7 @@ fn base(name: &str, display_name: &str) -> AgentDefinition {
         // the prompt delivery below, never by this custom-definition switch.
         projects: true,
         additional_dirs: match name {
-            "claude" | "codex" | "copilot" | "antigravity" => {
+            "aw" | "claude" | "codex" | "copilot" | "antigravity" => {
                 AdditionalDirsMode::Flag("--add-dir".into())
             }
             _ => AdditionalDirsMode::Unsupported,
@@ -122,9 +122,13 @@ fn base(name: &str, display_name: &str) -> AgentDefinition {
         repo_skill_discovery: None,
         credential_source: CredentialSource::None,
         ping_argv: None,
+        ping_environment: super::definition::PingEnvironment::Snapshot,
         static_env: Vec::new(),
+        home_env: Vec::new(),
+        add_awman_dir: false,
         auth_env: Vec::new(),
         deprecation_note: None,
+        reserved_flags: &[],
         strict_modes: false,
         mode_refusals: Vec::new(),
         headless_only_flags: Vec::new(),
@@ -135,11 +139,51 @@ fn base(name: &str, display_name: &str) -> AgentDefinition {
     }
 }
 
+/// Manifest admission belongs to the reserved built-in, never to an
+/// arbitrary custom executable with a similar entrypoint.
+pub(crate) fn requires_aw_manifest(name: &str) -> bool {
+    name == "aw"
+}
+
 /// The definition of a built-in agent. `None` for any other name, including
 /// a former built-in that is now an example custom definition.
 /// Pure: no I/O.
 pub fn first_party(name: &str) -> Option<AgentDefinition> {
     Some(match name {
+        "aw" => AgentDefinition {
+            headless_prompt_in_argv: true,
+            headless_prompt_flag: Some("-p".into()),
+            interactive_seed_delivery: InteractiveSeedDelivery::Flag("--message".into()),
+            yolo_flags: strings(&["--approval", "allow-all"]),
+            strict_modes: true,
+            mode_refusals: vec![ModeRefusal {
+                mode: PermissionMode::Auto,
+                reason: "agent 'aw' has no equivalent of --auto. Use native approvals or explicitly select --yolo".into(),
+            }],
+            reserved_flags: &[
+                "-s", "--stdio", "-p", "--prompt", "--message", "--resume", "--approval", "--",
+            ],
+            system_prompt_delivery: SystemPromptMode::AppendValue { flag: "--append-system".into() },
+            session_storage_dirs: vec![SessionStorageDir {
+                home_relative_path: ".local/state/aw".into(),
+                env_var: Some("AW_STATE_DIR".into()),
+                config_override: None,
+                seed_from_home: None,
+            }],
+            settings_mount: SettingsMount::Aw,
+            // Without these a mounted `~/.aw` would move both roles inside
+            // itself and hide the image's warmed cache.
+            home_env: vec![
+                ("AW_CACHE_DIR".into(), ".cache/aw".into()),
+                ("AW_DATA_DIR".into(), ".local/share/aw".into()),
+            ],
+            add_awman_dir: true,
+            skills_mount: Some(".agents/skills".into()),
+            repo_skill_discovery: Some(strings(&[".agents/skills", "skills"])),
+            ping_argv: Some(strings(&["aw", "-p"])),
+            ping_environment: super::definition::PingEnvironment::AwHostSetup,
+            ..base("aw", "aw")
+        },
         "claude" => AgentDefinition {
             // End variadic options such as --add-dir before the task operand.
             interactive_seed_delivery: InteractiveSeedDelivery::Flag("--".into()),
@@ -562,6 +606,7 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
 fn automation_adapter(name: &str) -> Option<crate::data::automation::AutomationAdapterKind> {
     use crate::data::automation::AutomationAdapterKind as A;
     Some(match name {
+        "aw" => A::Aw,
         "claude" => A::Claude,
         "codex" => A::Codex,
         "opencode" => A::Opencode,
@@ -577,7 +622,7 @@ fn automation_adapter(name: &str) -> Option<crate::data::automation::AutomationA
 fn resume_spec(name: &str) -> Option<super::definition::NativeResumeSpec> {
     use super::definition::{IdForm, NativeResumeSpec, ResumePosition, ResumeSelector};
     let (flag, position, equals) = match name {
-        "claude" | "cursor" => ("--resume", ResumePosition::Options, false),
+        "aw" | "claude" | "cursor" => ("--resume", ResumePosition::Options, false),
         "codex" => ("resume", ResumePosition::SubcommandTail, false),
         "opencode" | "opencode-v2" => ("--session", ResumePosition::Options, false),
         "copilot" => ("--resume", ResumePosition::Options, true),
@@ -594,7 +639,7 @@ fn resume_spec(name: &str) -> Option<super::definition::NativeResumeSpec> {
         },
         after_id: vec![],
         position,
-        no_auto_continue: false,
+        no_auto_continue: name == "aw",
     };
     let mut headless = interactive.clone();
     if name == "codex" {
@@ -700,6 +745,13 @@ fn profile_spec(name: &str) -> Option<super::profile_state::ProfileStateSpec> {
             vec![".cline/data/logs"],
             false,
         ),
+        "aw" => (
+            vec![(".local/state/aw", false, Some("AW_STATE_DIR"))],
+            vec![],
+            vec![".local/state/aw/sessions"],
+            vec![],
+            false,
+        ),
         "antigravity" => (
             vec![(".gemini", false, None)],
             vec![
@@ -726,6 +778,7 @@ fn profile_spec(name: &str) -> Option<super::profile_state::ProfileStateSpec> {
             "cursor" => super::profile_state::HistoryIdentity::Cursor,
             "copilot" => super::profile_state::HistoryIdentity::Copilot,
             "cline" => super::profile_state::HistoryIdentity::Cline,
+            "aw" => super::profile_state::HistoryIdentity::Aw,
             _ => super::profile_state::HistoryIdentity::Antigravity,
         },
         roots: roots
@@ -781,6 +834,15 @@ fn profile_spec(name: &str) -> Option<super::profile_state::ProfileStateSpec> {
 fn host_settings_spec(name: &str) -> super::host_settings::HostSettingsSpec {
     use super::host_settings::HostSettingsSpec;
     let paths: &[&str] = match name {
+        // Both layouts are approved; only the active home is ever read
+        // (`aw::home::active`). State, logs, trust, plugin data and the
+        // compiled cache are never selected.
+        "aw" => &[
+            ".aw/manifests",
+            ".aw/plugins",
+            ".config/aw/manifests",
+            ".config/aw/plugins",
+        ],
         "claude" => &[
             ".claude/settings.json",
             ".claude/settings.local.json",

@@ -16,6 +16,8 @@ use std::path::Path;
 
 impl ProfileStateSpec {
     /// Export `run` through `redaction`, and merge it into `current` by file.
+    /// `hooks` are the run's qualified aw hooks; the sessions that aw's rules
+    /// refuse are named in the result.
     /// `base` is the generation that the run started from. A file that both
     /// sides changed stays as `current` has it; the caller checks that the
     /// conversation itself is in the result.
@@ -24,10 +26,11 @@ impl ProfileStateSpec {
         run: &Path,
         staging: &Path,
         redaction: &RedactionSet,
+        hooks: &std::collections::BTreeMap<String, String>,
         base: &TrustedBase,
         current: &TrustedBase,
     ) -> Result<ExportedSnapshot, EngineError> {
-        let exported = self.export_redacted(run, staging, Some(redaction))?;
+        let exported = self.export_qualified(run, staging, Some(redaction), hooks)?;
         let tree = staging.join("tree");
         let mut paths = BTreeSet::new();
         for root in [tree.as_path(), &**current] {
@@ -50,6 +53,7 @@ impl ProfileStateSpec {
         }
         Ok(ExportedSnapshot {
             history_unavailable: exported.history_unavailable,
+            refused: exported.refused,
             ..self.snapshot(&tree, staging)?
         })
     }

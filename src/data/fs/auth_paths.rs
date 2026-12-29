@@ -53,6 +53,16 @@ impl AuthPathResolver {
     /// known on-host artefacts.
     pub fn resolve(&self, agent: &str) -> AgentAuthPaths {
         match agent {
+            "aw" => AgentAuthPaths {
+                agent: agent.to_string(),
+                config_file: None,
+                // An existing ~/.aw hides the XDG layout, as in aw itself.
+                settings_dir: Some(
+                    Some(self.home.join(".aw"))
+                        .filter(|dir| dir.symlink_metadata().is_ok())
+                        .unwrap_or_else(|| self.home.join(".config").join("aw")),
+                ),
+            },
             "claude" => AgentAuthPaths {
                 agent: agent.to_string(),
                 config_file: Some(self.home.join(".claude.json")),

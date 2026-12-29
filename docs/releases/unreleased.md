@@ -1,5 +1,9 @@
 # Unreleased
 
+## New
+
+- **`aw` (agent-wasm) is a built-in agent.** Run it with `--agent aw` in chat, prompts, the TUI and workflows, using a manifest you create with `aw init`. Repository manifests need your approval, and keys are passed with `env()` overlays. aw has no `--plan` or `--auto`, needs an explicit `--yolo`, returns text output, and offers best-effort automation only. See [aw](../03-agent-sessions.md#aw-agent-wasm).
+
 ## Removed
 
 - **Docker Sandboxes (`sbx`) runtime.** awman no longer supports Docker Sandboxes. Docker, Apple Containers and the builtin microVM runtime remain. See [Migrating from Docker Sandboxes](../11-runtimes.md#migrating-from-docker-sandboxes).
@@ -23,6 +27,7 @@
 
 ## Upgrade notes
 
+- **Rename a custom agent called `aw`.** The built-in now takes that name, so `.awman/agents/aw.toml` and `~/.awman/agents/aw.toml` are ignored with a warning. Rename the definition and your references before upgrading; awman leaves the files unchanged. See [Custom agents](../15-custom-agents.md#renaming-a-custom-agent-called-aw).
 - **Interrupted prompts no longer run again by themselves.** An `exec prompt` or `chat` that was running when the daemon stopped now ends with `execution_lost` instead of starting over after the restart. Send `"on_restart": "rerun"` with the command to get the old behaviour. Workflows still continue from their saved steps.
 - **`network.hostPorts` replaces `runtime.builtin.network.hostPorts`.** The old key still works and logs a warning. If one file sets both, the new one counts.
 - **Choose a runtime explicitly.** A config file, `AWMAN_RUNTIME_KIND`, `--set runtime.kind=…` or `config set` that names `sbx` or its older spelling `docker-sbx-experimental` is refused with exit code 2 (or a startup dialog in the TUI) before awman starts a runtime. awman never maps the old value to another runtime. Repair your global configuration with `awman config set runtime.kind builtin --global`, or use `docker` or `apple`. The command changes only `runtime.kind`, keeps your other settings and needs no runtime to be installed. It saves the choice without starting it, so an unsupported host reports its problem at the next launch. If `AWMAN_RUNTIME_KIND` is set to a removed value, clear it: the environment overrides every config file.

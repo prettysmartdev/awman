@@ -3,6 +3,7 @@
 //! Owner: workflow step `slice-layer0-data`.
 
 mod agent_catalogue;
+mod aw_image_pins;
 mod config;
 mod config_properties;
 mod persistence;

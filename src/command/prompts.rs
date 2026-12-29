@@ -1320,3 +1320,15 @@ pub fn frontend_prompt(kind: &str) -> Option<Prompt<String>> {
     };
     Some(Prompt::new(title, body, choices, Some(DISMISS.into())))
 }
+
+pub fn aw_manifest_confirm(body: &str) -> Prompt<TrustDecision> {
+    Prompt::new(
+        "Approve aw manifest and executable inputs?",
+        body.to_owned(),
+        vec![
+            Choice::new('y', "Approve these inputs", TrustDecision::Approve),
+            Choice::new('n', "Do not approve", TrustDecision::Decline),
+        ],
+        Some(TrustDecision::Decline),
+    )
+}

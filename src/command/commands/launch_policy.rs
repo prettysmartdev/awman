@@ -1137,6 +1137,9 @@ impl LaunchPolicy<'_> {
         req: AgentPolicyRequest<'_>,
         resolved: &crate::engine::agent::registry::ResolvedAgent,
     ) -> Result<AgentPolicyOutcome, CommandError> {
+        if req.plan && resolved.native_plan.is_none() && resolved.strict_modes {
+            return Err(resolved.unsupported_plan().into());
+        }
         let mut outcome = resolve_agent_policy_pure(&PureRequest {
             agent: req.agent.as_str(),
             plan: req.plan,

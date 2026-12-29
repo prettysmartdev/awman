@@ -1,0 +1,2 @@
+error[AW0152]: /workspace/aw.toml is not a manifest you chose with -m, and you have not approved it as it is now, but aw cannot ask you here
+help: run `aw trust` in a terminal in that directory to read and approve it (`aw trust --yes` approves it unread), or name it yourself with -m <path>

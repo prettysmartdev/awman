@@ -4,7 +4,7 @@ use super::{expect_panic, sandbox};
 #[test]
 fn generic_registration_cannot_authorize_host_keychain_or_agent_names() {
     let parent = tempfile::tempdir().unwrap();
-    for name in ["security", "pbcopy", "claude"] {
+    for name in ["security", "pbcopy", "aw", "claude"] {
         let exe = parent.path().join(name);
         // The supervisor must refuse the name before executing it. A fixture
         // script avoids assumptions about GNU/BSD system executable locations.
@@ -32,6 +32,15 @@ fn registered_interpreters_still_check_their_arguments() {
             .run();
     });
     assert!(text.contains("REFUSED"), "{text}");
+    let text = expect_panic(|| {
+        // A broken denylist still cannot reach an executable here.
+        s.command("/bin/sh").args(["-c", "false && aw -p"]).run();
+    });
+    assert!(text.contains("REFUSED"), "{text}");
+    s.command("/bin/sh")
+        .args(["-c", "test aw.toml != aw.lock"])
+        .run()
+        .assert_success();
     s.finish();
 }
 

@@ -1,0 +1,3 @@
+#!/bin/sh
+# synthetic fixture: never executed by tests
+exit 0

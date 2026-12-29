@@ -12,7 +12,7 @@ Dynamic workflows are useful when:
 - You want a custom workflow per work item rather than reusing a generic template
 - You're running in fully autonomous mode and want end-to-end execution from a single command
 
-When selecting `cursor` or `opencode-v2` for the leader or steps, pass `--yolo` explicitly: implied automation defaults do not authorize their broad approval modes, and such launches are refused. A `cursor` or `opencode-v2` leader without an explicit `--yolo` is refused before the worktree is created.
+When selecting `cursor`, `opencode-v2` or [`aw`](03-agent-sessions.md#aw-agent-wasm) for the leader or steps, pass `--yolo` explicitly: implied automation defaults do not authorize their broad approval modes, and such launches are refused. A `cursor`, `opencode-v2` or `aw` leader without an explicit `--yolo` is refused before the worktree is created.
 
 Dynamic mode always implies `--yolo`, `--worktree`, and a `context(workflow)` overlay. Local runs use an isolated Git worktree; remote sessions reuse their isolated clone. The leader and workflow steps share a context directory for coordination. The leader can read the repository's Git history in its worktree, but its Git directory is mounted read-only: the leader designs the workflow and never commits. Generated steps work in the live worktree with the shared Git directory laid out so that worktree linkage is read-only; see [Git in agent containers](04-security-and-isolation.md#git-in-agent-containers) for what that means for `git worktree` commands inside a step. A generated workflow or step that lists `docker()` only requests it: host Docker access is granted only by `--overlay 'docker()'` or your global config, and a request without a grant runs without it and warns.
 
@@ -477,7 +477,7 @@ Dynamic mode always enforces `--yolo`, `--worktree`, and `--overlay context(work
 | Repair agent deletes the file instead of fixing it | Treated as missing-file error on next validation pass; repair loop continues |
 | Leader references a valid agent with no built image | Image is built automatically before the workflow starts (not a repair-loop error) |
 | Agent image build fails | Hard error with build output; workflow does not start; repair loop is not entered |
-| `cursor` or `opencode-v2` leader without an explicit `--yolo` | Refused before the worktree is created |
+| `cursor`, `opencode-v2` or `aw` leader without an explicit `--yolo` | Refused before the worktree is created |
 | `agents.launchMode` is `acp` and the leader or an offered agent supports ACP | Refused before the leader runs; see [Workflows and unsupported agents](03-agent-sessions.md#workflows-and-unsupported-agents) |
 | Runtime cannot build the protected Git layout | Refused before the worktree is created |
 | Leader modifies source files outside the context directory | Dynamic run aborts before executing the generated workflow; changed paths are reported |

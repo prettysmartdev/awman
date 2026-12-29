@@ -129,3 +129,5 @@ pub mod host_settings_recovery;
 pub mod host_settings_report;
 
 pub mod squad_task_editor;
+
+pub mod aw_manifest;

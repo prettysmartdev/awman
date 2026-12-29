@@ -121,8 +121,16 @@ impl ReadyEngine {
                     )
                     .await
                     .unwrap_or(LocalAgentPingResult::TimedOut);
+                    let isolated = def.ping_environment
+                        == crate::engine::agent::definition::PingEnvironment::AwHostSetup;
                     let status = match &result {
                         LocalAgentPingResult::Ok { .. } => StepStatus::Done,
+                        LocalAgentPingResult::Error if isolated => StepStatus::Failed(
+                            "aw: error (run aw on this machine to see why)".into(),
+                        ),
+                        LocalAgentPingResult::CouldNotRun if isolated => StepStatus::Warn(
+                            "aw: host check unavailable (could not validate host setup)".into(),
+                        ),
                         LocalAgentPingResult::Error => {
                             StepStatus::Failed(format!("{agent_name}: error (check auth)"))
                         }

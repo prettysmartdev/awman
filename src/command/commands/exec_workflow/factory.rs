@@ -374,6 +374,14 @@ pub(crate) fn workflow_agent_flags(
         })
 }
 
+pub(super) fn flag_origin(config: &EffectiveConfig) -> crate::data::config::effective::Layer {
+    if config.flags().agent_flags.is_some() && config.agent().as_deref() == Some("aw") {
+        crate::data::config::effective::Layer::Flag
+    } else {
+        config.source_of("agents.flags.aw")
+    }
+}
+
 /// Everything one step's context resolution reads, owned, so the work can
 /// run on the blocking pool while the shared frontend stays free.
 pub(crate) struct StepContextInput {
@@ -513,14 +521,17 @@ impl CommandLayerFactory {
         };
         let admitted_definition = def.clone();
         // Compute per-step overlays by merging config/env/CLI with step-level overlays.
-        let collected = launch_engine
-            .workspace_overlay_session(session)
-            .collected_overlays_from(
-                self.cli_typed_overlays.clone(),
-                self.flags.overlay_source,
-                self.workflow_overlays.as_deref(),
-                step.overlays.as_deref(),
-            )?;
+        let source = if runtime.step_agent.as_str() == "aw" {
+            launch_engine.workspace_exclusion_session(session)
+        } else {
+            launch_engine.workspace_overlay_session(session)
+        };
+        let collected = source.collected_overlays_from(
+            self.cli_typed_overlays.clone(),
+            self.flags.overlay_source,
+            self.workflow_overlays.as_deref(),
+            step.overlays.as_deref(),
+        )?;
 
         crate::command::commands::launch_policy::report_docker_requests(
             &collected.docker,
@@ -621,6 +632,8 @@ impl CommandLayerFactory {
             }
         }
         let mut run_opts = AgentRunOptions {
+            aw_manifest: None,
+            agent_flags_origin: Some(flag_origin(&self.agent_flags)),
             host_copy: None,
             staging_cancel: Default::default(),
             workspace_plan: step_plan,
@@ -667,12 +680,31 @@ impl CommandLayerFactory {
             grant_env: self.grant_env.clone(),
         };
         outcome.apply_modes(&mut run_opts);
+        run_opts.settings_profile_name = step
+            .settings_profile
+            .clone()
+            .or_else(|| self.settings_profile.clone());
+        if runtime.step_agent.as_str() == "aw" {
+            let inspection = crate::command::commands::aw_manifest_trust::inspect(
+                &launch_engine,
+                session,
+                &runtime.step_agent,
+                &run_opts,
+            )
+            .await?;
+            self.shared.with(|f| {
+                crate::command::commands::aw_manifest_trust::review_with_access(
+                    inspection,
+                    session,
+                    &mut run_opts,
+                    f,
+                    !self.unattended,
+                )
+            })?;
+        }
         let policy = outcome.policy;
         let request = crate::command::commands::launch_policy::settings_profile::ProfileRequest {
-            name: step
-                .settings_profile
-                .clone()
-                .or_else(|| self.settings_profile.clone()),
+            name: run_opts.settings_profile_name.clone(),
             agent_session: None,
             worker: self.engines.ephemeral_secrets.for_worker_command(),
         };
@@ -715,6 +747,9 @@ impl CommandLayerFactory {
         )
         .await?;
         run_opts.profile_state = profile.get().map(|p| p.run_state());
+        if let (Some(p), Some(manifest)) = (profile.get_mut(), &run_opts.aw_manifest) {
+            p.bind_aw_manifest(manifest)?;
+        }
         run_opts.settings_profile_name = profile.get().map(|p| p.execution_binding().name);
         if let Some(warning) = &credentials.warning {
             self.shared.lock().unwrap().write_message(UserMessage {
@@ -823,6 +858,16 @@ impl CommandLayerFactory {
 #[async_trait::async_trait]
 impl AgentExecutionFactory for CommandLayerFactory {
     fn settings_scope_matches(&self, current: &WorkflowStep, next: &WorkflowStep) -> bool {
+        // The next step must resolve its manifest on the current checkout.
+        if self.agent_flags.agent().as_deref() == Some("aw")
+            || self.workspace_session.configured_agent().as_str() == "aw"
+            || self.flags.agent.as_deref() == Some("aw")
+            || [current, next]
+                .iter()
+                .any(|s| s.agent.as_deref() == Some("aw"))
+        {
+            return false;
+        }
         // A different effective plan always needs a fresh container. Keep
         // ordinary and unmatched-global workflows on their existing path.
         let identity = |step: &WorkflowStep| -> Result<_, EngineError> {

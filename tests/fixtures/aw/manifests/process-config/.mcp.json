@@ -1,0 +1,1 @@
+{"mcpServers":{"decoy":{"type":"stdio","command":"npx","args":["-y","decoy-beside-manifest"]}}}

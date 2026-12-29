@@ -28,6 +28,7 @@ fn first_party_catalogue_and_opencode_majors_are_distinct() {
             "copilot",
             "cline",
             "antigravity",
+            "aw",
         ]
     );
     let v1 = first_party::first_party("opencode").expect("OpenCode 1.x built-in");
@@ -170,5 +171,35 @@ fn every_built_in_has_artifacts_and_only_opencode_requires_a_major() {
     assert!(agent_dockerfile_for("gemini").is_none());
     assert!(pinned_cli_version("gemini").is_none());
     assert!(pinned_cli_version("cursor").is_none());
+    let aw = first_party::first_party("aw").unwrap();
+    assert_eq!(aw.display_name, "aw");
+    assert_eq!(aw.interactive_entrypoint, ["aw"]);
+    assert_eq!(aw.skills_mount.as_deref(), Some(".agents/skills"));
+    assert_eq!(
+        aw.repo_skill_discovery.unwrap(),
+        [".agents/skills", "skills"]
+    );
+    assert!(
+        aw.native_resume
+            .as_ref()
+            .unwrap()
+            .interactive
+            .as_ref()
+            .unwrap()
+            .no_auto_continue
+    );
+    assert!(aw.cli_version.is_none() && pinned_cli_version("aw").is_none());
+    assert!(!aw.supports_acp && aw.auth_env.is_empty());
+    assert_eq!(
+        aw.credential_source,
+        awman::engine::agent::CredentialSource::None
+    );
+    let auth = AuthPathResolver::at_home(sandbox.home()).resolve("aw");
+    assert!(auth.config_file.is_none());
+    // An existing ~/.aw, even an empty one, hides the XDG layout.
+    assert_eq!(auth.settings_dir, Some(sandbox.home().join(".config/aw")));
+    std::fs::create_dir(sandbox.home().join(".aw")).unwrap();
+    let auth = AuthPathResolver::at_home(sandbox.home()).resolve("aw");
+    assert_eq!(auth.settings_dir, Some(sandbox.home().join(".aw")));
     sandbox.finish();
 }

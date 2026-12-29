@@ -141,7 +141,7 @@ All steps support the same fields:
 | `name` | string | yes | Unique step identifier within the workflow |
 | `prompt` | string | yes | Prompt template sent to the agent |
 | `depends_on` | array of strings | no | Names of steps that must complete before this one runs |
-| `agent` | string | no | Run this step with a specific agent instead of the default. Valid values: `claude`, `codex`, `opencode`, `opencode-v2`, `cursor`, `antigravity`, `copilot`, `cline`, or a [custom agent](15-custom-agents.md) name |
+| `agent` | string | no | Run this step with a specific agent instead of the default. Valid values: `claude`, `codex`, `opencode`, `opencode-v2`, `cursor`, `antigravity`, `copilot`, `cline`, [`aw`](03-agent-sessions.md#aw-agent-wasm), or a [custom agent](15-custom-agents.md) name |
 | `model` | string | no | Run this step with a specific model. Overrides any `--model` flag |
 | `overlays` | array of strings | no | Overlays applied to this step only — see [Workflow step overlays](08-overlays.md#workflow-step-overlays) |
 | `abort_on_failure` | bool | no | When `true`, a failure here stops the whole workflow (and kills any running parallel peers) instead of prompting. Defaults to `false` |
@@ -964,7 +964,8 @@ notice. `--plan` is not allowed to mix with a step's own provider selector in
 Every agent a workflow can launch — each step and each `on_failure` agent — is
 checked against these rules before any setup, worktree or step runs, the same way
 `chat` checks one agent. That includes the permission modes: `cursor` and
-`opencode-v2` steps need an explicit `--yolo` (a defaulted one never authorizes them),
+`opencode-v2` and `aw` steps need an explicit `--yolo` (a defaulted one never authorizes them),
+`aw` steps refuse `--plan` and `--auto`,
 and an `--auto` or `--yolo` you pass yourself is refused when a step's agent has no
 equivalent (see [Permission modes](03-agent-sessions.md#permission-modes)). A step
 whose agent cannot honour a *defaulted* mode runs without it, with a warning.

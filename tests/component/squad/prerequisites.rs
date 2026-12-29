@@ -213,7 +213,7 @@ fn parent_checkout(sandbox: &TestSandbox) -> PathBuf {
     std::fs::canonicalize(repo.path()).unwrap()
 }
 
-fn task(name: &str, root: &Path, mount_scope: MountScope) -> Task {
+pub(crate) fn task(name: &str, root: &Path, mount_scope: MountScope) -> Task {
     let now = chrono::Utc::now();
     Task {
         id: TaskId::new(),

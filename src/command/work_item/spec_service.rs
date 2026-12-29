@@ -586,12 +586,32 @@ pub async fn run_remote_spec_edit_with_overlays(
     }
     // The image is ready, then the credentials resolved, before a draft
     // exists, exactly as for chat.
+    let launch_engine = crate::command::commands::workspace_access::agent_engine_for(
+        agent_policy.workspace_access,
+        &engines.agent_engine,
+    );
+    crate::command::commands::aw_manifest_trust::check(
+        &launch_engine,
+        session,
+        agent,
+        &mut run_opts,
+        frontend,
+    )
+    .await?;
     crate::command::launch::ensure_image(
         engines,
         session,
         agent,
         &agent_definition,
         cancel,
+        frontend,
+    )
+    .await?;
+    crate::command::commands::aw_manifest_trust::recheck_home(
+        &launch_engine,
+        session,
+        agent,
+        &mut run_opts,
         frontend,
     )
     .await?;

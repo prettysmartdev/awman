@@ -15,6 +15,7 @@ pub fn project_dockerfile_dev() -> &'static str {
 /// Per-agent Dockerfile template (fallback when network download fails).
 pub fn agent_dockerfile_for(agent: &str) -> Option<&'static str> {
     Some(match agent {
+        "aw" => include_str!("../../../templates/Dockerfile.aw"),
         "claude" => include_str!("../../../templates/Dockerfile.claude"),
         "codex" => include_str!("../../../templates/Dockerfile.codex"),
         "opencode" => include_str!("../../../templates/Dockerfile.opencode"),
@@ -55,6 +56,7 @@ mod tests {
         "opencode",
         "cline",
         "antigravity",
+        "aw",
         "cursor",
         "opencode-v2",
     ];

@@ -7,6 +7,14 @@ use std::path::{Path, PathBuf};
 /// agents rewrite their configuration continuously, often by atomic rename.
 pub(crate) const HOST_READ_ATTEMPTS: usize = 5;
 
+/// Names a private copy of host settings never holds, at any depth. Anything
+/// that inspects the same tree must skip them too.
+pub(crate) const HOST_COPY_SKIPPED_NAMES: &[&str] = &["node_modules", ".git"];
+
+pub(crate) fn host_copy_skips(name: &std::ffi::OsStr) -> bool {
+    HOST_COPY_SKIPPED_NAMES.iter().any(|skip| name == *skip)
+}
+
 /// Who can write a tree being read (design.md "Host settings delivery").
 #[derive(Debug, Clone)]
 pub(crate) enum TreeTrust {
@@ -158,6 +166,17 @@ pub(crate) fn read_stable_at(
     trust: &TreeTrust,
     max_bytes: u64,
 ) -> Result<StableFile, StableReadError> {
+    read_stable_at_with(dir, name, trust, max_bytes, || {})
+}
+
+#[cfg(unix)]
+fn read_stable_at_with(
+    dir: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+    trust: &TreeTrust,
+    max_bytes: u64,
+    mut after_read: impl FnMut(),
+) -> Result<StableFile, StableReadError> {
     use std::os::unix::fs::MetadataExt;
     for _ in 0..trust.attempts() {
         let Some((mut file, before)) = open_snapshot(dir, name, trust, max_bytes)? else {
@@ -168,6 +187,7 @@ pub(crate) fn read_stable_at(
             .take(max_bytes + 1)
             .read_to_end(&mut bytes)
             .map_err(StableReadError::Io)?;
+        after_read();
         let after = file.metadata().map_err(StableReadError::Io)?;
         let stable = bytes.len() as u64 == before.len() && unchanged(&before, &after);
         if stable {
@@ -184,6 +204,26 @@ pub(crate) fn read_stable_at(
 }
 
 // ---------------------------------------------------------------------------
+#[cfg(all(test, unix))]
+#[test]
+fn aw_manifest_concurrent_edit_is_not_retried() {
+    use awman_test_support::{TestCase, TestSandbox};
+    let s = TestSandbox::for_test(TestCase::component(
+        "data::fs::safe_tree::aw_manifest_concurrent_edit_is_not_retried",
+    ));
+    let path = s.work().join("aw.toml");
+    std::fs::write(&path, "original").unwrap();
+    let dir = platform::context_root(&s.work(), false).unwrap();
+    let trust = TreeTrust::GuestWritable {
+        staging: s.awman_home(),
+    };
+    let read = read_stable_at_with(&dir, "aw.toml".as_ref(), &trust, 1024, || {
+        std::fs::write(&path, "changed during snapshot").unwrap()
+    });
+    assert!(matches!(read, Err(StableReadError::Changed)));
+    s.finish();
+}
+
 // Streaming stable copy (design.md "Host settings delivery" → "Budget failure,
 // inventory and streaming"). Host-settings seeds copy unchanged host files
 // into private staging through a fixed buffer, so an approved large file never

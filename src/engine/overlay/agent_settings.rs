@@ -136,6 +136,12 @@ impl OverlayEngine {
         };
         for source in definition.settings_sources() {
             let relative = source.relative();
+            if matches!(source, SettingsSource::Aw { .. })
+                && crate::engine::agent::aw::home::active(home)? != (relative, true)
+            {
+                // Mounting an absent home would make aw select it.
+                continue;
+            }
             let (tmp, existed) = stage(relative)?;
             match source {
                 SettingsSource::Claude => {
@@ -161,6 +167,9 @@ impl OverlayEngine {
                     required: false, ..
                 } if !existed => continue,
                 SettingsSource::Direct { .. } => {}
+                // Mounted even when nothing in it is selected: an empty
+                // `~/.aw` still decides the layout.
+                SettingsSource::Aw { .. } => {}
                 SettingsSource::Antigravity => {
                     for secret in (self.secret_files_provider)(agent) {
                         write_secret_file(tmp.path(), &secret)
@@ -236,7 +245,7 @@ impl OverlayEngine {
             let generated = match source {
                 SettingsSource::Claude => true,
                 SettingsSource::Antigravity => !(self.secret_files_provider)(agent).is_empty(),
-                SettingsSource::Direct { .. } => false,
+                SettingsSource::Direct { .. } | SettingsSource::Aw { .. } => false,
             };
             if generated {
                 return Ok(true);
@@ -453,7 +462,7 @@ impl OverlayEngine {
                     login_files.push(root.join(&file.relative_path));
                 }
             }
-            SettingsMount::Direct(_) | SettingsMount::None => {}
+            SettingsMount::Direct(_) | SettingsMount::Aw | SettingsMount::None => {}
         }
         let overlays = spec
             .roots

@@ -27,6 +27,7 @@ use crate::engine::worker::lease_workspace::validate_workspace_mounts;
 mod antigravity_setup;
 pub mod audit;
 pub mod automation;
+pub mod aw;
 pub mod custom;
 pub mod definition;
 pub mod download;
@@ -337,6 +338,8 @@ pub enum AutoMode {
 /// Options governing how an agent container is invoked.
 #[derive(Debug, Default, Clone)]
 pub struct AgentRunOptions {
+    pub aw_manifest: Option<Arc<aw::AdmittedAwManifest>>,
+    pub agent_flags_origin: Option<crate::data::config::effective::Layer>,
     /// One policy for every host-settings input of this launch. Profiles keep
     /// their separate contract and never consult it.
     pub host_copy: Option<Arc<crate::data::config::host_settings::HostCopyPolicy>>,
@@ -1097,6 +1100,78 @@ fn with_yolo_disallowed_tools<'a>(
     Ok(Cow::Owned(merged))
 }
 
+/// The image tag a launch of `agent` runs.
+fn launch_image_tag(session: &Session, agent: &AgentName, run: &AgentRunOptions) -> String {
+    session
+        .lease_images()
+        .and_then(|images| images.agents.get(agent.as_str()))
+        .cloned()
+        .or_else(|| run.image_tag_override.clone())
+        .unwrap_or_else(|| session.agent_image_tag(agent.as_str()))
+}
+
+/// Guest directory of every awman-managed file an agent is told to use:
+/// contexts, outputs, work items, spilled prompts and project setup.
+const AWMAN_GUEST_DIR: &str = "/awman";
+/// awman's own guest channel. No prompt names it, so it needs no grant.
+const AWMAN_PRIVATE_GUEST_DIR: &str = crate::data::automation::AUTOMATION_GUEST_DIR;
+
+/// Finish `--add-dir` from the final mounts (definition field
+/// `add_awman_dir`): name [`AWMAN_GUEST_DIR`] once when something mounted
+/// there is not already below a named directory, and drop repeats. This only
+/// names guest paths; it adds no mount and changes no permission.
+fn finish_additional_dirs(def: &AgentDefinition, options: &mut Vec<ContainerOption>) {
+    let definition::AdditionalDirsMode::Flag(flag) = &def.additional_dirs else {
+        return;
+    };
+    if !def.add_awman_dir {
+        return;
+    }
+    let mut named: Vec<std::path::PathBuf> = Vec::new();
+    // Directories the user named in the agent's own flags count too.
+    for option in options.iter() {
+        if let ContainerOption::AgentFlags(flags) = option {
+            let mut flags = flags.iter();
+            while let Some(arg) = flags.next() {
+                let value = if arg == flag {
+                    flags.next().map(String::as_str)
+                } else {
+                    arg.strip_prefix(flag.as_str())
+                        .and_then(|rest| rest.strip_prefix('='))
+                };
+                named.extend(value.map(|dir| Path::new(dir).components().collect()));
+            }
+        }
+    }
+    options.retain(|option| match option {
+        ContainerOption::AgentAddDir { container_path, .. } => {
+            let fresh = !named.contains(container_path);
+            if fresh {
+                named.push(container_path.clone());
+            }
+            fresh
+        }
+        _ => true,
+    });
+    let needed = options.iter().any(|option| {
+        let guest = match option {
+            ContainerOption::Overlay(mount) => &mount.container_path,
+            ContainerOption::TemporaryFileMount { container_path, .. }
+            | ContainerOption::TemporaryDirectoryMount { container_path, .. } => container_path,
+            _ => return false,
+        };
+        guest.starts_with(AWMAN_GUEST_DIR)
+            && !guest.starts_with(AWMAN_PRIVATE_GUEST_DIR)
+            && !named.iter().any(|dir| guest.starts_with(dir))
+    });
+    if needed {
+        options.push(ContainerOption::AgentAddDir {
+            flag: flag.clone(),
+            container_path: AWMAN_GUEST_DIR.into(),
+        });
+    }
+}
+
 /// Writable scratch directory of a read-only workspace launch.
 pub const READ_ONLY_SCRATCH_PATH: &str = "/awman/scratch";
 /// Environment variable naming [`READ_ONLY_SCRATCH_PATH`] inside the container.
@@ -1830,12 +1905,7 @@ impl AgentEngine {
         // anything else is prepared for it.
         let builtin_launch = self.builtin_launch_settings(session)?;
 
-        let image_tag = session
-            .lease_images()
-            .and_then(|images| images.agents.get(agent.as_str()))
-            .cloned()
-            .or_else(|| run.image_tag_override.clone())
-            .unwrap_or_else(|| session.agent_image_tag(agent.as_str()));
+        let image_tag = launch_image_tag(session, agent, run);
         self.check_agent_cli(&def, &image_tag)?;
         let image = ImageRef::new(image_tag.clone());
         // Every container of a named-project invocation runs the image revision
@@ -1889,14 +1959,29 @@ impl AgentEngine {
         // headless one) is dropped, not doubled; the command layer warns
         // about it (`LaunchPolicy::warn_config`). An ACP entrypoint carries
         // none of them.
-        let mut agent_flags = resolve_agent_flags(session, agent, run);
+        let needs_manifest = first_party::requires_aw_manifest(&def.name);
+        let flags_session = if needs_manifest {
+            self.workspace_exclusion_session(session)
+        } else {
+            session
+        };
+        let mut agent_flags = resolve_agent_flags(flags_session, agent, run);
+        let aw_manifest = if needs_manifest {
+            Some(run.aw_manifest.as_ref().ok_or(aw::Refusal::Untrusted)?)
+        } else {
+            None
+        };
+        if let Some(admitted) = aw_manifest {
+            admitted.check_profile(run)?;
+            agent_flags = admitted.flags(&agent_flags)?;
+        }
         def.verify_resume_flags(run, &agent_flags)?;
         if !acp {
             let managed = def.entrypoint_managed_flags(run.non_interactive);
             agent_flags.retain(|flag| !managed.contains(flag));
         }
-        // A provider selector that contradicts --plan is refused; a matching
-        // duplicate is dropped once (WI 0070).
+        // Reject selectors that would override owned launch options, and
+        // drop a matching plan duplicate once (WI 0070).
         let agent_flags =
             def.reconcile_agent_flags_for_plan(run, agent_flags, agent_flags_origin(run))?;
         if !agent_flags.is_empty() {
@@ -1908,6 +1993,10 @@ impl AgentEngine {
         // environment is never modified); a caller-supplied secret of that
         // name is explicit, so it is refused instead.
         let env_pass = plan_env_passthrough(&def, run)?;
+        let env_pass: Vec<_> = env_pass
+            .into_iter()
+            .filter(|k| aw_manifest.is_none() || k != "AW_MANIFEST")
+            .collect();
         let env_pass = env_pass.as_slice();
         let auth_env = custom_auth_env_in(session.env(), &def, env_pass);
         let mut emitted = std::collections::HashSet::new();
@@ -1923,6 +2012,7 @@ impl AgentEngine {
         options.extend(
             run.secret_env()
                 .into_iter()
+                .filter(|(k, _)| aw_manifest.is_none() || k != "AW_MANIFEST")
                 .map(|(key, value)| ContainerOption::EnvOverride { key, value }),
         );
 
@@ -1989,12 +2079,25 @@ impl AgentEngine {
         let guest_home = container_home
             .as_deref()
             .unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME);
+        for (key, relative) in &def.home_env {
+            options.push(ContainerOption::EnvLiteral(
+                crate::engine::container::options::EnvLiteral {
+                    key: key.clone(),
+                    value: Path::new(guest_home).join(relative).display().to_string(),
+                },
+            ));
+        }
         emit_read_only_workspace_env(&def, guest_home, self.read_only_workspace, &mut options)?;
         // Private writable mounts are definition facts. The generic mount
         // option owns each tempdir through the execution's guest-exit guard;
         // an OverlayEngine-wide TempDir would be shared across launches.
         let mut private_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
-        let host_copy = if run.profile_state.is_none() {
+        let host_copy = if run.profile_state.is_none()
+            || def
+                .profile_state
+                .as_ref()
+                .is_some_and(|s| s.fresh_settings())
+        {
             Some(match &run.host_copy {
                 Some(policy) => policy.clone(),
                 None => self.overlay_engine.host_copy_policy(
@@ -2029,6 +2132,12 @@ impl AgentEngine {
                 }
             }
             for storage in &def.session_storage_dirs {
+                if spec.roots.iter().any(|root| {
+                    root.home_relative == storage.home_relative_path
+                        && root.env_var == storage.env_var
+                }) {
+                    continue;
+                }
                 let guest = Path::new(guest_home).join(&storage.home_relative_path);
                 if let Some(var) = &storage.env_var {
                     options.push(ContainerOption::EnvLiteral(
@@ -2437,6 +2546,10 @@ impl AgentEngine {
             &private_dirs,
             &options,
         )?;
+        finish_additional_dirs(&def, &mut options);
+        if let Some(admitted) = aw_manifest {
+            admitted.deliver(session, Path::new(guest_home), &mut options)?;
+        }
         if matches!(def.settings_mount, SettingsMount::Antigravity) {
             antigravity_setup::preflight(
                 antigravity_root.as_deref(),
@@ -2568,6 +2681,7 @@ impl AgentEngine {
             SystemPromptMode::Unsupported if def.is_custom() => Ok(Channel::InitialPrompt),
             SystemPromptMode::Unsupported => Err(fail("definition has no system-prompt delivery")),
             SystemPromptMode::Append
+            | SystemPromptMode::AppendValue { .. }
             | SystemPromptMode::AppendInline { .. }
             | SystemPromptMode::Replace
             | SystemPromptMode::AddDir { .. }
@@ -2778,6 +2892,20 @@ impl AgentEngine {
                     flag: flag.to_string(),
                     guard,
                 });
+            }
+            SystemPromptMode::AppendValue { flag } => {
+                // Linux MAX_ARG_STRLEN includes the trailing NUL.
+                const LIMIT: usize = 128 * 1024 - 1;
+                let bytes = flag.len() + 1 + prompt_text.len() + 1;
+                if bytes > LIMIT {
+                    return Err(EngineError::SystemPromptArgumentTooLong {
+                        bytes,
+                        limit: LIMIT,
+                    });
+                }
+                options.push(ContainerOption::SystemPromptValue(format!(
+                    "{flag}={prompt_text}"
+                )));
             }
             SystemPromptMode::AppendInline { key } => {
                 let flag = def.system_prompt_flag.as_deref().unwrap_or("--config");
@@ -3251,6 +3379,79 @@ mod native_plan_option_tests {
             }
         }
         traces
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aw_raw_system_prompt_and_spilled_task_use_separate_channels() {
+        let sb = sandbox("aw_raw_system_prompt_and_spilled_task_use_separate_channels");
+        let session = session(&sb);
+        let engine = engine(&session);
+        let name = agent("aw");
+        std::fs::write(session.git_root().join("aw.toml"), "[aw]\nmanifest=1").unwrap();
+        let inspection = engine
+            .inspect_aw(&session, &name, &Default::default())
+            .unwrap();
+        let (store, key, hash) = inspection.pending().unwrap();
+        crate::data::fs::agent_trust::AwManifestTrustStore::approve(store, key, hash).unwrap();
+        let admitted = Some(inspection.admit().unwrap());
+        let prefix = "--append-system=";
+        let context = crate::engine::context_prompt::ProjectPromptSection::for_default(
+            crate::data::workspace::WorkspaceAccess::ReadWrite,
+        );
+        let conflict = AgentRunOptions {
+            aw_manifest: Some(
+                engine
+                    .inspect_aw(
+                        &session,
+                        &name,
+                        &AgentRunOptions {
+                            agent_flags: Some(vec!["--approval=ask".into()]),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                    .admit()
+                    .unwrap(),
+            ),
+            agent_flags: Some(vec!["--approval=ask".into()]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            engine.build_options(&session, &name, &conflict),
+            Err(EngineError::AgentModeConflict { .. })
+        ));
+        let mut text = String::from("-\n'quoted' = 中文");
+        let mut run = AgentRunOptions {
+            aw_manifest: admitted,
+            initial_prompt: Some("ü".repeat(32769)),
+            ..Default::default()
+        };
+        // The shared builder adds the workspace section before encoding.
+        let overhead = prefix.len() + context.as_str().len() + "\n---\n".len() + 1;
+        for size in [100, 128 * 1024 - 1 - overhead] {
+            text.push_str(&"x".repeat(size - text.len()));
+            run.system_prompt = Some(text.clone());
+            let options = engine.build_options(&session, &name, &run).unwrap();
+            let resolved =
+                crate::engine::container::options::ResolvedContainerOptions::resolve(options)
+                    .unwrap();
+            let argv = resolved.agent_argv().unwrap();
+            let expected = format!("{prefix}{}\n---\n{text}", context.as_str());
+            assert_eq!(argv.iter().filter(|arg| **arg == expected).count(), 1);
+            assert_eq!(argv[argv.len() - 2], "--message");
+            assert!(argv.last().unwrap().contains("/awman/prompts/"));
+        }
+        run.system_prompt.as_mut().unwrap().push('x');
+        let err = engine
+            .build_options(&session, &name, &run)
+            .expect_err("oversized argument");
+        assert!(matches!(
+            err,
+            EngineError::SystemPromptArgumentTooLong { .. }
+        ));
+        assert_eq!(err.exit_code(), 2);
+        sb.finish();
     }
 
     #[test]

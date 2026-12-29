@@ -66,6 +66,7 @@ struct Options {
     initial: Option<&'static str>,
     startup_secs: u64,
     terminal: bool,
+    adapter: AutomationAdapterKind,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -76,6 +77,7 @@ impl Default for Options {
             initial: None,
             startup_secs: 20,
             terminal: true,
+            adapter: AutomationAdapterKind::Codex,
         }
     }
 }
@@ -163,7 +165,7 @@ impl Rig {
                     native_channel: options.native,
                     delivery: true,
                 },
-                adapter: adapter(AutomationAdapterKind::Codex),
+                adapter: adapter(options.adapter),
                 timeouts: timeouts(options.startup_secs),
                 requested_native: None,
                 profile_binding: ExecutionProfileBinding {
@@ -228,7 +230,8 @@ impl Rig {
             channel: ChannelDecoder::new(execution.clone(), nonce.clone(), 1),
             nonce,
             sequence: 0,
-            osc: OscLifecycle::new(execution, options.osc),
+            osc: OscLifecycle::new(execution, options.osc)
+                .for_app(adapter(options.adapter).status_app()),
             owned,
             writes,
             scanner: Osc7501Scanner::new(),
@@ -915,7 +918,12 @@ async fn every_adapter_uses_the_same_observers_and_generic_osc_never_satisfies_r
         let a = adapter(kind);
         let native =
             a.native_lifecycle() == awman::engine::agent::automation::NativeLifecycle::GuestChannel;
-        assert_eq!(native, kind.is_provider_adapter(), "{kind:?}");
+        // aw has terminal records only.
+        assert_eq!(
+            native,
+            kind.is_provider_adapter() && kind != AutomationAdapterKind::Aw,
+            "{kind:?}"
+        );
         // Task-only delivery for every adapter: no command shortcut passes.
         assert!(a.encode_prompt("/help").is_err(), "{kind:?}");
         // Delivery is established per adapter: a first-party entrypoint
@@ -1000,6 +1008,7 @@ fn capability_declarations_are_unknown_not_unsupported_and_never_launch() {
         "copilot",
         "cline",
         "antigravity",
+        "aw",
     ] {
         let c = caps
             .iter()
@@ -1367,4 +1376,283 @@ async fn raw_input_is_refused_when_its_state_write_fails() {
     assert_eq!(finished.failure.unwrap().code, "storage_error");
     assert!(!finished.automation.completion_verified);
     assert!(!rig.store.lease_held(rig.owned.execution_id()).unwrap());
+}
+
+/// The aw streams in `tests/fixtures/aw/osc/streams.json`.
+pub(crate) fn aw_streams() -> serde_json::Value {
+    serde_json::from_str(include_str!("../../fixtures/aw/osc/streams.json")).unwrap()
+}
+
+/// One stream's chunks, each a separate terminal read.
+pub(crate) fn aw_chunks(name: &str) -> Vec<Vec<u8>> {
+    let streams = aw_streams();
+    let stream = streams["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == name)
+        .unwrap_or_else(|| panic!("no aw stream {name}"));
+    stream["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().as_bytes().to_vec())
+        .collect()
+}
+
+fn aw_rig(name: &'static str) -> Rig {
+    Rig::new(
+        name,
+        Options {
+            native: false,
+            adapter: AutomationAdapterKind::Aw,
+            ..Default::default()
+        },
+    )
+}
+
+/// Every recorded aw stream decodes, across its read boundaries, to exactly
+/// the states the fixture lists, and nothing else in it is status.
+#[test]
+fn aw_streams_decode_to_their_recorded_states_across_split_reads() {
+    use awman::data::program_status::{ParsedOsc7501, ReportState};
+    use awman::engine::agent_runtime::program_status::ScanEvent;
+    let mut checked = 0;
+    for stream in aw_streams()["streams"].as_array().unwrap() {
+        let name = stream["name"].as_str().unwrap();
+        let Some(expect) = stream["expect"].as_array() else {
+            continue;
+        };
+        let mut scanner = Osc7501Scanner::new();
+        let mut states = Vec::new();
+        for chunk in aw_chunks(name) {
+            for event in scanner.feed(&chunk).events {
+                let ScanEvent::Osc(ParsedOsc7501::Report(report)) = event else {
+                    panic!("{name}: unexpected {event:?}");
+                };
+                assert_eq!(report.id, None, "{name}: aw writes root records");
+                assert_eq!(
+                    report.app.as_deref(),
+                    (report.state != ReportState::Clear).then_some("aw"),
+                    "{name}: only the clear record omits the app"
+                );
+                states.push(match (report.state, report.kind) {
+                    (ReportState::Clear, _) => "clear".to_string(),
+                    (ReportState::State(s), Some(kind)) => format!("{s}:{kind}"),
+                    (ReportState::State(s), None) => s.to_string(),
+                });
+            }
+        }
+        assert_eq!(states, *expect, "{name}");
+        checked += 1;
+    }
+    assert!(checked >= 8);
+}
+
+/// aw's guarded turn, driven by the recorded terminal bytes: only its own
+/// `done` after work completes it, never verified; a question holds it, an
+/// error fails it, and an interrupted turn is never a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aw_guarded_turns_follow_recorded_status_and_never_claim_a_verified_result() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum End {
+        Done,
+        Failed,
+        Open(AutomationState),
+    }
+    for (stream, end) in [
+        ("startup-idle-then-turn-done-then-clean-exit", End::Done),
+        ("permission-block-then-resume", End::Done),
+        (
+            "question-block-never-answered",
+            End::Open(AutomationState::BlockedInput),
+        ),
+        ("turn-error-then-failed-exit", End::Failed),
+        // Ctrl-C inside aw returns it to idle: not a finished turn.
+        (
+            "ctrl-c-returns-to-idle-not-done",
+            End::Open(AutomationState::Working),
+        ),
+    ] {
+        let mut rig = aw_rig("command::automation_admission::aw_guarded_turns_follow_recorded_status_and_never_claim_a_verified_result");
+        let mut session = rig.session();
+        session
+            .handle_client_frame(TerminalClientFrame::TakeControl)
+            .unwrap();
+        let mut chunks = aw_chunks(stream).into_iter();
+        rig.pty(&chunks.next().unwrap());
+        let ready = rig.state();
+        assert_eq!(ready.state, AutomationState::Ready, "{stream}");
+        assert_eq!(ready.status_support, StatusSupport::BestEffort);
+        assert_eq!(ready.status_source, StatusSource::Osc7501);
+
+        // A slash command is refused with zero bytes; a task is one paste.
+        let refused = rig.submit(&mut session, uuid::Uuid::new_v4(), ready.revision, "/quit");
+        assert_eq!(refusal(&refused), Some(codes::INVALID_REQUEST));
+        assert!(rig.written().is_empty());
+        let task = "Add tests\n/not a command";
+        rig.submit(&mut session, uuid::Uuid::new_v4(), ready.revision, task);
+        assert_eq!(
+            rig.written(),
+            [b"\x1b[200~Add tests\n/not a command\x1b[201~\r".to_vec()]
+        );
+
+        for chunk in chunks {
+            rig.pty(&chunk);
+            let state = rig.state().state;
+            if matches!(
+                state,
+                AutomationState::BlockedPermission | AutomationState::BlockedInput
+            ) {
+                assert!(rig.turns()[0].result.is_none(), "{stream}: blocked ended");
+            }
+        }
+        let result = rig.turns()[0].result.clone();
+        match end {
+            End::Done => {
+                let result = result.unwrap_or_else(|| panic!("{stream}: not settled"));
+                assert_eq!(result.status, TurnStatus::CompletedUnverified, "{stream}");
+                assert!(!result.completion_verified);
+                assert_eq!(result.final_message, None, "{stream}: no scraped answer");
+                let finished = rig.finish();
+                assert!(finished.failure.is_none(), "{stream}");
+                assert_eq!(
+                    finished.automation.status_support,
+                    StatusSupport::BestEffort
+                );
+            }
+            End::Failed => {
+                let result = result.unwrap_or_else(|| panic!("{stream}: not settled"));
+                assert_eq!(result.status, TurnStatus::Failed, "{stream}");
+                assert_eq!(result.failure.unwrap().code, codes::AGENT_TURN_FAILED);
+                assert!(rig.finish().failure.is_some(), "{stream}");
+            }
+            End::Open(state) => {
+                assert!(result.is_none(), "{stream}");
+                assert_eq!(rig.state().state, state, "{stream}");
+                if state == AutomationState::Working {
+                    // awman's cancellation owns the outcome.
+                    rig.owned.cancel();
+                    assert!(rig.owned.stop_requested().is_cancelled());
+                    assert!(rig.finish().cancelled, "{stream}");
+                } else {
+                    // Even a clean process exit does not turn it into success.
+                    assert!(rig.finish().failure.is_some(), "{stream}");
+                }
+                let status = rig.turns()[0].result.as_ref().unwrap().status;
+                assert!(
+                    matches!(status, TurnStatus::Cancelled | TurnStatus::Failed),
+                    "{stream}: {status:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Records of another program, unknown states and an unterminated `done`
+/// neither ready nor complete an aw turn, and aw's nameless clear only
+/// invalidates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aw_ignores_foreign_malformed_and_unfinished_records() {
+    let mut rig = aw_rig(
+        "command::automation_admission::aw_ignores_foreign_malformed_and_unfinished_records",
+    );
+    let mut session = rig.session();
+    session
+        .handle_client_frame(TerminalClientFrame::TakeControl)
+        .unwrap();
+    rig.osc_state("app=other:state=idle");
+    rig.osc_state("state=idle");
+    assert_eq!(rig.state().status_support, StatusSupport::None);
+    assert_eq!(rig.state().state, AutomationState::Starting);
+    rig.osc_state("app=aw:state=idle");
+    assert_eq!(rig.state().state, AutomationState::Ready);
+    // Another program's clear does not disturb aw's state; aw's own does.
+    rig.osc_state("app=other:state=clear");
+    assert_eq!(rig.state().state, AutomationState::Ready);
+    rig.pty(&aw_chunks("app-less-clear-only")[0]);
+    assert_eq!(rig.state().state, AutomationState::Unknown);
+    rig.osc_state("app=aw:state=idle");
+    assert_eq!(rig.state().state, AutomationState::Ready);
+
+    let revision = rig.state().revision;
+    let frames = rig.submit(&mut session, uuid::Uuid::new_v4(), revision, "task");
+    assert_eq!(refusal(&frames), None);
+    assert_eq!(rig.written().len(), 1);
+    rig.osc_state("app=aw:state=working");
+    assert_eq!(rig.state().state, AutomationState::Working);
+    for chunk in aw_chunks("foreign-and-malformed-records-are-not-aw-status") {
+        rig.pty(&chunk);
+        assert!(rig.turns()[0].result.is_none());
+    }
+    // The one aw record with an unknown reason still blocks.
+    assert_eq!(rig.state().state, AutomationState::BlockedInput);
+    assert!(rig.finish().failure.is_some());
+}
+
+/// With its status switched off aw writes no record (`suppression.json`
+/// lists the switches; aw applies them). Text that looks like status and
+/// silence are not evidence: nothing is delivered and startup expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn suppressed_aw_status_never_admits_a_guarded_task() {
+    let mut rig = Rig::new(
+        "command::automation_admission::suppressed_aw_status_never_admits_a_guarded_task",
+        Options {
+            native: false,
+            adapter: AutomationAdapterKind::Aw,
+            initial: Some("task"),
+            startup_secs: 1,
+            ..Default::default()
+        },
+    );
+    for chunk in aw_chunks("suppressed-no-records") {
+        rig.pty(&chunk);
+    }
+    assert_eq!(rig.state().status_support, StatusSupport::None);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        rig.owned.stop_requested().cancelled(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rig.owned.stop_failure().unwrap().code,
+        codes::STARTUP_TIMEOUT
+    );
+    assert!(rig.written().is_empty());
+    rig.finish();
+}
+
+/// aw can never satisfy `require_full` or a structured one-shot, so both are
+/// refused from the definition. Other agents keep their run-time decision.
+#[test]
+fn aw_refuses_full_and_headless_automation_from_its_definition() {
+    use awman::command::automation::launch::require_route;
+    use awman::engine::agent::first_party::first_party;
+    let aw = first_party("aw").unwrap();
+    let command = &["exec", "prompt"];
+    for headless in [false, true] {
+        let refused =
+            require_route(command, &aw, AutomationMode::RequireFull, headless).unwrap_err();
+        assert_eq!(refused.code(), codes::STATUS_SUPPORT_INSUFFICIENT);
+        assert!(refused.to_string().contains("best-effort"), "{refused}");
+    }
+    let refused = require_route(command, &aw, AutomationMode::Auto, true).unwrap_err();
+    assert_eq!(refused.code(), codes::NATIVE_CAPABILITY_UNAVAILABLE);
+    require_route(command, &aw, AutomationMode::Auto, false).unwrap();
+
+    let mut others: Vec<_> = ["claude", "codex", "cursor", "antigravity"]
+        .iter()
+        .map(|name| first_party(name).unwrap())
+        .collect();
+    let mut generic = first_party("claude").unwrap();
+    generic.automation_adapter = Some(AutomationAdapterKind::Osc7501);
+    others.push(generic);
+    for definition in others {
+        for mode in [AutomationMode::Auto, AutomationMode::RequireFull] {
+            for headless in [false, true] {
+                require_route(command, &definition, mode, headless).unwrap();
+            }
+        }
+    }
 }

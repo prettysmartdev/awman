@@ -421,6 +421,7 @@ impl BuiltinBackend {
             ..Default::default()
         };
         Ok(LaunchPlan {
+            aw_verification: options.aw_verification,
             project_workspace: options.project_workspace,
             mount_guard: options.mount_guard,
             image_lease,

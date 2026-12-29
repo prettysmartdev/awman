@@ -321,6 +321,8 @@ pub enum AutomationAdapterKind {
     Cline,
     #[serde(rename = "antigravity")]
     Antigravity,
+    #[serde(rename = "aw")]
+    Aw,
     /// Best-effort interactive status only: no native identity, exact resume
     /// or structured headless result.
     #[serde(rename = "osc7501")]
@@ -328,7 +330,7 @@ pub enum AutomationAdapterKind {
 }
 
 impl AutomationAdapterKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Claude,
         Self::Codex,
         Self::Opencode,
@@ -337,6 +339,7 @@ impl AutomationAdapterKind {
         Self::Copilot,
         Self::Cline,
         Self::Antigravity,
+        Self::Aw,
         Self::Osc7501,
     ];
 
@@ -349,6 +352,7 @@ impl AutomationAdapterKind {
             Self::Cursor => "cursor",
             Self::Copilot => "copilot",
             Self::Cline => "cline",
+            Self::Aw => "aw",
             Self::Antigravity => "antigravity",
             Self::Osc7501 => "osc7501",
         }
@@ -455,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn adapters_cover_the_eight_agents_plus_osc_and_no_gemini() {
+    fn adapters_cover_first_party_agents_plus_osc_and_no_gemini() {
         let names: Vec<_> = AutomationAdapterKind::ALL
             .iter()
             .map(|a| a.as_str())
@@ -471,6 +475,7 @@ mod tests {
                 "copilot",
                 "cline",
                 "antigravity",
+                "aw",
                 "osc7501"
             ]
         );

@@ -38,7 +38,7 @@ use crate::data::fs::DataPaths;
 use crate::data::ids::ExecutionId;
 use crate::data::session::{AgentName, Session};
 use crate::data::settings_profile::{NativeSessionId, SettingsProfileName};
-use crate::engine::agent::profile_state::ProfileStateSpec;
+use crate::engine::agent::profile_state::{HistoryIdentity, ProfileStateSpec};
 use crate::engine::agent::{AgentDefinition, AgentRunOptions};
 use crate::engine::agent_runtime::{AgentHandle, AgentRuntimeEngine, StopRequest};
 use crate::engine::auth::redaction::RedactionSet;
@@ -287,7 +287,7 @@ pub(super) async fn settle(
         lease.read_redaction_record(&owner.execution_id),
         Ok(Some(_))
     );
-    let wait = match (&proof, unproven) {
+    let mut wait = match (&proof, unproven) {
         (RedactionProof::AwaitingCaller, Unproven::Keep) => Some(AWAITING_SECRETS),
         // A conversation that nobody can name is never resumed.
         (RedactionProof::AwaitingCaller, Unproven::AskCaller) => {
@@ -302,10 +302,23 @@ pub(super) async fn settle(
         },
         _ => None,
     };
+    if wait.is_some() {
+        // The set is not proven yet, so only hook state is judged here;
+        // the publication judges the records through the proven set.
+        match spec.purge_excluded(&lease.run_dir(&owner.execution_id), None, &owner.aw_hooks) {
+            Ok(purged) => record_refused(m, purged, &[]),
+            // The agent wrote this tree. One that cannot be reduced never can
+            // be: it is dropped, as at an ordinary end, and holds nobody up.
+            Err(error) if spec.identity == HistoryIdentity::Aw => {
+                tracing::warn!(execution = %owner.execution_id, %error, "a lost aw run cannot be reduced to its history");
+                wait = None;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     match (proof, wait) {
         (RedactionProof::Proven(set), _) => return Ok(Some(set)),
         (_, Some(reason)) => {
-            spec.purge_excluded(&lease.run_dir(&owner.execution_id))?;
             let excess = (m.pending.len() + 1).saturating_sub(MAX_PENDING);
             let oldest: Vec<_> = m.pending.iter().take(excess).cloned().collect();
             discard(lease, m, &oldest)?;
@@ -317,6 +330,7 @@ pub(super) async fn settle(
                 worker: owner.worker,
                 git_identity: owner.git_identity.clone(),
                 published: false,
+                aw_hooks: owner.aw_hooks.clone(),
             });
             retained(m, reason);
             inactive(m);
@@ -1131,6 +1145,27 @@ pub(super) fn redaction_key(session: &Session) -> Result<RedactionKeyFile, Comma
     ))
 }
 
+/// Remember why aw's sessions were left out, as an ordinary publication does.
+fn record_refused(
+    m: &mut ProfileManifest,
+    refused: std::collections::BTreeMap<String, String>,
+    kept: &[NativeSessionId],
+) {
+    if !refused.is_empty() {
+        tracing::warn!(
+            sessions = refused.len(),
+            "aw profile excluded sessions that cannot be resumed safely"
+        );
+    }
+    m.refused_sessions.extend(refused);
+    for id in kept {
+        m.refused_sessions.remove(id.as_str());
+    }
+    while m.refused_sessions.len() > 128 {
+        m.refused_sessions.pop_first();
+    }
+}
+
 /// Publish a waiting run's history into the newest generation.
 async fn publish_waiting(
     lease: &ProfileLease,
@@ -1147,8 +1182,9 @@ async fn publish_waiting(
     );
     let base = lease.generation_tree(run.base_generation);
     let current = lease.generation_tree(m.current_generation);
+    let hooks = run.aw_hooks.clone();
     let snapshot = tokio::task::spawn_blocking(move || {
-        export.export_merged(&copy, &staging, &set, &base, &current)
+        export.export_merged(&copy, &staging, &set, &hooks, &base, &current)
     })
     .await
     .map_err(|e| CommandError::Other(format!("profile export worker failed: {e}")))??;
@@ -1196,6 +1232,7 @@ async fn publish_waiting(
             turn_state: TurnStateAtExit::Interrupted,
         });
     }
+    record_refused(m, snapshot.refused, &found);
     m.current_generation = generation;
     m.history_unavailable = snapshot.history_unavailable;
     m.last_publication = Some(ProfilePublication {

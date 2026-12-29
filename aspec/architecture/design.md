@@ -23,7 +23,7 @@ Strict unidirectional dependencies between layers prevent cross-cutting concerns
 
 ### Agent version ownership
 
-Users select agent binary versions through agent Dockerfiles and installation templates. Agent definitions, readiness checks and launch admission must never require an exact binary version or reject an upgrade for differing from a bundled default. The sole version distinction is OpenCode 1.x versus 2.x, whose breaking interfaces have separate adapters; those adapters check only the major inside the image. Other agents have no version admission policy. Bundled artifact choices are installation defaults, not compatibility requirements.
+Users select agent binary versions through agent Dockerfiles and installation templates. Agent definitions, readiness checks and launch admission must never require an exact binary version or reject an upgrade for differing from a bundled default. The sole version distinction is OpenCode 1.x versus 2.x, whose breaking interfaces have separate adapters; those adapters check only the major inside the image. Other agents have no version admission policy. This includes `aw`, whose definition sets `cli_version = None`. Bundled artifact choices are installation defaults, not compatibility requirements.
 
 ## Four-Layer Architecture
 
@@ -1595,6 +1595,229 @@ daemon-owned PTY reachable only by the local owner (see `aspec/uxui/cli.md`). Th
 terminal's lifetime belongs to the execution, not to the HTTP request or any viewer.
 Credential-update controller operations and replacement drivers are not part of the
 advertised surface until native consumption is evidenced.
+
+## aw (agent-wasm) built-in
+
+`aw` ([prettysmartdev/aw](https://github.com/prettysmartdev/aw)) is a first-party
+agent defined by one arm in `engine::agent::first_party` and reserved in
+`FIRST_PARTY_AGENT_NAMES`. Every consumer goes through that definition; no
+frontend or route has aw-specific behaviour. The contract was reviewed against aw
+source `865cf6d931f9a43afaf596b4e7cff790016e0c81980512c5772d9329229ddce4` and
+targets aw v0.3.0. Security rules are in `security.md` ("aw manifests", "aw
+settings profiles" and the aw paragraph of the `HostAgentPinger` exception); the
+user-visible surface is in `aspec/uxui/cli.md` ("The aw built-in").
+
+aw has no login and no awman-shipped manifest. Setup is a manifest the user
+creates on the host (usually with `aw init`); keys are environment variables its
+model hook reads, delivered only through user-authorized `env(NAME)`/secret
+overlays. awman never runs first-use setup, never merges or rewrites a manifest,
+and never widens a grant.
+
+### aw definition and argv
+
+| Field / capability | Value |
+|---|---|
+| `display_name`, interactive entrypoint | `aw`, `["aw"]`. Native chat is the only interactive transport; `-s`/`--stdio` is never added. |
+| Interactive seed | `--message TEXT` as two argv elements (the value may start with `-`). Never a positional argument. |
+| One-shot | No separate non-interactive flag; `headless_prompt_flag = -p`, prompt in argv. |
+| Output | `Text`: answer on stdout, tool activity on stderr, no structured step activity. |
+| Model | `--model NAME` (`SpaceArg`). |
+| Yolo | `--approval allow-all`. |
+| Auto, plan | No equivalent: strict refusal (`agent_mode_unsupported`); the plan refusal names `--read-only-workspace`. |
+| Tool restrictions | No allowed/disallowed-tools flag. The existing fail-closed rule applies, including `agents.yolo.disallowedTools`. |
+| System prompt | Append-as-one-flag-value: one argv element `--append-system=TEXT`. |
+| Additional directories | `AdditionalDirsMode::Flag("--add-dir")`, repeatable. |
+| State | Private per-launch `.local/state/aw`, selected with `AW_STATE_DIR`; `AW_CACHE_DIR=/home/awman/.cache/aw` and `AW_DATA_DIR=/home/awman/.local/share/aw` are pinned. |
+| Skills | Delivered at `~/.agents/skills`; repository discovery `.agents/skills`, `skills`. |
+| Credentials | No credential file and no implicit `auth_env`; the `ApiKey`/`Env`/`Caller` route. |
+| Host ping | `["aw", "-p"]` through `HostAgentPinger` with the aw environment policy. |
+| Resume | `--resume ID` (`Separate`, `Options`, `no_auto_continue`), exact ID only. |
+| Automation, history | `AutomationAdapterKind::Aw`, `HistoryIdentity::Aw`. |
+| `cli_version`, ACP | `None`, `false`. |
+
+- **Append-as-one-flag-value.** The system prompt mode emits exactly one argv
+  element, `--append-system=` followed by the raw text: no replacement preamble,
+  no `key=text` wrapper. Leading `-`, quotes, Unicode and newlines stay inside
+  that element. The bound is on the **encoded element** (flag, `=`, text and the
+  terminating NUL) and is below the Linux per-argument limit; exceeding it is a
+  typed usage error (exit 2), never an OS spawn failure. Aggregate argv limits and
+  the spill of an initial task over 64 KiB to `/awman/prompts/` are unchanged.
+- **Hook flags are the manifest's.** `--model`, `--approval` and `--append-system`
+  exist only while the manifest's hooks expose them. awman never probes the host
+  or the image to find out, never omits a requested mode, project description or
+  read-only notice to make a launch succeed, and forwards aw's own unknown-flag
+  or configuration error unchanged.
+- **Slash input.** `--message` follows aw's rules (a known `/command` runs; an
+  unknown slash word followed by text is a message; a lone unknown `/word`
+  fails). `-p` is plain task text. Guarded automation is task-only and rejects a
+  leading `/` in its adapter.
+- **Conflicts.** User agent flags that contradict the selected route (chat versus
+  one-shot), resume ownership, the permission mode or awman-owned selectors go
+  through the shared conflict validation. A transport is never silently changed
+  and a task is never delivered twice.
+- **Version ownership.** `cli_version = None`: there is no minimum-version rule,
+  no `CliMajorRequirement` and no version probe for aw. The shipped template's
+  version is an installation default.
+
+### aw manifest selection and admission
+
+Selection is parsed from argv tokens and the effective launch environment (not
+substrings), with aw's own duplicate handling. For a **new session** the first
+match wins:
+
+1. `-m PATH`, `--manifest PATH`, `--manifest=PATH` in the effective agent flags,
+   with the configuration scope that supplied them.
+2. `AW_MANIFEST` in the effective launch environment: a path when it contains `/`
+   or ends in `.toml`, otherwise a named manifest in the selected aw home.
+3. `aw.toml` in the actual guest working directory (not a parent, not another
+   repository).
+4. `manifests/default.toml` in the selected host aw home, delivered as a private
+   copy.
+
+A positional name is never turned into `aw run NAME`. A missing explicit target
+is an error, never a fall-through. A path is a **container path**: it is mapped
+to its source through the launch's admitted workspace, settings and explicit
+overlay mounts. A target that cannot be inspected safely through that mapping
+(image-only path, unmapped absolute path, unsafe file) is refused with the path
+and the remedy; it is never treated as approved. For a **resume** the recorded
+manifest is used instead (see "aw profiles and resume").
+
+With no manifest for a new session, every launch route refuses before image
+preparation or agent creation (`aw_setup_missing`, exit 2), naming `aw init` on
+the owning host, both supported homes and that `~/.aw` wins. `ready` reports the
+same finding but keeps its preparation behaviour; `ready --prepare-only` runs
+none of these checks.
+
+Admission (`engine::agent::aw`) takes one bounded, no-follow snapshot of the
+manifest, its sibling lock (`<stem>.lock`, or its absence), local components,
+local plugin trees and process-hook config files, and produces a sealed
+`AdmittedAwManifest`. Launch requires that value, so a later change of flags,
+environment or overlays cannot select another manifest. Layering:
+
+- Layer 0 (`data::aw_manifest`, `data::fs::aw_inputs`, `data::fs::agent_trust`):
+  selector grammar, manifest shape, inventory, digest, the aw approval-record
+  encoding, the bounded reader, the manifest trust store.
+- Layer 1 (`engine::agent::aw`): mapping, snapshot, admission, staging of the
+  record carrier, launch environment and mounts. It never prompts.
+- Layer 2 (`command::commands::aw_manifest_trust`): the one review and approval
+  flow, called by chat, `exec prompt`, every workflow step and retry, `ready`, and
+  the daemon, worker and squad launch paths.
+
+Delivery uses awman-owned `AW_MANIFEST=<absolute guest path>` and never `-m`;
+user-supplied selectors are consumed by selection and not forwarded. Why, and the
+approval rules, are in `security.md` ("aw manifests").
+
+Secret references are recognised by shape, recursively in hook config: a table of
+exactly `env = "NAME"` and optionally `format`. Their **names** are compared with
+the environment that will actually reach the launch after overlay resolution. An
+undelivered name is a warning that distinguishes "no overlay names it" from
+"selected but unset on the host"; the launch continues, and aw's AW0114 remains
+the failure for a secret a running hook needs. This diagnostic evaluates nothing,
+runs no component and never reads or logs a value.
+
+### aw settings and paths
+
+- **Active home.** `~/.aw` when it exists (also when empty), otherwise
+  `~/.config/aw`. Only `manifests/` (with sibling `.lock` files and
+  manifest-local components) and `plugins/` are selected, through the ordinary
+  `HostSettingsSpec` selection, `agents.hostSettings` budgets and exclusions and
+  the safe-copy rules. Host state, sessions, logs, trust records, plugin data and
+  the compiled cache are never copied. A `~/.aw` mount is never created when the
+  host has none (it would hide an XDG setup).
+- **Relocated homes.** `$AW_HOME` and `$XDG_CONFIG_HOME` on the host are not
+  followed; `ready` and launch diagnostics say so. Selection, diagnostics,
+  preflight and the staged copy use one function, including a user exclusion
+  that removes the default manifest. Host settings copies never hold
+  `node_modules` or `.git`, so inspection skips those names too and hashes what
+  will be delivered.
+- **State.** Each launch has private writable state at `.local/state/aw`
+  (`AW_STATE_DIR`); profiles use the same guest location. Cache
+  (`.cache/aw`) and data (`.local/share/aw`) are pinned the same way
+  (`home_env`), so a `.aw` mount cannot hide the image's warmed cache. An
+  `env()` overlay naming one of the three variables, a directory overlay over
+  the state, configuration or cache home, or `--cache-dir` is refused.
+- **Guest home.** All of these paths are below the image's own HOME. Admission
+  reads it from the image, or assumes the shipped template's when the image does
+  not exist yet; it is read again once the image is prepared, and a difference
+  repeats the review. Delivery refuses a home other than the admitted one.
+- **Additional directories.** Project extra repositories and setup directories
+  use `AdditionalDirsMode`. `/awman` is added once (`add_awman_dir`) when a final
+  mount lies below it (mounted context, a spilled prompt, a work item, output)
+  and no named directory already covers that mount. awman's automation channel
+  does not count: no prompt names it. Duplicates are removed and no mount is
+  added; the runtime creates `/awman` as the parent of those mounts. A manifest
+  without an `{add-dir}` grant fails with aw's AW0162, which is passed through.
+  Runtime read-only mounts stay read-only whatever a hook grants.
+- **Not rewritten.** `aw init` adds file tools and `aw:context-system` only when
+  the user accepts file access, optionally `aw:tools-manifest`, and never shell
+  tools or skills. awman does not add hooks or grants; documentation shows the
+  user how to add `aw:tools-shell` and `aw:skills`.
+- **Edits and forks.** Changes to the private settings copy are discarded with
+  the run. Repository `aw.toml`/lock edits are workspace edits and need approval
+  again at the next launch or unattended step. `--fork`/`AW_FORK=true` creates a
+  named manifest in the private config only at the first accepted manifest write;
+  until then the session uses the original. A read-only repository needs a
+  complete, current sibling lock (pinned with `aw update`); a missing or
+  incomplete one is a warning before the launch, and aw's own error stands.
+
+### aw image
+
+`templates/Dockerfile.aw` builds on the shared base and installs the published
+static archive `aw-<version>-<x86_64|aarch64>-unknown-linux-musl.tar.gz`, verified
+against a reviewed per-architecture SHA-256, with an explicit error on any other
+architecture. A missing or placeholder pin stops the build before anything is
+downloaded or executed; there is no rolling tag, older release or development
+build fallback. As the final guest user, with `AW_CACHE_DIR=/home/awman/.cache/aw`
+and `AW_DATA_DIR=/home/awman/.local/share/aw`, the build warms the five default
+components, both starter models, `tools-fs`, `context-system`, `tools-manifest`,
+`tools-shell` and `skills` from temporary preparation manifests with complete
+reviewed pins (`aw check -m` warms a committed lock without changing it; `aw
+update -m` pins and is used only when the reviewed lock is constructed), and
+deletes those manifests, locks and preparation state in the same layer. The image
+holds no runnable manifest, trust approval or secret. It creates `/awman` and
+`~/.agents/skills` and uses a UTF-8 locale. Compiled components fit one aw version
+and CPU architecture. Smoke checks prove the template, not a version policy.
+
+### aw automation
+
+`AutomationAdapterKind::Aw` delivers a task by bracketed paste, treats `/` as a
+command shortcut and declares `NativeLifecycle::None`: aw has no awman lifecycle
+channel. Status comes only from the existing OSC 7501 parser and state machine,
+never from terminal prose. aw writes root records `app=aw` with `idle`,
+`working`, `blocked:kind=permission|question`, `done` and `error`, and clears
+with `7501;state=clear` **without** `app=aw`; records may arrive split across
+reads. `-p` and `-s` write none; `AW_PROGRAM_STATUS=off`, manifest
+`program_status = "off"` or `osc = "off"` suppress them (`osc = "off"` wins over
+the variable).
+
+- After work has begun, `idle`/`done` can start the configured completion
+  countdown. `blocked` never counts as success and never advances a step;
+  unattended blocking follows the existing timeout/failure policy. `error` and
+  process exit are failures. Ctrl-C is cancellation with owned process cleanup.
+- The advertised tier is best-effort terminal automation.
+  `--automation=require_full` fails with `status_support_insufficient`;
+  structured headless automation is unavailable. The silence fallback of ordinary
+  terminal workflows is not correlated evidence for guarded automation. Both
+  refusals follow from the definition and precede any automation record.
+- Guarded automation accepts root states only from `app=aw`, plus the nameless
+  clear, so another program in the terminal cannot ready or complete a turn. A
+  completed turn is `completed_unverified`. aw writes no `idle` after `done`, so
+  a further guarded turn is refused `agent_not_ready` until aw reports `idle`.
+- Capability declarations separate plain exact-ID text resume (`-p --resume ID`)
+  from structured headless turns, so aw's resume is truthful without claiming a
+  structured or native event channel. Other adapters' declarations are unchanged.
+
+### aw profiles and resume
+
+`--agent-session ID --settings-profile NAME` resumes an exact, profile-owned
+session with `--resume ID` and no task replay. The retained profile holds
+conversation history only; manifests and plugins are delivered fresh from the
+host on every run through the ordinary host-settings selection
+(`profile_settings_overlays` is definition-selected for this), inside the same
+budgets, exclusions, ownership checks, cleanup and queued-job admission. The
+recorded manifest is resolved through the current launch's mapping and admitted
+exactly like a new session's. The retention and validation rules are in
+`security.md` ("aw settings profiles").
 
 ## Projects (WI 0045)
 

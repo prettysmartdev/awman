@@ -252,6 +252,18 @@ impl ProfileSession {
             .execution_id
     }
     /// Bind the runtime's configured identity before any guest can start.
+    pub fn bind_aw_manifest(
+        &mut self,
+        admission: &crate::engine::agent::aw::AdmittedAwManifest,
+    ) -> Result<(), CommandError> {
+        self.manifest
+            .owner
+            .as_mut()
+            .expect("active profile owner")
+            .aw_hooks = admission.history_hooks().clone();
+        self.lease.write_manifest(&self.manifest)?;
+        Ok(())
+    }
     pub fn bind_resource(&mut self, name: &str) -> Result<(), CommandError> {
         self.manifest
             .owner
@@ -400,6 +412,30 @@ pub fn admit(
     if def.profile_state.is_none() {
         return Err(unsupported(agent, "agent declares no profile state layout"));
     }
+    if def
+        .profile_state
+        .as_ref()
+        .is_some_and(|s| s.fresh_settings())
+    {
+        if request.agent_session.as_ref().is_some_and(|id| {
+            !uuid::Uuid::parse_str(id.as_str()).is_ok_and(|u| u.to_string() == id.as_str())
+        }) {
+            return Err(unsupported(
+                agent,
+                "use an exact lowercase UUID from the selected profile",
+            ));
+        }
+        if crate::engine::agent::resolve_agent_flags(session, agent, run)
+            .iter()
+            .any(|s| matches!(s.split('=').next(), Some("--state-dir" | "--data-dir")))
+            || run
+                .env_passthrough
+                .as_ref()
+                .is_some_and(|keys| keys.iter().any(|s| s == "AW_STATE_DIR"))
+        {
+            return Err(unsupported(agent,"remove --state-dir, --data-dir and AW_STATE_DIR overrides; the profile owns session storage"));
+        }
+    }
     if request.agent_session.is_some() {
         let resume_run = resume_run(request, run);
         def.resume_selector(&resume_run)?;
@@ -533,11 +569,16 @@ pub fn enter_sync(
         if let Some(reason) = &manifest.history_unavailable {
             return Err(unsupported(agent, reason));
         }
+        if let Some(reason) = manifest.refused_sessions.get(id.as_str()) {
+            return Err(unsupported(agent, reason));
+        }
         let record = manifest
             .native_sessions
             .iter()
             .find(|r| &r.id == id)
-            .ok_or(CommandError::NativeSessionNotFound)?;
+            .ok_or_else(|| if spec.identity==crate::engine::agent::profile_state::HistoryIdentity::Aw{
+                unsupported(agent,"use an exact UUID retained by this profile. Sessions with aw_hook_state_unqualified require a new session with supported hooks")
+            }else{CommandError::NativeSessionNotFound})?;
         if !spec
             .list_sessions(&lease.generation_tree(manifest.current_generation))?
             .contains(id)
@@ -559,6 +600,7 @@ pub fn enter_sync(
     let id = ExecutionId::new();
     manifest.state = ProfileState::Active;
     manifest.owner = Some(ProfileOwner {
+        aw_hooks: Default::default(),
         run_initialized: false,
         native_identity_rejected: false,
         stop_unconfirmed: false,
@@ -1022,31 +1064,56 @@ pub(super) async fn reconcile_inner(
         lease.write_manifest(&m)?;
         return Ok(m);
     };
-    spec.purge_excluded(&run)?;
+    let history_only = spec.identity == crate::engine::agent::profile_state::HistoryIdentity::Aw;
+    let purged = spec.purge_excluded(&run, redaction.as_ref(), &owner.aw_hooks);
+    // An aw run tree holds approvals. If it cannot be reduced, it is discarded
+    // below like a rejected export, never left behind in a closing profile.
+    let (purged, unreducible) = match purged {
+        Err(error) if history_only => (Default::default(), Some(error)),
+        purged => (purged?, None),
+    };
     mark_closing(lease, &mut m, CleanupReason::Publishing, None)?;
     let stage = lease.begin_staging()?;
     let export_spec = spec.clone();
     let export_run = run.clone();
     let export_stage = stage.clone();
     let export_redaction = redaction.clone();
+    let hooks = owner.aw_hooks.clone();
     let mut exported = tokio::task::spawn_blocking(move || {
-        export_spec.export_redacted(&export_run, &export_stage, export_redaction.as_ref())
+        export_spec.export_qualified(
+            &export_run,
+            &export_stage,
+            export_redaction.as_ref(),
+            &hooks,
+        )
     })
     .await
     .map_err(|e| CommandError::Other(format!("profile export worker failed: {e}")))?;
-    if mode == ReconcileMode::StopOwned && exported.is_err() {
+    if let Some(error) = unreducible {
+        exported = Err(error);
+    } else if mode == ReconcileMode::StopOwned && exported.is_err() {
         let retry_stage = lease.begin_staging()?;
         let retry_spec = spec.clone();
         let retry_run = run.clone();
         let retry_redaction = redaction.clone();
+        let hooks = owner.aw_hooks.clone();
         exported = tokio::task::spawn_blocking(move || {
-            retry_spec.export_redacted(&retry_run, &retry_stage, retry_redaction.as_ref())
+            retry_spec.export_qualified(&retry_run, &retry_stage, retry_redaction.as_ref(), &hooks)
         })
         .await
         .map_err(|e| CommandError::Other(format!("profile export worker failed: {e}")))?;
     }
+    // The stopped aw tree contains approvals and arbitrary component state.
+    // On rejection only the previous generation can be used for recovery.
+    if history_only && exported.is_err() {
+        lease.remove_run_dir(&owner.execution_id)?;
+        crate::data::fs::agent_profiles::remove_tree(&stage)?;
+    }
     match exported {
-        Ok(snapshot) => {
+        Ok(mut snapshot) => {
+            // Recorded only with the generation that omits them: a rejected
+            // export keeps the previous one and every session in it.
+            snapshot.refused.extend(purged);
             let generation = m.current_generation + 1;
             let mut records = Vec::new();
             for id in snapshot.sessions {
@@ -1082,6 +1149,20 @@ pub(super) async fn reconcile_inner(
                 )?;
                 return Ok(m);
             }
+            if !snapshot.refused.is_empty() {
+                tracing::warn!(
+                    sessions = snapshot.refused.len(),
+                    "aw profile excluded sessions that cannot be resumed safely"
+                );
+            }
+            let reason = snapshot.refused.values().next().cloned();
+            m.refused_sessions.extend(snapshot.refused);
+            for record in &records {
+                m.refused_sessions.remove(record.id.as_str());
+            }
+            while m.refused_sessions.len() > 128 {
+                m.refused_sessions.pop_first();
+            }
             m.native_sessions = records;
             m.current_generation = generation;
             m.history_unavailable = snapshot.history_unavailable;
@@ -1089,12 +1170,15 @@ pub(super) async fn reconcile_inner(
                 generation,
                 at: now(),
                 status: PublicationStatus::Published,
-                reason: None,
+                reason,
             });
             // Cleanup is committed before inactive. If this crashes, next
             // reconciliation sees no run tree and safely finishes this step.
             let mut pending = m.clone();
             pending.state = ProfileState::Closing;
+            if history_only {
+                lease.remove_run_dir(&owner.execution_id)?;
+            }
             lease.publish(stage, &pending)?;
             lease.remove_run_dir(&owner.execution_id)?;
             inactive(&mut m);

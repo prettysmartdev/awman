@@ -10,6 +10,7 @@ use crate::engine::{
 };
 use std::sync::Arc;
 pub struct LaunchPlan {
+    pub aw_verification: Option<Arc<crate::engine::agent::aw::Verification>>,
     pub project_workspace: Option<crate::data::project::ProjectLaunchView>,
     pub mount_guard: Option<crate::data::mount_authority::MountSourceGuard>,
     pub spec: SandboxSpec,
@@ -78,6 +79,9 @@ impl Instance {
                     authority_root: guard.authority.root().to_path_buf(),
                     reason: error.to_string(),
                 })?;
+        }
+        if let Some(check) = &self.plan.aw_verification {
+            check.verify()?;
         }
         self.driver.create(self.plan.spec)?;
         let mut request = self.plan.command;

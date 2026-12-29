@@ -268,7 +268,6 @@ A8|src/frontend/tui/render/dialog/mod.rs|squad::render_action_confirm(prompt, ar
 A8|src/frontend/tui/render/dialog/mod.rs|squad::render_remove_confirm(name, area, frame)
 A8|src/frontend/tui/render/dialog/mod.rs|use squad::{render_squad_detail, render_squad_history};
 A8|src/frontend/tui/render/dialog/mod.rs|} => squad::render_start_confirm(*enable_config, *start_daemon, area, frame),
-A8|src/frontend/tui/render/tab_bar.rs|if app.is_dashboard(tab) {
 A9|src/command/commands/exec_workflow/dockerfile_preflight_contracts.rs|"squad.agentsToModels",
 A9|src/command/commands/exec_workflow/dockerfile_preflight_contracts.rs|"squad.agentsToModels",
 A9|src/command/commands/exec_workflow/dockerfile_preflight_contracts.rs|"squad.agentsToModels",

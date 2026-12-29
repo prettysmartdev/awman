@@ -423,3 +423,87 @@ async fn relative_linked_worktree_backlinks_remain_excluded() {
     assert!(fake.calls().is_empty());
     s.finish();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn aw_only_pings_safe_host_setup_and_drops_hostile_selectors() {
+    let s = support::sandbox(
+        "engine::ready::aw_only_pings_safe_host_setup_and_drops_hostile_selectors",
+    );
+    let fake = s.install_fake(support::fake_cli_exe(), "aw");
+    fake.on(&[]).stdout("reply\n");
+    let mut vars = s.env().clone();
+    vars.set("PATH", s.bin());
+    let hostile = [
+        "AW_MANIFEST",
+        "AW_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "AW_FORK",
+        "AW_STATE_DIR",
+        "AW_DATA_DIR",
+        "AW_CACHE_DIR",
+        "AW_LOG_FILE",
+        "AW_DEV_COMPONENTS",
+        "AW_PROGRAM_STATUS",
+        "UNRELATED_KEY",
+        "BASH_ENV",
+    ];
+    for name in hostile {
+        vars.set(name, s.work());
+    }
+    vars.set("ANTHROPIC_API_KEY", "synthetic");
+    let env = EnvSnapshot::from_instance_env(
+        vars.iter()
+            .map(|(k, v)| (k.to_string_lossy().into(), v.to_string_lossy().into()))
+            .collect(),
+        s.work(),
+        vec![],
+    );
+    let def = AgentRegistry::resolve(&env, &AgentName::new("aw").unwrap(), None).unwrap();
+    let ping = HostAgentPinger::with_env(env.clone()).with_checkout_roots(vec![s.work()]);
+    assert_eq!(ping.ping(&def).await, LocalAgentPingResult::CouldNotRun);
+    let dir = s.home().join(".aw/manifests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("default.toml");
+    let valid = include_str!("../../fixtures/aw/manifests/init-files/aw.toml");
+    for extra in [
+        format!("\n[aw.log]\nfile='{}'\n", s.work().display()),
+        format!("\n[aw.paths]\nstate='{}'\n", s.work().display()),
+        format!(
+            "\n[[hook]]\nname='hook'\npath='{}/code.wasm'\n",
+            s.work().display()
+        ),
+        format!("\n[[plugin]]\npath='{}'\n", s.work().display()),
+    ] {
+        std::fs::write(&path, format!("{valid}{extra}")).unwrap();
+        assert_eq!(ping.ping(&def).await, LocalAgentPingResult::CouldNotRun);
+    }
+    std::fs::write(&path, valid).unwrap();
+    for root in [dir.clone(), s.work().join("unavailable")] {
+        let refused =
+            HostAgentPinger::with_env(env.clone()).with_checkout_roots(vec![s.work(), root]);
+        assert_eq!(refused.ping(&def).await, LocalAgentPingResult::CouldNotRun);
+    }
+    std::os::unix::fs::symlink(s.work(), s.home().join(".aw/cache")).unwrap();
+    assert_eq!(ping.ping(&def).await, LocalAgentPingResult::CouldNotRun);
+    std::fs::remove_file(s.home().join(".aw/cache")).unwrap();
+    assert!(fake.calls().is_empty());
+    let result = ping.ping(&def).await;
+    assert!(
+        matches!(result, LocalAgentPingResult::Ok { .. }),
+        "{result:?}"
+    );
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].argv[0], "-p");
+    assert!(GREETINGS.contains(&calls[0].argv[1].as_str()));
+    for name in hostile {
+        assert!(!calls[0].env.contains_key(name), "{name}")
+    }
+    assert_eq!(calls[0].env["ANTHROPIC_API_KEY"], "synthetic");
+    assert!(!calls[0].cwd.starts_with(s.work()));
+    s.finish();
+}

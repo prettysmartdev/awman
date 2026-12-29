@@ -568,6 +568,7 @@ async fn a_start_deletes_the_histories_that_waited_too_long() {
             worker: true,
             git_identity: vec![],
             published: false,
+            aw_hooks: Default::default(),
         });
         lease.write_manifest(&manifest).unwrap();
     }

@@ -1,0 +1,3 @@
+error[AW0162]: no hook of /workspace/aw.toml takes --add-dir
+help: let a hook use the directories you name, for example the file tools:
+      permissions = { fs = [{ host = "{cwd}", mode = "rw" }, { host = "{add-dir}", mode = "rw" }] }

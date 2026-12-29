@@ -195,6 +195,19 @@ impl App {
         self.squad.dashboard_session == Some(tab.session_id)
     }
 
+    /// The text inside `tab`'s cell of the tab bar. Dashboard actions run as
+    /// commands, but the dashboard's tab always represents the grid.
+    pub fn tab_cell_label(&self, tab: &Tab, width: u16, active: bool) -> String {
+        if self.is_dashboard(tab) {
+            crate::frontend::render_helpers::truncate_display(
+                "dashboard",
+                width.saturating_sub(4) as usize,
+            )
+        } else {
+            tab.tab_subcommand_label(width, active)
+        }
+    }
+
     /// Whether `tab` is outside the user's own projects: the Squad group's
     /// dashboard and task tabs.
     pub fn outside_projects(&self, tab: &Tab) -> bool {

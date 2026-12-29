@@ -36,6 +36,8 @@ printf workflow-write > /awman/context/workflow/writeback
 "#,
     );
     match &matrix.settings_mount {
+        // Only the selected subtrees reach the guest, never `~/.aw/settings.json`.
+        SettingsMount::Aw => script.push_str("test ! -e \"$HOME/.aw/settings.json\"\n"),
         SettingsMount::None => script.push_str("test ! -e \"$HOME/.matrix-no-settings\"\n"),
         SettingsMount::Direct(relative) => script.push_str(&format!(
             "grep -q settings-sentinel \"$HOME/{relative}/settings.json\"\nprintf settings-writeback > \"$HOME/{relative}/writeback\"\n"
@@ -83,6 +85,9 @@ printf workflow-write > /awman/context/workflow/writeback
         SystemPromptMode::Append => script.push_str(
             "found=0\nwhile [ $# -gt 0 ]; do if [ \"$1\" = --append-system-prompt-file ]; then shift; grep -q 'Global Developer Context' \"$1\"; found=1; fi; shift; done\ntest $found = 1\n"
         ),
+        SystemPromptMode::AppendValue { flag } => script.push_str(&format!(
+            "printf '%s\\n' \"$@\" | grep -q -- '^{flag}='\nprintf '%s\\n' \"$@\" | grep -q 'Global Developer Context'\n"
+        )),
         SystemPromptMode::AppendInline { .. } => script.push_str(
             "printf '%s\\n' \"$@\" | grep -q 'developer_instructions=.*Global Developer Context'\n"
         ),
@@ -170,6 +175,12 @@ fn run(id: &'static str, agent: &str, skill: &str) {
     if let Some(path) = paths.config_file {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "{}").unwrap();
+    }
+    if agent == "aw" {
+        // Setup is required; the host's own needs no review.
+        let manifests = s.home().join(".aw/manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(manifests.join("default.toml"), "[aw]\nmanifest = 1\n").unwrap();
     }
     if agent == "claude" {
         std::fs::write(
@@ -309,6 +320,14 @@ fn cline_named_skills() {
 #[test]
 fn cline_all_skills() {
     run("strategy::cline_all_skills", "cline", "skill(*)");
+}
+#[test]
+fn aw_named_skills() {
+    run("strategy::aw_named_skills", "aw", "skill(matrix)");
+}
+#[test]
+fn aw_all_skills() {
+    run("strategy::aw_all_skills", "aw", "skill(*)");
 }
 #[test]
 fn antigravity_named_skills() {

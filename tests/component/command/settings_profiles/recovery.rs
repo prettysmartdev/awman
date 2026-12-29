@@ -837,9 +837,160 @@ fn sample(agent: &str) -> Result<(String, String), &'static str> {
             format!(".gemini/antigravity-cli/conversations/{id}.jsonl"),
             serde_json::json!({"conversation_id": id}),
         ),
+        // Its record is beside it: see `aw_record`.
+        "aw" => (
+            format!(".local/state/aw/sessions/{id}/conversation.jsonl"),
+            serde_json::json!({"version": 1}),
+        ),
         other => panic!("add a sample conversation for the new built-in agent `{other}`"),
     };
     Ok((path, format!("{line}\n")))
+}
+
+/// The record that makes an aw session directory a conversation.
+fn aw_record(dir: &std::path::Path, id: &str) {
+    let record = include_str!("../../../fixtures/aw/sessions/state/sessions/0193f3c2-0000-7000-8000-00000000000a/session.json");
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("session.json"),
+        record.replace("0193f3c2-0000-7000-8000-00000000000a", id),
+    )
+    .unwrap();
+}
+
+/// aw's sessions are judged by the hooks of the manifest that the run was
+/// admitted with. A lost run that waits for its secrets is published by a
+/// later process, which must still know them: without them every conversation
+/// with hook state would be refused, although its hooks are supported.
+#[tokio::test]
+async fn a_lost_aw_run_that_waits_is_judged_by_the_hooks_it_was_admitted_with() {
+    let world = World::new().await;
+    world.offer(&[HOST], &[SENT]);
+    let agent = AgentName::new("aw").unwrap();
+    let definition = first_party("aw").unwrap();
+    let enter = |request: ProfileRequest| {
+        let (recovery, session) = (world.recovery(), world.session.clone());
+        let (agent, definition) = (agent.clone(), definition.clone());
+        async move {
+            recovery
+                .enter(&session, &agent, &request, &run(), &definition)
+                .await
+                .map(Option::unwrap)
+        }
+    };
+    let lock = || {
+        ProfileLayout::new(
+            &DataPaths::from_env(world.session.env()).unwrap(),
+            &ProfileRepoBinding::from_session(&world.session).unwrap(),
+            &agent,
+            &awman::data::settings_profile::SettingsProfileName::parse("lost").unwrap(),
+        )
+        .try_lock(Duration::ZERO)
+        .unwrap()
+        .unwrap()
+    };
+    let mut p = enter(request("lost", None)).await.unwrap();
+    let sessions = p.run_state().run_dir.join(".local/state/aw/sessions");
+    // LOST has state of a supported hook, OTHER of one that is not.
+    for (id, key) in [(LOST, "always-by-origin"), (OTHER, "deny-list")] {
+        let dir = sessions.join(id);
+        aw_record(&dir, id);
+        let said = serde_json::json!({"text": [HOST, SENT]});
+        std::fs::write(
+            dir.join("conversation.jsonl"),
+            format!("{{\"version\":1}}\n{said}\n"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("hooks/gate")).unwrap();
+        std::fs::write(dir.join("hooks/gate").join(key), "[]").unwrap();
+    }
+    p.bind_run_redaction(set_of(&[HOST, SENT]), &set_of(&[SENT]))
+        .unwrap();
+    p.launch_attempted().unwrap();
+    p.observe_native_session(NativeSessionId::parse(LOST).unwrap())
+        .unwrap();
+    let id = p.execution_id().clone();
+    drop(p);
+    // What binding the admitted manifest records for the run.
+    let hooks: std::collections::BTreeMap<String, String> =
+        [("gate".to_owned(), "gate-ask".to_owned())].into();
+    {
+        let lease = lock();
+        let mut m = lease.read_manifest().unwrap().unwrap();
+        m.owner.as_mut().unwrap().aw_hooks = hooks.clone();
+        lease.write_manifest(&m).unwrap();
+    }
+
+    world.offer(&[HOST], &[]);
+    assert!(matches!(
+        world.recover(&id).await,
+        Outcome::AwaitingSecrets { .. }
+    ));
+    let m = lock().read_manifest().unwrap().unwrap();
+    assert_eq!(m.pending.len(), 1);
+    assert_eq!(m.pending[0].aw_hooks, hooks);
+    assert!(m.refused_sessions[OTHER].starts_with("aw_hook_state_unqualified"));
+    assert!(!m.refused_sessions.contains_key(LOST));
+
+    world.offer(&[HOST], &[SENT]);
+    let p = enter(request("lost", Some(LOST)))
+        .await
+        .unwrap_or_else(|error| panic!("the waiting aw conversation was refused: {error}"));
+    drop(p);
+    let lease = lock();
+    let m = lease.read_manifest().unwrap().unwrap();
+    assert!(m.pending.is_empty());
+    assert!(m.native_sessions.iter().any(|r| r.id.as_str() == LOST));
+    let kept = lease
+        .generation_tree(m.current_generation)
+        .join(format!(".local/state/aw/sessions/{LOST}"));
+    let text = std::fs::read_to_string(kept.join("conversation.jsonl")).unwrap();
+    assert_eq!(text.matches("***").count(), 2, "{text}");
+    // History only: the state that qualified it is not carried over.
+    assert!(!kept.join("hooks").exists());
+    drop(lease);
+    world.assert_no_secret_on_disk();
+}
+
+/// The agent can leave a tree that nobody can judge. A lost aw run with one
+/// must not wait: it would hold its profile and, in the daemon, its session.
+#[tokio::test]
+async fn a_lost_aw_run_whose_tree_cannot_be_judged_never_waits() {
+    let world = World::new().await;
+    world.offer(&[HOST], &[SENT]);
+    let agent = AgentName::new("aw").unwrap();
+    let definition = first_party("aw").unwrap();
+    let enter = || async {
+        world
+            .recovery()
+            .enter(
+                &world.session,
+                &agent,
+                &request("lost", None),
+                &run(),
+                &definition,
+            )
+            .await
+            .map(Option::unwrap)
+    };
+    let mut p = enter().await.unwrap();
+    let run_dir = p.run_state().run_dir.clone();
+    let state = run_dir.join(".local/state/aw");
+    aw_record(&state.join("elsewhere").join(LOST), LOST);
+    let _ = std::fs::remove_dir_all(state.join("sessions"));
+    std::os::unix::fs::symlink("elsewhere", state.join("sessions")).unwrap();
+    p.bind_run_redaction(set_of(&[HOST, SENT]), &set_of(&[SENT]))
+        .unwrap();
+    p.launch_attempted().unwrap();
+    p.observe_native_session(NativeSessionId::parse(LOST).unwrap())
+        .unwrap();
+    let id = p.execution_id().clone();
+    drop(p);
+
+    world.offer(&[HOST], &[]);
+    assert_eq!(world.recover(&id).await, discarded());
+    assert!(!run_dir.exists(), "its approvals stay on disk");
+    drop(enter().await.unwrap());
 }
 
 #[tokio::test]
@@ -879,7 +1030,10 @@ async fn every_built_in_agent_resumes_a_headless_conversation_after_a_crash() {
         let file = p.run_state().run_dir.join(path);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let said = serde_json::json!({"text": HOST});
-        std::fs::write(file, format!("{line}{said}\n")).unwrap();
+        std::fs::write(&file, format!("{line}{said}\n")).unwrap();
+        if *name == "aw" {
+            aw_record(file.parent().unwrap(), LOST);
+        }
         p.bind_run_redaction(set_of(&[HOST]), &set_of(&[])).unwrap();
         p.launch_attempted().unwrap();
         p.observe_native_session(NativeSessionId::parse(LOST).unwrap())

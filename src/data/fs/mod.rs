@@ -81,3 +81,5 @@ pub use workflow_dirs::WorkflowDirs;
 pub mod phase_tools_cache;
 pub mod prerequisite_grants;
 pub mod ssh_keys;
+
+pub(crate) mod aw_inputs;

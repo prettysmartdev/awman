@@ -110,6 +110,7 @@ impl AdmittedProjectJob {
         let crate::engine::container::options::ResolvedContainerOptions {
             // Validated below: the sealed plan, image and every host mount.
             project_workspace: _,
+            aw_verification: _,
             // Refused below unless empty until admitted workers support them.
             workspace_exclusions,
             // A project launch takes its Git views from the sealed plan;
@@ -182,6 +183,7 @@ impl AdmittedProjectJob {
             disallowed_tools_flag: _,
             allowed_tools_flag: _,
             remove_on_exit: _,
+            system_prompt_value: _,
             system_prompt_inline: _,
             startup_grace: _,
             full_transcript: _,

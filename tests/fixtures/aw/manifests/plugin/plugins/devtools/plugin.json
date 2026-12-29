@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "devtools",
+  "extensions": {
+    "dev.prettysmart.aw": {
+      "hooks": [
+        { "name": "lint", "kind": "gate", "path": "lint.wasm", "config": { "strict": true } }
+      ]
+    }
+  }
+}

@@ -69,6 +69,38 @@ pub fn require_adapter(command: &[&str], definition: &AgentDefinition) -> Result
     Ok(())
 }
 
+/// Refuse a request the selected adapter can never satisfy, known from the
+/// definition alone. A provider with terminal status only cannot reach full
+/// support, however long startup waits, and its one-shot has no verified
+/// result. Every other adapter is decided by observed evidence at run time.
+pub fn require_route(
+    command: &[&str],
+    definition: &AgentDefinition,
+    mode: AutomationMode,
+    headless: bool,
+) -> Result<(), CommandError> {
+    if !adapter_for(definition).is_some_and(|adapter| adapter.terminal_status_only()) {
+        return Ok(());
+    }
+    let (command, agent) = (command.join(" "), &definition.name);
+    if mode == AutomationMode::RequireFull {
+        return Err(CommandError::AutomationFailed {
+            code: super::admission::codes::STATUS_SUPPORT_INSUFFICIENT.into(),
+            message: format!(
+                "{command} --automation=require_full: agent `{agent}` reports best-effort terminal status only; it has no native lifecycle source"
+            ),
+            automation: None,
+            final_message: None,
+        });
+    }
+    if headless {
+        return Err(CommandError::NativeCapabilityUnavailable(format!(
+            "{command} --headless --automation: agent `{agent}` has no structured one-shot result; use an interactive terminal, or run without --automation for a text answer"
+        )));
+    }
+    Ok(())
+}
+
 /// Create the execution-private native lifecycle channel for an
 /// interactive automation launch when the selected adapter has a guest
 /// lifecycle source. Its options
@@ -294,6 +326,12 @@ pub fn start(request: StartRequest<'_>) -> Result<AutomationRun, CommandError> {
             request.definition.name
         ))
     })?;
+    require_route(
+        request.command,
+        request.definition,
+        request.mode,
+        !request.interactive,
+    )?;
     let config = request.session.effective_config();
     let timeouts = config.automation_timeouts()?;
     let osc_enabled = config.program_status_enabled() && request.interactive;
@@ -637,6 +675,7 @@ impl HeadlessRun {
                 request.definition.name
             ))
         })?;
+        require_route(request.command, request.definition, request.mode, true)?;
         let timeouts = request.session.effective_config().automation_timeouts()?;
         let (foreground, host) = host_for(request.host, request.session, request.command)?;
         let execution_id = request.profile.execution_id().clone();

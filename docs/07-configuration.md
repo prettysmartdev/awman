@@ -892,7 +892,7 @@ awman config set agents.default cursor --global   # for all projects
 awman config set agents.default codex             # for this repo only
 ```
 
-Valid agents: `claude`, `codex`, `opencode`, `opencode-v2`, `cursor`, `cline`, `copilot`, `antigravity`, or the name of a [custom agent](15-custom-agents.md). Custom definitions are TOML files:
+Valid agents: `claude`, `codex`, `opencode`, `opencode-v2`, `cursor`, `cline`, `copilot`, `antigravity`, [`aw`](03-agent-sessions.md#aw-agent-wasm), or the name of a [custom agent](15-custom-agents.md). Custom definitions are TOML files:
 
 | Path | Scope |
 |---|---|
