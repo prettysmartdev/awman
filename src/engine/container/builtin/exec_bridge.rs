@@ -665,7 +665,8 @@ async fn serve_client(
     let (mut reader, mut writer) = stream.into_split();
     let mut stdout_scanner =
         ProgramStatusStream::new(ProgramStatusTracker::shared(), Default::default())
-            .with_redaction(redaction.clone());
+            .with_redaction(redaction.clone())
+            .for_terminal();
     let typed = redaction.clone();
     let mut stderr_scanner =
         ProgramStatusStream::new(ProgramStatusTracker::shared(), Default::default())

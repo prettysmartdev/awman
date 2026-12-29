@@ -24,8 +24,9 @@ const LOGIN_FILE_MAX_BYTES: u64 = 1024 * 1024;
 
 /// The values to hide in output for one login file: every string value of
 /// its JSON of at least [`LOGIN_VALUE_MIN_CHARS`] characters, whatever its
-/// key. A string that itself holds JSON is searched as well. A file that is
-/// not JSON is one value (a bare token). An email address is not hidden: it
+/// key. Comments are allowed, as Copilot writes them. A string that itself
+/// holds JSON is searched as well. In a file that is not JSON each word is a
+/// value (a bare token). An email address is not hidden: it
 /// is the one long value in these files that can be told from a secret by
 /// its form alone.
 pub fn login_values(contents: &[u8]) -> Vec<SecretString> {
@@ -45,12 +46,12 @@ pub fn login_values(contents: &[u8]) -> Vec<SecretString> {
         }
     }
     let mut found = Vec::new();
-    match serde_json::from_slice(contents) {
+    let text = std::str::from_utf8(contents).unwrap_or_default();
+    match crate::data::jsonc::parse_tolerant(text) {
         Ok(value) => strings(&value, &mut found),
         Err(_) => found.extend(
-            std::str::from_utf8(contents)
-                .ok()
-                .map(|text| text.trim().to_owned()),
+            text.split(|c: char| c.is_whitespace() || "\"',".contains(c))
+                .map(str::to_owned),
         ),
     }
     found
@@ -933,7 +934,20 @@ mod tests {
     }
 
     #[test]
-    fn a_login_file_that_is_not_json_is_one_value() {
+    fn a_login_file_with_comments_gives_its_values_and_no_punctuation() {
+        let file = "// This file is managed automatically.\n{\n  \"tokens\": {\n    \"host\": \"synthetic-token-0123456789\"\n  }\n}\n";
+        assert_eq!(found(file), ["synthetic-token-0123456789"]);
+        // Also while it is only half written.
+        let set = RedactionSet::new();
+        for value in login_values(&file.as_bytes()[..file.len() - 4]) {
+            set.add(value);
+        }
+        assert_eq!(set.redact("fn main() {\n}\n"), "fn main() {\n}\n");
+        assert_eq!(set.redact("synthetic-token-0123456789"), "***");
+    }
+
+    #[test]
+    fn a_login_file_that_is_not_json_gives_its_long_words() {
         assert_eq!(
             found("  bare-token-0123456789\n"),
             ["bare-token-0123456789"]

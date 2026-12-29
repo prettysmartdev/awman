@@ -53,7 +53,8 @@ pub(crate) const LOGINS: &[Login] = &[
     Login {
         agent: "copilot",
         file: ".copilot/config.json",
-        contents: r#"{"theme":"midnight","copilot_tokens":{"github.com:me":"TOKEN"}}"#,
+        // Copilot writes this file with comments above.
+        contents: "// This file is managed automatically.\n{\n\"theme\":\"midnight\",\"copilot_tokens\":{\"github.com:me\":\"TOKEN\"}\n}\n",
         word: "midnight",
     },
     Login {

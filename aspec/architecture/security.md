@@ -65,7 +65,8 @@ published. So are the values of every login file that awman copies or writes int
 agent's private settings: each string of at least 20 characters in the file, by one
 rule for all agents, email addresses excepted. A native reattach reads them from the
 same files. On a terminal that a person types into, held-back output that is exactly
-what the person typed within the last two seconds is shown at once and remembered, so
+part of the last 256 bytes typed, while the last of them is at most two seconds old, is
+shown at once and remembered, also in logs and API events of that terminal, so
 typing is not delayed and a value that a program prints stays hidden beyond what was
 typed. Streaming redaction precedes terminal replay, status parsing, logs and
 failure tails, and protects secrets spanning byte chunks.
