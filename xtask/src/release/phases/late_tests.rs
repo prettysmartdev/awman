@@ -494,22 +494,33 @@ fn a_second_different_late_digest_is_refused() {
 }
 
 /// The digest is only tagged when `images.yml` attested it for the release
-/// commit, and a damaged file on the state branch is never used.
+/// commit. One release per test: a simulated release is slow without
+/// optimisation.
+fn a_late_image_with_damaged_evidence_is_refused(damage: &str, code: &str) {
+    let r = published(&format!("release::late::damage_{damage}"));
+    r.dir
+        .with(|s| s.script.images.missing = Some(damage.into()));
+    let e = follow(&r).unwrap_err();
+    assert_eq!(e.code, code, "{}", e.message);
+    let s = r.dir.load();
+    assert!(recorded(&s).is_none() && tag_of(&s).is_none());
+}
 #[test]
-fn a_late_image_without_evidence_is_never_recorded_or_tagged() {
-    for (damage, code) in [
-        ("attestation", "image-evidence-invalid"),
-        ("commit", "image-evidence-invalid"),
-        ("digest", "image-package-unavailable"),
-    ] {
-        let r = published(&format!("release::late::damage_{damage}"));
-        r.dir
-            .with(|s| s.script.images.missing = Some(damage.into()));
-        let e = follow(&r).unwrap_err();
-        assert_eq!(e.code, code, "{}", e.message);
-        let s = r.dir.load();
-        assert!(recorded(&s).is_none() && tag_of(&s).is_none());
-    }
+fn a_late_image_without_an_attestation_is_never_recorded_or_tagged() {
+    a_late_image_with_damaged_evidence_is_refused("attestation", "image-evidence-invalid");
+}
+#[test]
+fn a_late_image_attested_for_another_commit_is_never_recorded_or_tagged() {
+    a_late_image_with_damaged_evidence_is_refused("commit", "image-evidence-invalid");
+}
+#[test]
+fn a_late_image_without_its_digest_is_never_recorded_or_tagged() {
+    a_late_image_with_damaged_evidence_is_refused("digest", "image-package-unavailable");
+}
+
+/// A damaged file on the state branch is never used.
+#[test]
+fn a_damaged_late_image_record_is_never_used() {
     let r = published("release::late::other_file");
     follow(&r).unwrap();
     r.dir.with(|s| {
