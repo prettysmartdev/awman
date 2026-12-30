@@ -5,6 +5,7 @@
 <p align="center">
   <a href="https://github.com/prettysmartdev/awman/actions/workflows/ci.yml"><img src="https://github.com/prettysmartdev/awman/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/prettysmartdev/awman/releases/latest"><img src="https://img.shields.io/github/v/release/prettysmartdev/awman?label=release" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/status-beta-blue" alt="Status: beta">
 </p>
 
 # awman - agent workflow manager
