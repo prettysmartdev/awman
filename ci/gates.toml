@@ -1241,6 +1241,12 @@ jobs = ["nightly"]
 commands = []
 timeout_minutes = 60
 
+# Re-requests runners for a main CI run whose only failed jobs never got one.
+[workflows.".github/workflows/ci-retry.yml"]
+jobs = ["rerun"]
+commands = []
+timeout_minutes = 5
+
 [workflows.".github/workflows/images.yml"]
 jobs = ["plan", "base", "agent", "accept", "publish", "cleanup", "verdict"]
 commands = ["images plan", "images check", "images build", "test install-runner", "test run", "images assemble", "images nightly-decide", "images push", "images tag-nightly", "images cleanup"]

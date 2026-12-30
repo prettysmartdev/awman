@@ -431,7 +431,9 @@ async fn killed_in_its_teardown(w: &mut World, kind: Kind) -> (Target, String) {
     let step = w.held("exec").await;
     assert_eq!(w.teardowns().len(), 1);
     let calls = w.docker.calls();
-    let mut phases = calls.iter().filter(|call| call.argv[..2] == ["run", "-d"]);
+    let mut phases = calls
+        .iter()
+        .filter(|call| call.argv.starts_with(&["run".into(), "-d".into()]));
     let phase = name_of(phases.next_back().unwrap()).to_owned();
 
     w.crash();
