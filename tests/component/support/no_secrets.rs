@@ -60,17 +60,18 @@ fn scan(root: &Path, needles: &[String]) -> std::io::Result<(usize, Vec<PathBuf>
 /// entry it listed.
 pub fn files_with(root: &Path, values: &[&str]) -> Vec<PathBuf> {
     let needles: Vec<String> = values.iter().flat_map(|value| forms(value)).collect();
-    let mut passes = 0;
-    let (read, found) = loop {
-        match scan(root, &needles) {
-            Ok(pass) => break pass,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && passes < 100 => {
-                passes += 1;
-                std::thread::sleep(std::time::Duration::from_millis(10));
+    let what = format!(
+        "one pass over {} that sees every entry it listed",
+        root.display()
+    );
+    let (read, found) =
+        awman_test_support::wait_for(&what, std::time::Duration::from_secs(10), || {
+            match scan(root, &needles) {
+                Ok(pass) => Some(pass),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("reading {}: {error}", root.display()),
             }
-            Err(error) => panic!("reading {}: {error}", root.display()),
-        }
-    };
+        });
     assert!(read > 0, "{} holds no file", root.display());
     found
 }
