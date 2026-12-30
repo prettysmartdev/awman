@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/awman_logo.svg" width="500" alt="awman logo">
+  <img src="docs/assets/brand/awman-banner.svg" width="600" alt="awman: agent workflow manager">
   <br>
   <a href="https://github.com/prettysmartdev/awman/actions/workflows/ci.yml"><img src="https://github.com/prettysmartdev/awman/actions/workflows/ci.yml/badge.svg" alt="CI tests"></a>
 </p>
