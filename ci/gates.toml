@@ -1262,7 +1262,7 @@ timeout_minutes = 60
 [workflows.".github/workflows/nightly.yml"]
 jobs = ["nightly"]
 commands = []
-timeout_minutes = 60
+timeout_minutes = 90
 
 [workflows.".github/workflows/images.yml"]
 jobs = ["plan", "base", "agent", "accept", "publish", "cleanup", "verdict"]

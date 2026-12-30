@@ -8,12 +8,15 @@ fn signed_artifact_runs_an_offline_session() {
     let a = support::artifact(&mut s);
     s.require::<Hypervisor>();
     let fixtures = s.require::<GuestFixtures>();
+    let base = fixtures
+        .oci_base()
+        .unwrap_or_else(|e| panic!("BLOCKED[guest-fixtures]: {e}"));
     s.note(
         "fixture_guest-oci-base_sha256",
-        &awman_test_support::fixtures::sha256_file(&fixtures.paths["guest-oci-base"]).unwrap(),
+        &awman_test_support::fixtures::sha256_file(base).unwrap(),
     );
     support::verify_signature(&s, &a);
-    support::session::boot(&s, &a.exe, &fixtures.paths["guest-oci-base"]);
+    support::session::boot(&s, &a.exe, base);
     support::no_helpers(&s);
 }
 #[test]
@@ -35,9 +38,12 @@ fn published_upgrade(id: &'static str) {
     let a = support::artifact(&mut s);
     s.require::<Hypervisor>();
     let fixtures = s.require::<GuestFixtures>();
+    let base = fixtures
+        .oci_base()
+        .unwrap_or_else(|e| panic!("BLOCKED[guest-fixtures]: {e}"));
     s.note(
         "fixture_guest-oci-base_sha256",
-        &awman_test_support::fixtures::sha256_file(&fixtures.paths["guest-oci-base"]).unwrap(),
+        &awman_test_support::fixtures::sha256_file(base).unwrap(),
     );
     let previous = s.require::<PreviousRelease>();
     s.grant(&previous);
@@ -48,7 +54,7 @@ fn published_upgrade(id: &'static str) {
     #[cfg(target_os = "macos")]
     support::verify_signature(&s, &a);
     let local = s.work().join("source.tar");
-    std::fs::copy(&fixtures.paths["guest-oci-base"], &local).unwrap();
+    std::fs::copy(base, &local).unwrap();
     let repo = support::session::prepare(
         &s,
         &local,
@@ -85,11 +91,14 @@ fn linux_artifact_runs_an_offline_session() {
     let a = support::artifact(&mut s);
     s.require::<Hypervisor>();
     let fixtures = s.require::<GuestFixtures>();
+    let base = fixtures
+        .oci_base()
+        .unwrap_or_else(|e| panic!("BLOCKED[guest-fixtures]: {e}"));
     s.note(
         "fixture_guest-oci-base_sha256",
-        &awman_test_support::fixtures::sha256_file(&fixtures.paths["guest-oci-base"]).unwrap(),
+        &awman_test_support::fixtures::sha256_file(base).unwrap(),
     );
-    support::session::boot(&s, &a.exe, &fixtures.paths["guest-oci-base"]);
+    support::session::boot(&s, &a.exe, base);
     support::no_helpers(&s);
 }
 
@@ -105,8 +114,11 @@ fn exact_linux_candidate_replacement_preserves_cached_state_offline() {
     let a = support::artifact(&mut s);
     s.require::<Hypervisor>();
     let fixtures = s.require::<GuestFixtures>();
+    let base = fixtures
+        .oci_base()
+        .unwrap_or_else(|e| panic!("BLOCKED[guest-fixtures]: {e}"));
     let local = s.work().join("source.tar");
-    std::fs::copy(&fixtures.paths["guest-oci-base"], &local).unwrap();
+    std::fs::copy(base, &local).unwrap();
     let installed = s.root().join("installed-awman");
     std::fs::copy(&a.exe, &installed).unwrap();
     s.register_exe("installed-awman", &installed);

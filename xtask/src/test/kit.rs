@@ -1243,9 +1243,9 @@ impl CoverageRuntime {
             private_home: Some(private_home.into()),
         };
         service.identity()?;
-        // Matches the existing 45-minute coverage job budget. It is a
+        // Matches the 90-minute full-workspace coverage job budget. It is a
         // reservation lifetime through compilation, not a test timeout change.
-        reserve_runtime(out, tmproot, &service, 45 * 60)?;
+        reserve_runtime(out, tmproot, &service, 90 * 60)?;
         Ok(Some(Self {
             service,
             out: out.into(),

@@ -900,7 +900,7 @@ fn coverage_reuses_shipping_bytes_with_independent_source_and_digest_checks() {
         coverage["needs"].as_str(),
         Some("artifact-linux-x64-release")
     );
-    assert_eq!(coverage["timeout-minutes"].as_i64(), Some(45));
+    assert_eq!(coverage["timeout-minutes"].as_i64(), Some(90));
     let producer = &nightly["jobs"]["artifact-linux-x64-release"];
     let stage = producer["steps"]
         .as_sequence()

@@ -246,7 +246,7 @@ const HEAD: &str = r####"  full:
       contents: read
       actions: read
     runs-on: @@RUNS_ON@@
-    timeout-minutes: 45
+    timeout-minutes: 90
     services:
       registry:
         image: registry:2.8.3

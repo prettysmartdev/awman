@@ -68,6 +68,10 @@ Apple Containers. The Linux predecessor fixture is the published v0.15.3
 builtin executable, pinned by its checksum and verified release provenance.
 The full workspace remains selected and unavailable native capabilities remain
 nonpassing; hosted coverage cannot substitute for an approved release native host.
+The coverage job and its owned runtime reservation allow 90 minutes for fixture
+setup, instrumentation and the complete workload. The previous 45-minute job
+limit interrupted the 4,997-test workload after 3,774 tests; individual test
+deadlines, selected tests and failure verdicts remain unchanged.
 
 ## Capabilities
 
