@@ -24,22 +24,19 @@ fn forms(value: &str) -> Vec<String> {
     ]
 }
 
-/// Every file below `root` that holds one of `values` in any form. Fails when
-/// there is nothing to read, so that a wrong path never passes.
-pub fn files_with(root: &Path, values: &[&str]) -> Vec<PathBuf> {
-    let needles: Vec<String> = values.iter().flat_map(|value| forms(value)).collect();
+/// One pass over every file below `root`: how many were read and which hold a
+/// needle. `NotFound` means an entry went away between being listed and read.
+fn scan(root: &Path, needles: &[String]) -> std::io::Result<(usize, Vec<PathBuf>)> {
     let (mut pending, mut read, mut found) = (vec![root.to_path_buf()], 0, vec![]);
     while let Some(path) = pending.pop() {
-        let meta = std::fs::symlink_metadata(&path).unwrap();
+        let meta = std::fs::symlink_metadata(&path)?;
         if meta.is_dir() {
-            pending.extend(
-                std::fs::read_dir(&path)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path()),
-            );
+            for entry in std::fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
         } else if meta.is_file() {
             read += 1;
-            let bytes = std::fs::read(&path).unwrap();
+            let bytes = std::fs::read(&path)?;
             let holds = |needle: &String| {
                 bytes
                     .windows(needle.len())
@@ -50,6 +47,30 @@ pub fn files_with(root: &Path, values: &[&str]) -> Vec<PathBuf> {
             }
         }
     }
+    Ok((read, found))
+}
+
+/// Every file below `root` that holds one of `values` in any form. Fails when
+/// there is nothing to read, so that a wrong path never passes.
+///
+/// A running daemon replaces files by renaming a temporary one, so an entry
+/// can be gone by the time it is read. Its bytes are then under another name
+/// that this pass may not have listed, so the pass is not trusted with the
+/// entry left out: the whole folder is read again until one pass sees every
+/// entry it listed.
+pub fn files_with(root: &Path, values: &[&str]) -> Vec<PathBuf> {
+    let needles: Vec<String> = values.iter().flat_map(|value| forms(value)).collect();
+    let mut passes = 0;
+    let (read, found) = loop {
+        match scan(root, &needles) {
+            Ok(pass) => break pass,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && passes < 100 => {
+                passes += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("reading {}: {error}", root.display()),
+        }
+    };
     assert!(read > 0, "{} holds no file", root.display());
     found
 }
