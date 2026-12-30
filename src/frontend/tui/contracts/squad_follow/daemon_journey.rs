@@ -45,6 +45,7 @@ impl OwnerResolver for Events {
 }
 
 struct Daemon {
+    hub: Arc<TerminalHub>,
     ops: Arc<TerminalOperations>,
     clients: AtomicUsize,
     frames: Mutex<Vec<(TerminalId, TerminalClientFrame)>>,
@@ -87,6 +88,14 @@ async fn terminal(
                                 if socket.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.is_err() { break; }
                             }
                             if response.detached { break; }
+                        }
+                        // As in production, a frame that crosses the terminal's exit is
+                        // answered and the viewer still gets its `Exit`. While the
+                        // terminal is open, a correct client is never refused.
+                        Err(refusal) if daemon.hub.get(&id).is_ok_and(|t| t.state != crate::data::terminal::TerminalState::Open) => {
+                            let error = crate::frontend::api::terminals::refusal_error(&refusal);
+                            let frame = TerminalFrame::Error { code: error.code, error: error.message };
+                            if socket.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.is_err() { break; }
                         }
                         Err(_) => panic!("the client sent a frame refused by terminal policy"),
                     }
@@ -286,6 +295,7 @@ impl Fixture {
             Arc::new(Events),
         ));
         let daemon = Arc::new(Daemon {
+            hub: hub.clone(),
             ops,
             clients: AtomicUsize::new(0),
             frames: Mutex::new(vec![]),
