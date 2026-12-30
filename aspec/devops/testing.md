@@ -57,10 +57,17 @@ digest-verified release-profile builtin executable built from that run's source.
 It also prepares the same owned TLS/authenticated read-only registry as the
 private-registry soak, merges its disposable credential/CA grants into the
 coverage invocation, and always removes only its owned registry and credentials.
-These grants do not provide Apple Containers or a native
-hypervisor. The full workspace remains selected and unavailable native
-capabilities remain nonpassing; a hosted coverage result cannot substitute for
-an approved native host.
+Coverage downloads every amd64 image archive from the latest successful main
+image run with read-only Actions access. Each producer, platform and current
+image input hash is checked before the archives are granted to the unchanged
+agent-image contract. Missing archives or changed recipes fail setup; this
+neither rebuilds nor publishes images. Producer and archive receipts are retained.
+The job verifies the hosted Linux KVM device and its access before granting
+hypervisor use to the selected artifact contracts. These grants do not provide
+Apple Containers. The Linux predecessor fixture is the published v0.15.3
+builtin executable, pinned by its checksum and verified release provenance.
+The full workspace remains selected and unavailable native capabilities remain
+nonpassing; hosted coverage cannot substitute for an approved release native host.
 
 ## Capabilities
 

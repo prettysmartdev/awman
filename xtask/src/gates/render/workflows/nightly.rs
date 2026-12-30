@@ -242,6 +242,9 @@ const HEAD: &str = r####"  full:
     name: Coverage per layer (diagnostic)
     needs: artifact-linux-x64-release
     if: ${{ always() && needs.artifact-linux-x64-release.outputs.coverage_artifact != '' }}
+    permissions:
+      contents: read
+      actions: read
     runs-on: @@RUNS_ON@@
     timeout-minutes: 45
     services:
@@ -264,6 +267,24 @@ const HEAD: &str = r####"  full:
         run: |
           cargo xtask ci coverage-shipping --dir target/coverage-shipping-input --binary-sha256 "$BINARY_SHA256" --provenance-sha256 "$PROVENANCE_SHA256" >> "$GITHUB_ENV"
           chmod u+x target/coverage-shipping-input/awman
+      - name: Find the existing successful main image fixtures
+        id: images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/workflows/images.yml/runs?status=success&branch=main&per_page=100" \
+            | jq -e '[.[].workflow_runs[] | select(.head_branch == "main" and .conclusion == "success")] | max_by(.created_at)' \
+            > target/coverage-images-producer.json
+          jq -er '"run_id=\(.id)"' target/coverage-images-producer.json >> "$GITHUB_OUTPUT"
+      - name: Download published image run fixtures without rebuilding or publishing
+        uses: @@DOWNLOAD@@
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.images.outputs.run_id }}
+          pattern: image-*-amd64
+          path: target/coverage-agent-images
+      - name: Require every current image recipe and the authenticated producer
+        run: cargo xtask ci coverage-images --dir target/coverage-agent-images --producer target/coverage-images-producer.json >> "$GITHUB_ENV"
       - name: Prepare hosted boundary resources
         run: |
           sudo apt-get update
@@ -275,14 +296,23 @@ const HEAD: &str = r####"  full:
           cargo xtask test install-runner
           cargo xtask ci install-tool cargo-llvm-cov
           echo "$PWD/target/xtask-tools" >> "$GITHUB_PATH"
+      - name: Verify hosted KVM access for the selected artifact contracts
+        run: |
+          test -c /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -r /dev/kvm && test -w /dev/kvm
       - name: Prepare the owned authenticated registry
         run: bash ci/private-registry.sh prepare
       - name: Measure
         env:
-          AWMAN_TEST_HOST_RESOURCES: docker=unix:///var/run/docker.sock,local-registry=127.0.0.1:5000,git-transports,public-network,offline
+          AWMAN_TEST_HOST_RESOURCES: docker=unix:///var/run/docker.sock,local-registry=127.0.0.1:5000,git-transports,public-network,offline,hypervisor
         run: |
           : "${AWMAN_PRIVATE_REGISTRY_RESOURCES:?private registry setup did not record resources}"
-          export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES"
+          : "${AWMAN_COVERAGE_AGENT_IMAGES:?image fixtures were not verified}"
+          export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES,agent-images=$AWMAN_COVERAGE_AGENT_IMAGES"
           cargo xtask test coverage
       - name: Remove the owned private registry and disposable credentials
         if: ${{ always() }}
@@ -309,6 +339,9 @@ const HEAD: &str = r####"  full:
             target/coverage-run.json
             target/coverage-junit.xml
             target/coverage-records
+            target/coverage-images-producer.json
+            target/coverage-agent-images/receipt.json
+            target/coverage-agent-images/**/*.platform.json
           if-no-files-found: error
           retention-days: 30
 

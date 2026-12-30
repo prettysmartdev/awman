@@ -350,7 +350,11 @@ async fn a_restart_ends_or_repeats_each_interrupted_command_by_its_kind() {
     for ((case, session), command) in cases.iter().zip(&sessions).zip(&commands) {
         let (status, code) = case.4;
         let value = until(&host, command, "the command ended", |value| {
-            value["status"] == status && value.get("cleanup_status").is_none()
+            // The row becomes terminal before its event is published. Wait
+            // for both, then still require exactly one terminal event below.
+            value["status"] == status
+                && value.get("cleanup_status").is_none()
+                && terminal_events(&host, session, command) > 0
         })
         .await;
         assert_eq!(

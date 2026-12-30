@@ -169,12 +169,17 @@ impl World {
             .spawn();
         let env = support::env_snapshot(&self.s);
         let pid = u64::from(daemon.pid());
+        let startup_lock = self.paths().daemon().startup_lock_file();
         self.daemon = Some(daemon);
         let client = wait_for_async("the daemon answers", PATIENCE, || async {
             let client = DaemonClient::discover(&env).ok().flatten()?;
             let client = client.with_timeout(Duration::from_secs(10));
             let status = client.call(&Request::get("/v1/status")).await.ok()?;
-            (status["pid"].as_u64() == Some(pid)).then_some(client)
+            // The accept loop can answer before serve() releases its startup
+            // claim. These tests crash command recovery, not startup itself:
+            // killing at that earlier point leaves a deliberately guarded
+            // stale claim and the next immediate boot must refuse it.
+            (status["pid"].as_u64() == Some(pid) && !startup_lock.exists()).then_some(client)
         })
         .await;
         self.client = Some(client);

@@ -471,13 +471,12 @@ impl NaiveDate {
         self.0.checked_add(d.0).map(Self)
     }
     pub fn parse_from_str(s: &str, pattern: &str) -> Result<Self, ParseError> {
-        if pattern != "%Y-%m-%d" {
-            return Err("unsupported date format".into());
-        }
-        Ok(Self(time::Date::parse(
-            s,
-            format_description!("[year]-[month]-[day]"),
-        )?))
+        let format = match pattern {
+            "%Y-%m-%d" => format_description!("[year]-[month]-[day]"),
+            "%Y%m%d" => format_description!("[year][month][day]"),
+            _ => return Err("unsupported date format".into()),
+        };
+        Ok(Self(time::Date::parse(s, format)?))
     }
     pub fn from_ymd_opt(y: i32, m: u32, d: u32) -> Option<Self> {
         Some(Self(
@@ -534,6 +533,27 @@ impl NaiveDateTimeExt for NaiveDateTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_nightly_dates_keep_calendar_validation() {
+        let leap = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        assert_eq!(
+            NaiveDate::parse_from_str("20240229", "%Y%m%d").unwrap(),
+            leap
+        );
+        for invalid in [
+            "20230229",
+            "20241301",
+            "20240100",
+            "2024-02-29",
+            "202402290",
+            "2024022",
+        ] {
+            assert!(
+                NaiveDate::parse_from_str(invalid, "%Y%m%d").is_err(),
+                "{invalid}"
+            );
+        }
+    }
     #[test]
     fn unsigned_lease_duration_keeps_subsecond_precision() {
         let at = DateTime::<Utc>::from_timestamp(0, 999_999_999).unwrap();

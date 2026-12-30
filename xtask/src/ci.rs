@@ -9,6 +9,7 @@
 
 mod args;
 mod cache;
+mod coverage_images;
 mod coverage_shipping;
 mod digest;
 mod flake;
@@ -27,6 +28,7 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage: cargo xtask ci <helper> [args]
 
+  coverage-images --dir DIR --producer FILE  verify matching retained default image fixtures
   coverage-shipping --dir DIR --binary-sha256 SHA --provenance-sha256 SHA
   cache-key --build ID [--scope S]           exact cache key over every declared input
   cache-stats --build ID --key K --hit B --out DIR
@@ -55,6 +57,7 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
             print!("{USAGE}");
             Ok(ExitCode::SUCCESS)
         }
+        "coverage-images" => coverage_images::run(&root, rest),
         "coverage-shipping" => coverage_shipping::run(&root, rest),
         "cache-key" => cache::key_command(&root, rest),
         "cache-stats" => cache::stats_command(rest),

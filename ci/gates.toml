@@ -1154,6 +1154,15 @@ source = "https://github.com/prettysmartdev/awman/releases/download/fixtures-eae
 verified_record = "third_party/msb-payloads/aarch64-apple-darwin"
 tiers = ["guest"]
 
+# Published v0.15.3 Linux builtin bytes, verified against SHA256SUMS,
+# GitHub's release-asset digest and its release.yml provenance at
+# ca6564a0bbd62d55ccd8f733bef13e2518982a0f. Coverage keeps the real
+# predecessor upgrade contract selected; the fixture grants no host resource.
+[previous_release.x86_64-unknown-linux-gnu]
+version = "v0.15.3"
+asset = "awman-linux-amd64"
+sha256 = "b02bf8dd44d32d9393a1b95aa9a9bcc56d58511ee011400ff870118b7ad48111"
+
 [previous_release.aarch64-apple-darwin]
 version = "v0.15.0"
 asset = "awman-macos-arm64"

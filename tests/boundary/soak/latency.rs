@@ -27,7 +27,7 @@ async fn daemon_status_round_trip_latency_is_recorded() {
     sandbox.grant(&docker);
     awman_test_support::fixtures::ConfigTree::new()
         .global(serde_json::json!({
-            "daemon": {"features": {"engine": {"enabled": true}}}
+            "daemon": {"features": {"engine": {"enabled": true}, "worker": {"enabled": true}}}
         }))
         .write(&sandbox, None);
     let env = support::env_snapshot(&sandbox);
