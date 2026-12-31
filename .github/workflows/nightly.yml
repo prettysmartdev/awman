@@ -227,6 +227,11 @@ jobs:
           cargo xtask ci install-tool cargo-mutants
           echo "$PWD/target/xtask-tools" >> "$GITHUB_PATH"
       - name: Mutate a sample (shard chosen by the date, so the whole tree cycles)
+        env:
+          # Two mutation workers already run separate Cargo builds. Compiling
+          # each worker's library and test library together nearly consumed the
+          # measured runner memory and swap budget before an interruption.
+          CARGO_BUILD_JOBS: "1"
         run: |
           shards=40
           shard=$(( $(date -u +%j | sed 's/^0*//') % shards ))

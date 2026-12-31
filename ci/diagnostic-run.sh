@@ -8,7 +8,10 @@ shift
 mkdir -p -- "$(dirname -- "$log")"
 observe() {
     date -u +'%FT%TZ'
-    for file in /proc/meminfo /proc/pressure/memory /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current; do
+    for file in /proc/meminfo /proc/pressure/memory /proc/self/cgroup \
+        /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current \
+        /sys/fs/cgroup/memory/memory.oom_control /sys/fs/cgroup/memory/memory.failcnt \
+        /sys/fs/cgroup/memory/memory.limit_in_bytes /sys/fs/cgroup/memory/memory.usage_in_bytes; do
         if [ -r "$file" ]; then
             printf '%s\n' "$file"
             cat "$file"
