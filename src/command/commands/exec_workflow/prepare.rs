@@ -956,6 +956,7 @@ impl ExecWorkflowCommand {
             // `ssh()`. Container start/stop cost is amortized acceptably by
             // the small number of setup steps in real workflows.
             let mut setup_failed = false;
+            let mut setup_error = None;
             if !setup_steps.is_empty() && !engine.state().setup_completed {
                 let base_image = resolve_phase_image(
                     &session,
@@ -1088,8 +1089,12 @@ impl ExecWorkflowCommand {
                         }
                         r
                     });
-                    if setup_result.map(|o| o.aborted).unwrap_or(true) {
-                        setup_failed = true;
+                    match setup_result {
+                        Ok(outcome) => setup_failed = outcome.aborted,
+                        Err(error) => {
+                            setup_failed = true;
+                            setup_error = Some(error);
+                        }
                     }
                 }
             }
@@ -1103,7 +1108,12 @@ impl ExecWorkflowCommand {
                 engine.cancel_run().await
             } else if setup_failed {
                 Err(crate::engine::error::EngineError::Container(
-                    "setup phase failed; main workflow not started".into(),
+                    match setup_error {
+                        Some(error) => {
+                            format!("setup phase failed; main workflow not started: {error}")
+                        }
+                        None => "setup phase failed; main workflow not started".into(),
+                    },
                 ))
             } else {
                 engine.run_to_completion().await
@@ -1151,6 +1161,7 @@ impl ExecWorkflowCommand {
             // be stopped: it may still be changing the workspace. And not when
             // the run's lease has ended: the session is the next owner's.
             let mut teardown_outcome = crate::engine::workflow::PhaseOutcome::default();
+            let mut teardown_error = None;
             if cancelled && !teardown_steps.is_empty() && engine.agent_not_stopped() {
                 shared.lock().unwrap().keep_cancel_cleanup();
             }
@@ -1244,7 +1255,7 @@ impl ExecWorkflowCommand {
                     );
                     let mount = mount_path.clone();
                     let engine_publication_bindings = engine.state().publication_bindings.clone();
-                    teardown_outcome = tokio::task::block_in_place(|| {
+                    let torn_down = tokio::task::block_in_place(|| {
                         let factory = |step: &PhaseStepRef| -> Result<
                             Box<dyn crate::engine::agent_runtime::background::AgentExec>,
                             EngineError,
@@ -1311,25 +1322,31 @@ impl ExecWorkflowCommand {
                             factory.build(step, env, overlays)
                         };
                         if cancelled {
-                            engine
-                                .run_teardown_cancelled(
-                                    &teardown_steps,
-                                    &teardown_abort_flags,
-                                    factory,
-                                )
-                                .unwrap_or_default()
+                            engine.run_teardown_cancelled(
+                                &teardown_steps,
+                                &teardown_abort_flags,
+                                factory,
+                            )
                         } else {
-                            engine
-                                .run_phase(
-                                    PhaseKind::Teardown,
-                                    &teardown_steps,
-                                    &teardown_abort_flags,
-                                    &teardown_on_failure_configs,
-                                    factory,
-                                )
-                                .unwrap_or_default()
+                            engine.run_phase(
+                                PhaseKind::Teardown,
+                                &teardown_steps,
+                                &teardown_abort_flags,
+                                &teardown_on_failure_configs,
+                                factory,
+                            )
                         }
                     });
+                    match torn_down {
+                        Ok(outcome) => teardown_outcome = outcome,
+                        Err(error) => {
+                            shared.lock().unwrap().write_message(UserMessage {
+                                level: MessageLevel::Error,
+                                text: format!("exec workflow: teardown phase failed: {error}"),
+                            });
+                            teardown_error = Some(error);
+                        }
+                    }
                 }
             }
 
@@ -1344,6 +1361,8 @@ impl ExecWorkflowCommand {
             // CompletedTeardownFailed so post-workflow flows know.
             let result = if cancelled_late {
                 engine.cancel_run().await
+            } else if let (true, Some(error)) = (workflow_succeeded, teardown_error) {
+                Err(error)
             } else if (teardown_outcome.aborted || teardown_outcome.any_failed)
                 && workflow_succeeded
             {
@@ -1373,7 +1392,12 @@ impl ExecWorkflowCommand {
                 engine.state().current_phase,
                 crate::data::workflow_state::WorkflowPhase::Done
             ) {
-                let _ = engine.mark_done();
+                if let Err(error) = engine.mark_done() {
+                    shared.lock().unwrap().write_message(UserMessage {
+                        level: MessageLevel::Warning,
+                        text: format!("exec workflow: the finished state was not saved: {error}"),
+                    });
+                }
             }
 
             let mut completed = 0usize;

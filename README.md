@@ -1,10 +1,14 @@
 <p align="center">
-  <img src="docs/awman_logo.svg" width="500" alt="awman logo">
-  <br>
-  <a href="https://github.com/prettysmartdev/awman/actions/workflows/ci.yml"><img src="https://github.com/prettysmartdev/awman/actions/workflows/ci.yml/badge.svg" alt="CI tests"></a>
+  <img src="docs/assets/brand/awman-banner.svg" width="640" alt="awman: agent workflow manager">
 </p>
 
-# awman - Agent Workflow Manager
+<p align="center">
+  <a href="https://github.com/prettysmartdev/awman/actions/workflows/ci.yml"><img src="https://github.com/prettysmartdev/awman/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/prettysmartdev/awman/releases/latest"><img src="https://img.shields.io/github/v/release/prettysmartdev/awman?label=release" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/status-beta-blue" alt="Status: beta">
+</p>
+
+# awman - agent workflow manager
 
 **Workspace + orchestrator for advanced agent workflows that tackle your hardest tasks, run safely in isolation.**
 

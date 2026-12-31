@@ -976,6 +976,15 @@ impl WorkflowEngine {
         (names, stopped.into_iter().collect())
     }
 
+    /// The group ended with an error: stop the members that still run. Their
+    /// steps keep their status for the caller, which knows why the run ends.
+    pub(super) async fn close_failed_parallel_group(&mut self) {
+        if !self.active_steps.is_empty() {
+            let _ = self.kill_active_parallel_steps().await;
+            self.frontend.report_parallel_group_finished();
+        }
+    }
+
     /// An external cancel arrived while a parallel group runs: kill and stop
     /// every live container, close the group, and end the run as
     /// [`WorkflowOutcome::Cancelled`]. Unlike [`Self::abort_parallel_group`] it

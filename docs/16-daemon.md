@@ -296,6 +296,41 @@ held back; `cleanups_pending` in `GET /v1/status` says how many commands that
 concerns. While the runtime itself hangs, awman can't say when a container will
 be gone.
 
+## When the disk is full
+
+A full disk does not stop the daemon, but work that needs to save something can
+fail. Log lines that cannot be written are dropped, so `awman daemon logs` may
+have gaps and may not show that the disk filled up. Look for a message
+containing "no space left on device" (in upper or lower case) in the result of
+the affected command or run instead:
+
+- **Workflows.** A run that cannot save its state fails and stops its running
+  step containers. Nothing is left paused. The same applies to a workflow you
+  run yourself with `awman exec workflow`.
+- **Squad.** `awman squad --headless` reports `runs cannot be recorded: …` while the
+  scheduler cannot write. A run whose outcome could not be saved still shows that
+  outcome, and the daemon retries the save on each scheduler tick. The task is
+  not evaluated again until the save succeeds.
+- **API commands.** If a command's log or completion cannot be written, its log
+  stream ends with an `operation_error` event (`code` `storage_error`, `reason`
+  `storage_full`), and the command can stay `running` until the daemon restarts.
+
+To recover:
+
+1. Free space on the filesystem that is full, usually the one holding `~/.awman`
+   or your repository. [`awman clean`](13-cleaning-up.md) can reclaim some.
+2. If squad is enabled, wait until `awman squad --headless` no longer reports that
+   runs cannot be recorded. Stopping the daemon before then loses the unsaved
+   outcomes, and those runs are recorded as `interrupted` instead.
+3. If an API command reported `storage_full`, restart the daemon so it can
+   [recover the command](09-api-and-remote-mode.md#after-a-daemon-restart). Do
+   not submit the task again.
+4. Resume or run again whatever else failed. For a workflow, see
+   [Resuming after a full disk](05-workflows.md#resuming-after-a-full-disk). A
+   squad task is evaluated again on its schedule, later than usual after a failed
+   run; [`awman squad trigger <name>`](14-command-reference.md#awman-squad-trigger)
+   asks for an evaluation on the next tick.
+
 ## Local listener and API management
 
 The daemon creates an owner-only Unix socket on Unix systems or a named pipe on
