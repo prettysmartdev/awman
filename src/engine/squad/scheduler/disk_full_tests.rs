@@ -130,6 +130,24 @@ impl Fixture {
             scheduler,
         }
     }
+    /// Close the database, then end the sandbox: Windows cannot remove a
+    /// folder that holds an open SQLite file.
+    fn finish(self) {
+        let Self {
+            sandbox,
+            database,
+            store,
+            evaluator,
+            scheduler,
+            ..
+        } = self;
+        drop((scheduler, evaluator, store));
+        let conn = Arc::try_unwrap(database.0).ok();
+        let conn = conn.expect("something still holds the database");
+        let closed = conn.into_inner().unwrap().close();
+        closed.map_err(|(_, error)| error).unwrap();
+        sandbox.finish();
+    }
     fn calls(&self) -> usize {
         *self.evaluator.calls.lock().unwrap()
     }
@@ -180,7 +198,7 @@ async fn an_unrecorded_outcome_is_shown_and_saved_when_there_is_room() {
     f.scheduler.evaluate_due().await;
     assert_eq!(f.calls(), 2, "the task runs again once there is room");
     assert!(f.database.run_statuses().contains(&"failed".to_string()));
-    f.sandbox.finish();
+    f.finish();
 }
 
 #[tokio::test]
@@ -212,5 +230,5 @@ async fn a_run_that_cannot_be_opened_is_reported_and_retried() {
     f.scheduler.evaluate_due().await;
     assert_eq!(f.calls(), 1);
     assert_eq!(f.storage_error(), None);
-    f.sandbox.finish();
+    f.finish();
 }

@@ -213,7 +213,7 @@ the affected command or run instead:
 - **Workflows.** A run that cannot save its state fails and stops its running
   step containers. Nothing is left paused. The same applies to a workflow you
   run yourself with `awman exec workflow`.
-- **Squad.** `awman squad status` reports `runs cannot be recorded: …` while the
+- **Squad.** `awman squad --headless` reports `runs cannot be recorded: …` while the
   scheduler cannot write. A run whose outcome could not be saved still shows that
   outcome, and the daemon retries the save on each scheduler tick. The task is
   not evaluated again until the save succeeds.
@@ -225,7 +225,7 @@ To recover:
 
 1. Free space on the filesystem that is full, usually the one holding `~/.awman`
    or your repository. [`awman clean`](13-cleaning-up.md) can reclaim some.
-2. If squad is enabled, wait until `awman squad status` no longer reports that
+2. If squad is enabled, wait until `awman squad --headless` no longer reports that
    runs cannot be recorded. Stopping the daemon before then loses the unsaved
    outcomes, and those runs are recorded as `interrupted` instead.
 3. If an API command reported `storage_full`, restart the daemon so it can

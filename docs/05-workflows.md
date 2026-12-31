@@ -2071,6 +2071,11 @@ could not be recorded runs again. See
 [When the disk is full](16-daemon.md#when-the-disk-is-full) for what else is
 affected.
 
+If the disk filled up during teardown, every step had already completed, so the
+same command starts fresh and runs all steps again. To keep the finished work,
+don't rerun it: finish the teardown (commit, push or pull request) by hand in
+the run's worktree.
+
 ### Workflow file changed
 
 If the workflow file has changed since the state was saved, awman asks before resuming: `awman: workflow file changed since last run; resume anyway? [y/n]` in the CLI, or a **Resume workflow?** dialog in the TUI. Answering no stops the command and leaves the saved state alone. A `--headless` CLI run answers no, and the API answers yes.

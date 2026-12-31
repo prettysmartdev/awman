@@ -1206,7 +1206,7 @@ owner-only local socket, not through network listeners or API keys.
 Daemon output is available with `awman daemon logs` and
 `awman daemon logs --follow`.
 
-If the disk fills up, `awman squad status` says that runs cannot be recorded; see
+If the disk fills up, `awman squad --headless` says that runs cannot be recorded; see
 [When the disk is full](16-daemon.md#when-the-disk-is-full).
 
 Task and run records remain in the shared database under
