@@ -341,11 +341,11 @@ async fn a_frame_that_cannot_fit_is_dropped_logged_and_resynced_from_a_snapshot(
 async fn an_oversized_command_error_keeps_a_primary_tui_and_its_other_tabs_command() {
     use awman::command::dispatch::parsed_input;
     use awman::command::instance::{
-        InitialTabOpened, InitialTabSpec, OpenTabRequest, SubmitRequest,
+        InitialTabOpened, InitialTabSpec, OpenTabRequest, StartupRun, SubmitRequest,
     };
     use awman::data::dialog::DialogResponse;
     use awman::data::frontend_protocol::*;
-    use awman::data::session::SessionOpenOptions;
+    use awman::data::session::{InvocationStatus, SessionOpenOptions};
     let s = support::sandbox(
         "frontend::oversized_frames::an_oversized_command_error_keeps_a_primary_tui_and_its_other_tabs_command",
     );
@@ -401,6 +401,43 @@ async fn an_oversized_command_error_keeps_a_primary_tui_and_its_other_tabs_comma
             pty_size: (80, 24),
         })
         .unwrap();
+    // A tab opens with a startup command, and that command's end is the
+    // tab's next result. A presenter submits only after it:
+    // a submission still unanswered at that end is taken to be refused.
+    for (tab, what) in [
+        (&waiting, "the first tab's startup command"),
+        (&failing, "the second tab's startup command"),
+    ] {
+        let StartupRun::Started(startup) = &tab.startup else {
+            continue;
+        };
+        // A command that ended before this presenter saw its tab still has
+        // its terminal there, and sends no result.
+        let ended = tab
+            .session
+            .state()
+            .current_command
+            .as_ref()
+            .is_some_and(|c| {
+                matches!(
+                    c.status,
+                    InvocationStatus::Done | InvocationStatus::Error(_)
+                )
+            });
+        if ended {
+            continue;
+        }
+        // Only its end matters here: `ready` fails with no container runtime.
+        let _result = wait_for_with(
+            what,
+            DEADLINE,
+            || {
+                tui.health().expect("the TUI is connected");
+                startup.feeds.command_result_rx.try_recv().ok()
+            },
+            String::new,
+        );
+    }
     let submit = |tab: &awman::command::instance::OpenedTab, command: &str| {
         tui.submit(SubmitRequest {
             lease_id: None,
