@@ -833,6 +833,29 @@ impl EngineInstanceHost {
         instance.projects_projection(&attention)
     }
 
+    /// Queue the frontend's current snapshot, in as many frames as it needs.
+    /// Returns whether a snapshot was queued (a notice is, if it is too large).
+    fn send_snapshot(hosted: &HostedInstance, state: &InstanceState, id: &FrontendId) -> bool {
+        match chunk_snapshot(&Self::frontend_snapshot(hosted, state, id)) {
+            Ok(frames) => {
+                for frame in frames {
+                    state.send_to(id, frame);
+                }
+                true
+            }
+            Err(error) => {
+                state.send_to(
+                    id,
+                    EngineFrame::Notice {
+                        level: MessageLevel::Error,
+                        text: format!("instance snapshot unavailable: {error}"),
+                    },
+                );
+                false
+            }
+        }
+    }
+
     fn frontend_snapshot(
         hosted: &HostedInstance,
         state: &InstanceState,
@@ -1392,21 +1415,7 @@ impl EngineInstanceHost {
             },
         );
         // Until the frontend acknowledges `projects`, it sees Default only.
-        let snapshot = Self::frontend_snapshot(hosted, state, &frontend_id);
-        match chunk_snapshot(&snapshot) {
-            Ok(frames) => {
-                for frame in frames {
-                    state.send_to(&frontend_id, frame);
-                }
-            }
-            Err(error) => state.send_to(
-                &frontend_id,
-                EngineFrame::Notice {
-                    level: MessageLevel::Error,
-                    text: format!("instance snapshot unavailable: {error}"),
-                },
-            ),
-        }
+        Self::send_snapshot(hosted, state, &frontend_id);
         if role == FrontendRole::Primary {
             for text in std::mem::take(&mut state.notices) {
                 state.send_to(
@@ -2466,6 +2475,16 @@ impl FrontendSession {
         self.lagged.cancelled().await;
     }
 
+    /// Queue a fresh snapshot for this frontend, to replace state it missed
+    /// in a frame that could not be sent. Returns whether one was queued.
+    pub fn resync(&self) -> bool {
+        let Some(hosted) = self.host().and_then(|host| host.find(&self.instance_id)) else {
+            return false;
+        };
+        let state = hosted.state();
+        EngineInstanceHost::send_snapshot(&hosted, &state, &self.frontend_id)
+    }
+
     fn host(&self) -> Option<Arc<EngineInstanceHost>> {
         self.host.upgrade()
     }
@@ -2929,21 +2948,7 @@ impl FrontendSession {
                     {
                         // Catch up facts published between the initial snapshot
                         // and capability acknowledgement. Preserve project visibility.
-                        let snapshot = EngineInstanceHost::frontend_snapshot(&hosted, &state, me);
-                        match chunk_snapshot(&snapshot) {
-                            Ok(frames) => {
-                                for frame in frames {
-                                    state.send_to(me, frame);
-                                }
-                            }
-                            Err(error) => state.send_to(
-                                me,
-                                EngineFrame::Notice {
-                                    level: MessageLevel::Error,
-                                    text: format!("instance snapshot unavailable: {error}"),
-                                },
-                            ),
-                        }
+                        EngineInstanceHost::send_snapshot(&hosted, &state, me);
                     }
                 }
             }

@@ -26,8 +26,6 @@ use std::time::Duration;
 const DEADLINE: Duration = Duration::from_secs(10);
 
 /// The daemon's production router on a private owner-only socket.
-/// hygiene-allow(H4): the Unix socket lives in the sandbox's private sock_dir,
-/// is closed by the owned server task and removed in `stop`.
 struct OwnerSocket {
     address: std::path::PathBuf,
     stop: tokio_util::sync::CancellationToken,
@@ -35,6 +33,8 @@ struct OwnerSocket {
 }
 
 impl OwnerSocket {
+    /// hygiene-allow(H4): the Unix socket lives in the sandbox's private sock_dir,
+    /// is closed by the owned server task and removed in `stop`.
     fn serve(s: &TestSandbox, api: &crate::daemon::support::Api) -> Self {
         use awman::frontend::api::routes::{build_router_for_listener, ListenerPolicy};
         use std::os::unix::fs::PermissionsExt;
@@ -355,7 +355,7 @@ async fn an_oversized_command_error_keeps_a_primary_tui_and_its_other_tabs_comma
     let repo = awman_test_support::fixtures::RepoBuilder::new(&s, "project")
         .file(
             "huge.toml",
-            &format!("title = {}\n", "x".repeat(MAX_FRAME_BYTES + 1)),
+            format!("title = {}\n", "x".repeat(MAX_FRAME_BYTES + 1)),
         )
         .init();
     let options = || SessionOpenOptions {
@@ -477,4 +477,194 @@ async fn an_oversized_command_error_keeps_a_primary_tui_and_its_other_tabs_comma
     socket.stop().await;
     api.shutdown().await;
     s.finish();
+}
+
+/// A relayed CLI's output is complete and in order however large one message
+/// or one chunk of bytes is: what does not fit a frame travels as the bytes
+/// the CLI writes, in frames that each fit.
+#[test]
+fn a_relayed_clis_output_is_split_without_loss() {
+    use awman::command::instance::{
+        feeds::TabCommandFeeds,
+        relay::{InstanceEvent, TabRelay},
+    };
+    use awman::data::frontend_protocol::*;
+    use awman::data::session::SessionOpenOptions;
+    let s =
+        support::sandbox("frontend::oversized_frames::a_relayed_clis_output_is_split_without_loss");
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(support::env_snapshot(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let feeds = TabCommandFeeds::new();
+    feeds.command_bytes.enable();
+    let tab_id = TabId::new();
+    let mut relay = TabRelay::new(
+        tab_id.clone(),
+        &session,
+        TabKindWire::Normal,
+        feeds.clone(),
+        None,
+        (80, 24),
+    );
+    let message = |level, text: String| UserMessage { level, text };
+    let messages = [
+        message(MessageLevel::Info, "short".into()),
+        // The largest text one frame takes, at JSON's worst expansion.
+        message(MessageLevel::Info, "\u{1}".repeat(FRAME_PAYLOAD_BYTES)),
+        // One line: the CLI prefixes it. Multi-byte, so chunks cut characters.
+        message(MessageLevel::Error, "é".repeat(MAX_FRAME_BYTES)),
+        // Several lines: the CLI writes them as they are.
+        message(MessageLevel::Warning, "line\n".repeat(MAX_FRAME_BYTES / 4)),
+        message(MessageLevel::Success, "done".into()),
+    ];
+    let mut expected = Vec::new();
+    for message in &messages {
+        feeds.command_bytes.message(message);
+        expected.extend_from_slice(message.stderr_line().as_bytes());
+        expected.push(b'\n');
+    }
+
+    let mut codec = Codec::new();
+    let mut written = Vec::new();
+    let mut frames = 0;
+    for event in relay.pump(None) {
+        let frame = match event {
+            InstanceEvent::CommandOutput {
+                tab_id,
+                stream,
+                level,
+                text,
+            } => {
+                assert_eq!(stream, OutputStream::Stderr);
+                written.extend_from_slice(message(level, text.clone()).stderr_line().as_bytes());
+                written.push(b'\n');
+                EngineFrame::CommandOutput {
+                    tab_id,
+                    stream,
+                    level,
+                    text,
+                }
+            }
+            InstanceEvent::CommandBytes {
+                tab_id,
+                stream,
+                bytes,
+            } => {
+                assert_eq!(stream, OutputStream::Stderr);
+                written.extend_from_slice(&bytes);
+                EngineFrame::CommandBytes {
+                    tab_id,
+                    stream,
+                    bytes,
+                }
+            }
+            _ => continue,
+        };
+        assert_eq!(frame.tab_id(), Some(&tab_id));
+        codec.encode(&frame).expect("every frame fits");
+        frames += 1;
+    }
+    assert!(
+        written == expected,
+        "the CLI would not write the same bytes"
+    );
+    assert!(frames > messages.len(), "the long messages were split");
+    s.finish();
+}
+
+/// What the daemon sends in place of an answer too large for a frame always
+/// fits and keeps the facts the waiting frontend acts on. A result that does
+/// fit is never cut: a relayed CLI prints a long error whole.
+#[test]
+fn an_answer_too_large_for_a_frame_is_cut_down_to_fit() {
+    use awman::command::error::CommandError;
+    use awman::command::instance::relay::command_result_wire;
+    use awman::data::frontend_protocol::*;
+    use awman::data::instance_snapshot::ExecutionPhase;
+    let huge = "y".repeat(MAX_FRAME_BYTES + 1);
+    let tab_id = TabId::new();
+    let finished = |result| EngineFrame::CommandFinished {
+        tab_id: tab_id.clone(),
+        result,
+    };
+    let sent = |frame: EngineFrame| {
+        assert_eq!(frame.kind(), "command_finished");
+        assert!(
+            Codec::new().encode(&frame).is_err(),
+            "the frame is too large"
+        );
+        let sent = frame.without_payload().expect("an answer is always sent");
+        Codec::new().encode(&sent).expect("cut down, it fits");
+        let EngineFrame::CommandFinished {
+            tab_id: tab,
+            result,
+        } = sent
+        else {
+            panic!("another frame type")
+        };
+        assert_eq!(tab, tab_id);
+        (result.exit_code, result.error.expect("an error says why"))
+    };
+
+    // A failure keeps its exit code and error code, whatever made it large.
+    let whole = command_result_wire(&Err(CommandError::Other("z".repeat(MAX_FRAME_BYTES / 2))));
+    assert_eq!(
+        whole.error.as_ref().unwrap().message.len(),
+        MAX_FRAME_BYTES / 2
+    );
+    Codec::new()
+        .encode(&finished(whole))
+        .expect("it fits whole");
+    let (exit_code, error) = sent(finished(command_result_wire(&Err(CommandError::Other(
+        huge.clone(),
+    )))));
+    assert_eq!(exit_code, 1);
+    assert!(error.message.starts_with("yyyy") && error.message.ends_with("[truncated]"));
+    let (exit_code, error) = sent(finished(CommandResultWire {
+        automation: None,
+        exit_code: 3,
+        outcome: None,
+        error: Some(ErrorWire {
+            code: "some_code".into(),
+            message: "why".into(),
+            details: Some(serde_json::json!({ "report": huge })),
+        }),
+    }));
+    assert_eq!(
+        (exit_code, error.code.as_str(), error.message.as_str()),
+        (3, "some_code", "why")
+    );
+
+    // A success whose outcome cannot be sent is not a silent success.
+    let (exit_code, error) = sent(finished(CommandResultWire {
+        automation: None,
+        exit_code: 0,
+        outcome: Some(serde_json::json!({ "rows": huge })),
+        error: None,
+    }));
+    assert_eq!((exit_code, error.code.as_str()), (1, "result_too_large"));
+    assert!(!error.message.contains("yyyy"));
+
+    // A notice has no snapshot to come back in: it is cut, not dropped.
+    let notice = EngineFrame::Notice {
+        level: MessageLevel::Error,
+        text: huge.clone(),
+    };
+    Codec::new()
+        .encode(&notice.without_payload().expect("a notice is always sent"))
+        .expect("cut down, it fits");
+
+    // A tab's phase is display only and is cut where it is built.
+    let mut state = awman::data::session::SessionState::default();
+    state.begin_command("exec workflow", Vec::new());
+    state.fail_command(huge);
+    let ExecutionPhase::Error { message, .. } = ExecutionPhase::of_session_state(&state) else {
+        panic!("the command failed")
+    };
+    assert!(message.len() < FRAME_PAYLOAD_BYTES + 64 && message.ends_with("[truncated]"));
 }
