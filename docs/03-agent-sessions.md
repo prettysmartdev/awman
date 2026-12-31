@@ -1352,7 +1352,7 @@ awman ships no manifest, never runs `aw init` for you, and never rewrites your m
 
 ### Set up aw
 
-1. **Install aw v0.3.0 or newer on your host and run `aw init`.** aw v0.3.0 is the minimum that awman supports, and the version in the aw image. This writes your manifest to `~/.aw/manifests/default.toml` or `~/.config/aw/manifests/default.toml`. If `~/.aw` exists, it wins, even when it is empty.
+1. **Install aw on your host and run `aw init`.** The bundled image recipe currently installs aw v0.3.0; you choose the container's version through `.awman/Dockerfile.aw`, and awman imposes no version gate. `aw init` writes your manifest to `~/.aw/manifests/default.toml` or `~/.config/aw/manifests/default.toml`. If `~/.aw` exists, it wins, even when it is empty.
 
 2. **Choose the tools you want.** `aw init` asks before it adds anything that touches files:
 
