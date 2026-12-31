@@ -309,6 +309,9 @@ async fn the_runtime_owns_its_root_until_shutdown_ends() {
     assert_eq!(supervisor.running_pid().unwrap(), Some(own));
     claim.finish();
     assert_eq!(supervisor.running_pid().unwrap(), None);
+    // A runtime keeps the database open after shutdown, until it is dropped.
+    // Windows cannot remove the sandbox while that file is open.
+    drop(next);
     s.finish();
 }
 
