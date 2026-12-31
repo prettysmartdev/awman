@@ -112,6 +112,7 @@ pub struct CredentialRefreshMonitor {
     /// never raced by the tick loop and a concurrent `refresh_now` (INV-4).
     refresh_gate: tokio::sync::Mutex<()>,
     thread_started: std::sync::Once,
+    worker_done: tokio::sync::watch::Sender<bool>,
     /// The one handle permitted to execute an agent binary on the host
     /// (F-38). The tick loop's refresh is authorized trigger (b) in
     /// `security.md`.
@@ -183,6 +184,7 @@ impl CredentialRefreshMonitor {
             delivered: Mutex::new(HashMap::new()),
             refresh_gate: tokio::sync::Mutex::new(()),
             thread_started: std::sync::Once::new(),
+            worker_done: tokio::sync::watch::channel(false).0,
             host_agent: HostAgentPinger::with_env(env.clone()),
             checkout_roots: Mutex::new(Vec::new()),
         })
@@ -334,13 +336,35 @@ impl CredentialRefreshMonitor {
         let weak = Arc::downgrade(self);
         let shared = self.registry.shared();
         self.thread_started.call_once(move || {
+            let done = self.worker_done.clone();
             let spawn = std::thread::Builder::new()
                 .name("awman-cred-refresh".to_string())
-                .spawn(move || run_monitor_loop(weak, shared));
+                .spawn(move || {
+                    let _done = WorkerCompletion(done);
+                    run_monitor_loop(weak, shared);
+                });
             if let Err(e) = spawn {
+                self.worker_done.send_replace(true);
                 tracing::warn!(error = %e, "credential refresh: could not start monitor thread");
             }
         });
+    }
+
+    /// Stop the periodic worker and await its runtime's blocking work before
+    /// retiring private storage. Foreground refresh calls must already be done.
+    /// This is terminal: the periodic worker cannot be restarted. Dropping an
+    /// Arc alone is not a barrier because an in-flight tick temporarily owns one.
+    pub async fn shutdown(&self) {
+        self.registry.request_shutdown();
+        // Synchronize with a concurrent start, or prevent a later worker start.
+        self.thread_started.call_once(|| {
+            self.worker_done.send_replace(true);
+        });
+        let mut done = self.worker_done.subscribe();
+        let _finished = done
+            .wait_for(|finished| *finished)
+            .await
+            .expect("credential monitor owns its completion sender");
     }
 
     /// One tick: refresh every agent that has live leases, honouring per-agent
@@ -759,6 +783,15 @@ impl Drop for CredentialRefreshMonitor {
     fn drop(&mut self) {
         // Wake the parked background thread so it observes shutdown and exits.
         self.registry.request_shutdown();
+    }
+}
+
+// Dropped after run_monitor_loop returns, including its Tokio runtime teardown.
+// Cancelling a waiter must not detach the worker from later shutdown waiters.
+struct WorkerCompletion(tokio::sync::watch::Sender<bool>);
+impl Drop for WorkerCompletion {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
     }
 }
 

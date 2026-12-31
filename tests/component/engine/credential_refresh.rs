@@ -179,7 +179,9 @@ async fn same_agent_authorities_notify_matching_leases_and_never_rewrite_managed
     let status = format!("{:?}", monitor.status());
     assert!(!status.contains("test-secret"));
     assert!(!status.contains("fingerprint"));
-    drop((lease_a, lease_b, monitor));
+    drop((lease_a, lease_b));
+    monitor.shutdown().await;
+    drop(monitor);
     sandbox.finish();
 }
 #[test]
@@ -289,7 +291,9 @@ async fn legacy_file_refresh_registers_new_tokens_with_the_launch_redactor() {
         .unwrap()
         .contains("test-secret-new-legacy"));
     assert_eq!(redaction.redact("test-secret-new-legacy"), "***");
-    drop((lease, monitor));
+    drop(lease);
+    monitor.shutdown().await;
+    drop(monitor);
     sandbox.finish();
 }
 
@@ -350,7 +354,9 @@ async fn a_file_delivered_credential_is_in_the_launch_redactor_from_the_start() 
         .contains("test-secret-new-legacy"));
     assert_eq!(redaction.redact("test-secret-new-legacy"), "***");
     assert_eq!(redaction.redact("test-secret-first-legacy"), "***");
-    drop((lease, monitor));
+    drop(lease);
+    monitor.shutdown().await;
+    drop(monitor);
     sandbox.finish();
 }
 
@@ -666,6 +672,7 @@ async fn synchronous_refresh_and_live_tick_use_only_installed_snapshot_programs(
     .await;
     drop(lease);
     assert_eq!(monitor.live_lease_count(), 0);
+    monitor.shutdown().await;
     drop(monitor);
     assert_eq!(std::fs::read_to_string(source).unwrap(), original);
     for call in fake.calls() {
@@ -674,5 +681,104 @@ async fn synchronous_refresh_and_live_tick_use_only_installed_snapshot_programs(
         assert_eq!(call.env["HOME"], sandbox.home().to_string_lossy());
         assert!(!call.cwd.starts_with(sandbox.work()));
     }
+    sandbox.finish();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_waits_for_in_flight_delivery_before_storage_retirement() {
+    use awman::data::{fs::AuthPathResolver, session::AgentName};
+    use awman::engine::{
+        auth::{
+            credential::{CredentialBinding, CredentialFingerprint},
+            RefreshableCredentialDelivery,
+        },
+        credential_refresh::{lease::SourceSink, CredentialRefreshMonitor, MonitorConfig},
+    };
+    use std::{
+        future::Future,
+        sync::{Arc, Mutex},
+        task::Poll,
+        time::Duration,
+    };
+    let sandbox = crate::support::sandbox(
+        "engine::credential_refresh::shutdown_waits_for_in_flight_delivery_before_storage_retirement",
+    );
+    let source = sandbox.tmp().join("source");
+    std::fs::write(
+        &source,
+        r#"{"claudeAiOauth":{"accessToken":"test-secret-shutdown","expiresAt":4102444800000}}"#,
+    )
+    .unwrap();
+    let root = sandbox.tmp().join("staged");
+    awman::data::fs::private_files::create_private_dir(&root).unwrap();
+    let binding = CredentialBinding::to_file(AuthPathResolver::at_home(sandbox.home()), &source);
+    let monitor = CredentialRefreshMonitor::with_binding_in(
+        MonitorConfig {
+            tick_interval: Duration::from_secs(60),
+            ..Default::default()
+        },
+        binding.clone(),
+        &crate::support::env_snapshot(&sandbox),
+    );
+    let delivery = RefreshableCredentialDelivery {
+        agent: AgentName::new("claude").unwrap(),
+        spec_agent: "claude",
+        credential_env_key: "CLAUDE_CODE_OAUTH_TOKEN",
+        staged_path: root.join("payload"),
+        staged_root: root.clone(),
+        initial_fingerprint: CredentialFingerprint::zeroed(),
+    };
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let entered = Mutex::new(Some(entered));
+    let (release, released) = std::sync::mpsc::channel();
+    let released = Mutex::new(released);
+    let marker = root.join("delivery-finished");
+    let output = marker.clone();
+    let lease = monitor
+        .register_managed(
+            &delivery,
+            "shutdown-private",
+            binding,
+            uuid::Uuid::new_v4(),
+            SourceSink(Arc::new(move |_| {
+                if let Some(entered) = entered.lock().unwrap().take() {
+                    let _ = entered.send(());
+                    // Sender drop also releases the worker if an assertion panics.
+                    if released.lock().unwrap().recv().is_err() {
+                        return false;
+                    }
+                    std::fs::write(&output, b"finished").unwrap();
+                }
+                true
+            })),
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(lease);
+    let mut stopped = Box::pin(monitor.shutdown());
+    std::future::poll_fn(|cx| {
+        assert!(
+            stopped.as_mut().poll(cx).is_pending(),
+            "shutdown returned while delivery still owned private storage"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    assert!(!marker.exists());
+    release.send(()).unwrap();
+    stopped.await;
+    assert_eq!(std::fs::read(marker).unwrap(), b"finished");
+    assert_eq!(
+        Arc::strong_count(&monitor),
+        1,
+        "worker still retains the monitor"
+    );
+    // Repeated shutdown observes the same completed worker, not a lost join handle.
+    monitor.shutdown().await;
+    drop(monitor);
     sandbox.finish();
 }

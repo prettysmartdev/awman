@@ -78,6 +78,12 @@ counters without creating a complete raw profile for each test/child PID.
 The diagnostic log records generated coverage/input directory sizes as well as
 filesystem space. A runner disk failure or incomplete inventory stays nonpassing.
 
+Credential-monitor fixtures drop their leases, await `CredentialRefreshMonitor::shutdown`,
+and only then retire private storage. A tick temporarily holds an `Arc`, so dropping
+the fixture's handle alone does not prove that its worker or blocking authority
+operations have finished. Shutdown completion is shared across waiters; it does not
+add host-ping triggers or weaken credential, ownership or leak assertions.
+
 ## Capabilities
 
 The capability ids are defined in `ci/gates.toml` (`[capabilities.*]`) and

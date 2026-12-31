@@ -136,6 +136,13 @@ impl Fixture {
         ))
     }
 
+    async fn shutdown_refresh(&self) {
+        if let Some(monitor) = &self.engines.credential_monitor {
+            assert_eq!(monitor.live_lease_count(), 0, "leader lease still active");
+            monitor.shutdown().await;
+        }
+    }
+
     fn latest(&self) -> Run {
         self.store.runs_for(NAME, 1).unwrap().remove(0)
     }
@@ -290,6 +297,7 @@ async fn missing_leader_login_is_recorded_before_image_or_agent_work() {
         "{error}"
     );
     assert_eq!(f.builds(), 0);
+    f.shutdown_refresh().await;
 }
 
 #[cfg(unix)]
@@ -326,6 +334,7 @@ async fn successful_ping_without_rotation_cannot_start_an_expired_leader() {
             .live_lease_count(),
         0
     );
+    f.shutdown_refresh().await;
 }
 
 #[cfg(unix)]
@@ -365,6 +374,7 @@ async fn rejected_leader_only_retries_with_an_independent_replacement() {
     let error = f.latest().error.unwrap();
     assert!(error.contains("leader credential rejected"), "{error}");
     assert_eq!(f.docker.calls().iter().filter(|call| call.held).count(), 2);
+    f.shutdown_refresh().await;
 }
 
 #[cfg(unix)]
@@ -428,6 +438,7 @@ async fn expired_leader_waits_for_live_rotation_before_docker_run() {
             .live_lease_count(),
         0
     );
+    f.shutdown_refresh().await;
 }
 
 struct NoFrontends;
