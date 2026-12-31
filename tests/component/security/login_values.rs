@@ -212,6 +212,9 @@ async fn a_printed_login_is_hidden_in_api_events_command_logs_and_the_failure() 
             let dispatch =
                 Dispatch::new(frontend, shared(w.default_session(&w.api)), engines.clone());
             let result = Box::pin(dispatch.run_command(&["exec", "prompt"])).await;
+            // The run may end before all of the agent's output is on the bus.
+            // The daemon waits for it like this before it ends the command.
+            assert!(bus.wait_output_drained(Duration::from_secs(30)).await);
             let mut seen = String::new();
             while let Ok(event) = events.try_recv() {
                 seen.push_str(&serde_json::to_string(&event).unwrap());

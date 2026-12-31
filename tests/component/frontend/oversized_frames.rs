@@ -340,9 +340,7 @@ async fn a_frame_that_cannot_fit_is_dropped_logged_and_resynced_from_a_snapshot(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_oversized_command_error_keeps_a_primary_tui_and_its_other_tabs_command() {
     use awman::command::dispatch::parsed_input;
-    use awman::command::instance::{
-        InitialTabOpened, InitialTabSpec, OpenTabRequest, SubmitRequest,
-    };
+    use awman::command::instance::{OpenTabRequest, StartupRun, SubmitRequest};
     use awman::data::dialog::DialogResponse;
     use awman::data::frontend_protocol::*;
     use awman::data::session::SessionOpenOptions;
@@ -358,10 +356,6 @@ async fn an_oversized_command_error_keeps_a_primary_tui_and_its_other_tabs_comma
             format!("title = {}\n", "x".repeat(MAX_FRAME_BYTES + 1)),
         )
         .init();
-    let options = || SessionOpenOptions {
-        env: Some(env.clone()),
-        ..Default::default()
-    };
     let hello = Hello {
         role: FrontendRole::Primary,
         view: None,
@@ -381,26 +375,34 @@ async fn an_oversized_command_error_keeps_a_primary_tui_and_its_other_tabs_comma
     })
     .await
     .unwrap();
-    let session = Session::open_at_git_root(
-        repo.path().to_path_buf(),
-        repo.path().to_path_buf(),
-        options(),
-    )
-    .unwrap();
-    let InitialTabOpened::Normal { tab: waiting } = tui.open_initial(InitialTabSpec::Session {
-        session,
-        fatal_startup_error: true,
-        pty_size: (80, 24),
-    }) else {
-        panic!("the first tab did not open")
+    // The engine starts `ready` in every new tab. A command submitted before
+    // that one's result arrives can be answered with it, so both tabs are idle
+    // before the test uses them. The first tab is left alone: its `ready` can
+    // finish before the TUI is welcomed, and then its result never arrives.
+    let open_idle_tab = || {
+        let tab = tui
+            .open_tab(OpenTabRequest {
+                dir: repo.path().to_path_buf(),
+                options: SessionOpenOptions::default(),
+                pty_size: (80, 24),
+            })
+            .unwrap();
+        let StartupRun::Started(ready) = &tab.startup else {
+            panic!("the tab has no startup command")
+        };
+        let _ = wait_for_with(
+            "the tab's startup command to finish",
+            DEADLINE,
+            || {
+                tui.health().expect("the TUI is connected");
+                ready.feeds.command_result_rx.try_recv().ok()
+            },
+            String::new,
+        );
+        tab
     };
-    let failing = tui
-        .open_tab(OpenTabRequest {
-            dir: repo.path().to_path_buf(),
-            options: options(),
-            pty_size: (80, 24),
-        })
-        .unwrap();
+    let waiting = open_idle_tab();
+    let failing = open_idle_tab();
     let submit = |tab: &awman::command::instance::OpenedTab, command: &str| {
         tui.submit(SubmitRequest {
             lease_id: None,
