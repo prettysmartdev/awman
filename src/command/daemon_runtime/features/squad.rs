@@ -240,6 +240,7 @@ impl DaemonFeature for SquadFeature {
                 "scheduler_last_tick_at": status.last_tick,
                 "tick_count": status.tick_count,
                 "config_error": status.config_error,
+                "storage_error": status.storage_error,
                 "env_persistence": self.shared.env_state.persistence(),
                 "unmet_env": self.shared.env_state.unmet_names(),
                 "task_count": tasks.len(),

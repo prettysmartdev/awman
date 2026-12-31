@@ -173,11 +173,15 @@ impl World {
         // lock, and a kill then would be one in the middle of a start.
         daemon.wait_for_stderr("awman daemon listening", PATIENCE);
         self.daemon = Some(daemon);
+        // A listener can answer before the daemon releases its startup claim.
+        // Killing it then strands startup.lock across the immediate restart.
+        let startup_lock = self.paths().daemon().startup_lock_file();
         let client = wait_for_async("the daemon answers", PATIENCE, || async {
             let client = DaemonClient::discover(&env).ok().flatten()?;
             let client = client.with_timeout(Duration::from_secs(10));
             let status = client.call(&Request::get("/v1/status")).await.ok()?;
-            (status["pid"].as_u64() == Some(pid)).then_some(client)
+            (status["pid"].as_u64() == Some(pid) && !startup_lock.try_exists().ok()?)
+                .then_some(client)
         })
         .await;
         self.client = Some(client);

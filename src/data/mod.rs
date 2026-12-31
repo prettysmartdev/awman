@@ -56,6 +56,7 @@ pub mod session_status;
 pub mod setup_step;
 pub mod squad_tabs;
 pub mod step_status;
+pub mod storage_full;
 pub mod templates;
 pub mod terminal;
 pub mod text;

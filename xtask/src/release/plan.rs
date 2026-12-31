@@ -382,8 +382,7 @@ pub mod tests {
     /// The checked-in consumer fixture (xtask/tests/release_contract/fixtures).
     pub fn fixture_bytes() -> Vec<u8> {
         std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/release_contract/fixtures/release-plan.json"),
+            crate::gates::root().join("xtask/tests/release_contract/fixtures/release-plan.json"),
         )
         .unwrap()
     }

@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn every_code_used_in_the_release_module_is_in_the_table() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/release");
+        let dir = crate::gates::root().join("xtask/src/release");
         let mut files = vec![];
         let mut stack = vec![dir];
         while let Some(d) = stack.pop() {

@@ -224,13 +224,19 @@ impl WorkflowEngine {
         })
     }
 
+    /// Save the run's state, then publish it. It is published also when the
+    /// save failed (a full disk, say): the user must see what the run really
+    /// does, not what was last saved. The previous checkpoint stays intact.
     pub(super) fn persist(&mut self) -> Result<(), EngineError> {
-        self.state_store
+        let saved = self
+            .state_store
             .save(&self.state)
-            .map_err(EngineError::Data)?;
+            .map(drop)
+            .map_err(EngineError::Data);
+        self.checkpoint_unsaved = saved.is_err();
         self.mirror_summary();
         self.frontend.report_workflow_state(&self.state);
-        Ok(())
+        saved
     }
 
     /// Publish the run's summary to the shared session, if there is one.

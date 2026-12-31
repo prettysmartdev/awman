@@ -14,7 +14,10 @@ use super::event_bus::EventBus;
 /// progress notices. Transient events deliberately have no resumable cursor.
 pub enum CommandLogUpdate {
     /// Unnumbered terminal transport failure; the durable command needs recovery.
-    RecoveryRequired,
+    RecoveryRequired {
+        /// The disk is full, which the user can fix.
+        storage_full: bool,
+    },
     QueueStatus(crate::data::daemon_state::CommandQueueStatus),
     Event {
         event: Box<ExecutionEvent>,
@@ -109,8 +112,8 @@ impl CommandLogStream {
             if !cursor.replay(&events, &tx).await {
                 return;
             }
-            if recovery_required(&state, &command_id).await {
-                let _ = tx.send(CommandLogUpdate::RecoveryRequired).await;
+            if let Some(update) = recovery_required(&state, &command_id).await {
+                let _ = tx.send(update).await;
                 return;
             }
             if command.status.is_terminal() {
@@ -195,8 +198,8 @@ impl CommandLogStream {
                     tokio::select! {
                         _ = tx.closed() => return,
                         _ = status_poll.tick() => {
-                            if recovery_required(&state, &command_id).await {
-                                let _ = tx.send(CommandLogUpdate::RecoveryRequired).await; return;
+                            if let Some(update) = recovery_required(&state, &command_id).await {
+                                let _ = tx.send(update).await; return;
                             }
                             let Some(row) = command_log_row(&state, &command_id).await else {
                                 return;
@@ -618,18 +621,31 @@ async fn wait_for_worker(
     }
 }
 
-async fn recovery_required(state: &CommandLogSource, command: &str) -> bool {
-    state
-        .event_buses
-        .lock()
-        .await
-        .get(command)
-        .is_some_and(|bus| bus.recovery_required())
+async fn recovery_required(state: &CommandLogSource, command: &str) -> Option<CommandLogUpdate> {
+    let buses = state.event_buses.lock().await;
+    let bus = buses.get(command)?;
+    bus.recovery_required()
+        .then(|| CommandLogUpdate::RecoveryRequired {
+            storage_full: bus.storage_full(),
+        })
 }
 
 #[cfg(test)]
 mod health_tests {
     use super::*;
+
+    struct FullLog;
+
+    impl crate::data::fs::api_command_log::EventLog for FullLog {
+        fn append(&mut self, _: &ExecutionEvent) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+    }
+
     #[tokio::test]
     async fn permanent_storage_failure_is_unnumbered_and_never_fabricates_done() {
         let s = awman_test_support::TestSandbox::for_test(awman_test_support::TestCase::component(
@@ -647,7 +663,19 @@ mod health_tests {
         db.insert_running_lease_command(cid.as_str(), sid.as_str(), "chat", "[]", false)
             .unwrap();
         let bus = Arc::new(EventBus::new(64));
+        bus.set_log_writer(Ok(Box::new(FullLog)));
+        let publisher = bus.sender().lifecycle_publisher();
+        let batch = publisher
+            .reserve(vec![EventPayload::StdoutLine("output".into())])
+            .unwrap();
+        // Reservation owns the batch's sequence. Recovery must not consume another.
         let sequence = bus.next_sequence();
+        let error = publisher.publish(&batch).unwrap_err();
+        assert!(error.to_string().contains("no space left on device"));
+        // What follows from the first failure must not hide it.
+        bus.sender()
+            .lifecycle_publisher()
+            .abort("automation completion awaits recovery");
         bus.sender().require_recovery();
         let buses = Arc::new(tokio::sync::Mutex::new(HashMap::from([(
             cid.as_str().to_string(),
@@ -668,7 +696,10 @@ mod health_tests {
                 .await
                 .unwrap()
             {
-                Some(CommandLogUpdate::RecoveryRequired) => break,
+                Some(CommandLogUpdate::RecoveryRequired { storage_full }) => {
+                    assert!(storage_full, "the client learns that the disk is full");
+                    break;
+                }
                 Some(CommandLogUpdate::Restart(_)) => {}
                 _ => panic!("unexpected progress or fabricated completion"),
             }
