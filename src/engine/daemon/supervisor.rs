@@ -1,18 +1,21 @@
 //! `DaemonSupervisor` — the process half of a long-lived awman daemon.
 //!
 //! Layer 1 (WI 0114 F-29, decision Q1): spawning `systemd-run`, writing a
-//! launchd plist, probing `/proc` or `ps` or `tasklist` for liveness, and
-//! sending SIGTERM or `taskkill` are process operations, not filesystem
-//! ones. Layer 0 keeps what is genuinely on-disk state — the PID file, the
-//! `ServerMeta` sidecar, the daemon's paths — as [`DaemonProcess`], which a
-//! supervisor owns and reads through.
+//! launchd plist and probing `tasklist` are process operations, not filesystem
+//! ones. Layer 0 keeps what is genuinely on-disk state — the lock files, the
+//! PID file, the `ServerMeta` sidecar, the daemon's paths — as
+//! [`DaemonProcess`], which a supervisor owns and reads through.
 //!
-//! The per-OS blocks are unchanged from `data::fs::daemon_process`: Linux
-//! prefers `systemd-run --user`, macOS prefers a launchd agent, and every
-//! platform (Windows included) falls back to a direct spawn with the child's
-//! output redirected into the daemon log.
+//! Whether a daemon runs is what the ownership lock says, never what a PID
+//! says. A daemon is stopped through its own API, never by signalling the PID
+//! in a file.
+//!
+//! Linux prefers `systemd-run --user`, macOS prefers a launchd agent, and
+//! every platform (Windows included) falls back to a direct spawn with the
+//! child's output redirected into the daemon log.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 // Only the systemd (Linux) and launchd (macOS) paths hand a job its
 // environment explicitly; the direct-spawn fallback every other platform
@@ -25,13 +28,30 @@ use std::path::Path;
 use crate::data::config::env::ForwardedEnv;
 use crate::data::error::DataError;
 use crate::data::fs::daemon_paths::DaemonPaths;
-use crate::data::fs::daemon_process::{ensure_private_log, read_pid, DaemonProcess};
+use crate::data::fs::daemon_process::{ensure_private_log, DaemonProcess, Ownership};
 use crate::engine::error::EngineError;
 
-/// Supervises one daemon: liveness, background spawn, termination.
-///
-/// Owns the Layer 0 [`DaemonProcess`] so the PID file a supervisor kills by
-/// is the same one the rest of the command reads.
+/// How long to wait for the publication lock, which is only held for moments.
+pub(super) const PUBLICATION_WAIT: Duration = Duration::from_secs(5);
+
+/// An owner that has not (or not yet) published a usable PID.
+pub(super) fn owner_without_pid() -> EngineError {
+    EngineError::Other(
+        "the awman daemon is already running or starting (PID unavailable); retry in a moment"
+            .into(),
+    )
+}
+
+/// The publication lock stayed busy: no proof of an owner, and no permission
+/// to start one.
+pub(super) fn publication_busy(paths: &DaemonPaths) -> EngineError {
+    EngineError::Other(format!(
+        "another awman daemon is starting (lock held at {}); retry in a moment",
+        paths.publication_lock_file().display()
+    ))
+}
+
+/// Supervises one daemon: who owns its root, and its background spawn.
 pub struct DaemonSupervisor {
     process: DaemonProcess,
     /// Whether a background spawn may go through launchd / `systemd --user`.
@@ -75,22 +95,74 @@ impl DaemonSupervisor {
         is_process_alive(pid)
     }
 
-    /// Whether the process at `pid` looks like an awman daemon.
-    pub fn pid_is_awman(pid: u32) -> bool {
-        pid_is_awman(pid)
+    /// Whether a daemon owns the root now. `None` while one is publishing its
+    /// start; ask again. An older daemon that holds no lock but serves the
+    /// root's endpoint is an owner too.
+    pub fn try_ownership(&self) -> Result<Option<Ownership>, EngineError> {
+        Ok(match self.process.try_ownership()? {
+            Some(Ownership::Free) => Some(
+                super::legacy::serving_owner(&self.process)?
+                    .map_or(Ownership::Free, Ownership::Held),
+            ),
+            seen => seen,
+        })
     }
 
-    /// Return the running daemon PID only when the process is alive AND looks
-    /// like an awman server. Stale or wrong-process PIDs are cleaned up.
+    /// [`Self::try_ownership`], waiting for a start that is being published.
+    pub fn ownership(&self) -> Result<Ownership, EngineError> {
+        if let Some(seen) = self.try_ownership()? {
+            return Ok(seen);
+        }
+        off_executor(|| {
+            let deadline = Instant::now() + PUBLICATION_WAIT;
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+                if let Some(seen) = self.try_ownership()? {
+                    return Ok(seen);
+                }
+            }
+            Err(publication_busy(self.process.paths()))
+        })
+    }
+
+    /// The PID of the daemon that owns the root. `None` only when nobody does;
+    /// an owner without a usable PID is an error.
     pub fn running_pid(&self) -> Result<Option<u32>, EngineError> {
-        Ok(check_already_running(&self.process.paths().pid_file())?)
+        match self.ownership()? {
+            Ownership::Free => Ok(None),
+            Ownership::Held(owner) => owner.pid.map(Some).ok_or_else(owner_without_pid),
+        }
     }
 
-    /// Spawn the daemon binary in the background, returning the child PID.
+    /// Spawn the daemon binary in the background, returning the child PID, or
+    /// `0` when a service manager started it. `None` when a daemon owns the
+    /// root already: nothing is touched then, since replacing the service
+    /// manager's job would stop that daemon. The child still arbitrates.
     /// Threads this daemon's unit name / plist label / log path through, so
     /// two daemons never collide on the systemd unit or the launchd plist.
-    pub fn spawn_detached(&self, binary: &Path, args: &[String]) -> Result<u32, EngineError> {
+    pub fn spawn_detached(
+        &self,
+        binary: &Path,
+        args: &[String],
+    ) -> Result<Option<u32>, EngineError> {
+        if let Ownership::Held(_) = self.ownership()? {
+            return Ok(None);
+        }
         let paths = self.process.paths();
+        // Keep another starter from becoming the owner between the check
+        // and launchctl bootout. The child waits at publication until the
+        // spawn returns, then takes its own locks.
+        #[cfg(target_os = "macos")]
+        let _reservation = if self.service_manager {
+            let guard = super::guard::DaemonGuard::new(paths.clone());
+            match guard.claim() {
+                Ok(locks) => Some(locks),
+                Err(super::guard::AcquireError::AlreadyRunning { .. }) => return Ok(None),
+                Err(error) => return Err(error.into_engine_error()),
+            }
+        } else {
+            None
+        };
         spawn_background(
             binary,
             args,
@@ -99,34 +171,17 @@ impl DaemonSupervisor {
             self.process.plist_label(),
             self.service_manager,
         )
+        .map(Some)
         .map_err(|error| EngineError::Other(format!("failed to start the awman daemon: {error}")))
     }
+}
 
-    /// Terminate the running daemon: read the PID, and if it is a live awman
-    /// process, send SIGTERM, then release the PID file. A stale/absent PID is
-    /// a no-op that still clears the file.
-    pub fn terminate(&self) -> Result<(), EngineError> {
-        self.terminate_running()?;
-        Ok(())
-    }
-
-    /// Terminate this daemon and report what was actually found, so callers can
-    /// render their own "stopped" / "stale pidfile" messages without reaching
-    /// for a free OS function. The pidfile is released on every outcome.
-    pub fn terminate_running(&self) -> Result<Termination, EngineError> {
-        let outcome = match self.process.read_pid()? {
-            None => Termination::NotRunning,
-            Some(pid) if !is_process_alive(pid) => Termination::StalePidFile { pid },
-            Some(pid) if !pid_is_awman(pid) => Termination::NotAwman { pid },
-            Some(pid) => {
-                kill_process(pid)?;
-                Termination::Terminated { pid }
-            }
-        };
-        if let Termination::StalePidFile { pid } | Termination::NotAwman { pid } = outcome {
-            self.process.release_pidfile_owned_by(pid)?;
-        }
-        Ok(outcome)
+/// Run a short wait without holding up the executor's other tasks.
+fn off_executor<T>(wait: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(wait),
+        _ => wait(),
     }
 }
 
@@ -151,111 +206,6 @@ fn is_process_alive(pid: u32) -> bool {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!(",\"{}\",", pid)))
         .unwrap_or(false)
-}
-
-/// Whether the OS reports the process command name contains "awman". Used to
-/// disambiguate stale PID files from reused PIDs. Private for the same reason
-/// as [`is_process_alive`] above; ask through
-/// [`DaemonSupervisor::pid_is_awman`]. On platforms where the command name is unreadable, returns `true`
-/// (trust the PID file), matching old-awman.
-#[cfg(target_os = "linux")]
-fn pid_is_awman(pid: u32) -> bool {
-    let path = format!("/proc/{pid}/comm");
-    std::fs::read_to_string(&path)
-        .map(|s| s.trim().contains("awman"))
-        // `check_already_running` has already established that this PID is
-        // alive.  A transient procfs read failure must therefore not turn a
-        // live daemon into a "stale" pidfile and delete its claim: doing so
-        // lets a competing daemon start against the same shared database.
-        // When identity cannot be inspected, conservatively retain the
-        // pidfile and refuse the competing start. This matches the fallback
-        // policy on platforms without a readable process command name.
-        .unwrap_or(true)
-}
-
-#[cfg(target_os = "macos")]
-fn pid_is_awman(pid: u32) -> bool {
-    // `-ww`: BSD `ps` truncates its output to 79 columns when none of stdin,
-    // stdout or stderr is a terminal — always the case here, since stdout is
-    // captured — and `comm` is the executable's full path, with the "awman"
-    // at its end. Any install path past that width would make a live daemon
-    // look stale, and a second one would be started beside it.
-    std::process::Command::new("ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .map(|o| {
-            let command = String::from_utf8_lossy(&o.stdout);
-            Path::new(command.trim())
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().contains("awman"))
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "windows")]
-fn pid_is_awman(pid: u32) -> bool {
-    std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .output()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .to_lowercase()
-                .contains("awman")
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn pid_is_awman(_pid: u32) -> bool {
-    true
-}
-
-/// Check the PID file. Returns `Some(pid)` only when the process is alive AND
-/// looks like an awman server. Stale or wrong-process PIDs are cleaned up.
-pub(crate) fn check_already_running(pid_path: &Path) -> Result<Option<u32>, DataError> {
-    match read_pid(pid_path)? {
-        Some(pid) if is_process_alive(pid) && pid_is_awman(pid) => Ok(Some(pid)),
-        Some(pid) => {
-            crate::data::fs::daemon_process::clear_pid_owned_by(pid_path, pid)?;
-            Ok(None)
-        }
-        None => Ok(None),
-    }
-}
-
-/// What [`DaemonProcess::terminate_running`] found and did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Termination {
-    /// No pidfile at all.
-    NotRunning,
-    /// The pidfile named a process that is no longer alive.
-    StalePidFile { pid: u32 },
-    /// The pidfile named a live process that is not an awman daemon.
-    NotAwman { pid: u32 },
-    /// A live awman daemon was signalled.
-    Terminated { pid: u32 },
-}
-
-#[cfg(unix)]
-fn kill_process(pid: u32) -> Result<(), DataError> {
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(pid as i32),
-        nix::sys::signal::Signal::SIGTERM,
-    )
-    .map_err(|e| DataError::Other(format!("failed to send SIGTERM to PID {pid}: {e}")))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn kill_process(pid: u32) -> Result<(), DataError> {
-    let status = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .status()
-        .map_err(|e| DataError::Other(format!("failed to terminate PID {pid}: {e}")))?;
-    if !status.success() {
-        return Err(DataError::Other(format!("taskkill /PID {pid} /F failed")));
-    }
-    Ok(())
 }
 
 /// Spawn the daemon in the background. Returns the child PID. `unit_name` /
@@ -550,6 +500,21 @@ fn try_launchd(
     };
     let domain = format!("gui/{uid}");
     let service = format!("{domain}/{plist_label}");
+
+    // A previous bootstrap can have a child waiting for the publication
+    // lock we hold. Leave that job alone and let it arbitrate with the
+    // direct fallback. Only unload a job known to be idle.
+    let job = std::process::Command::new("launchctl")
+        .args(["print", &service])
+        .output()
+        .map_err(|e| DataError::Other(format!("launchctl print failed: {e}")))?;
+    if job.status.success()
+        && !String::from_utf8_lossy(&job.stdout)
+            .lines()
+            .any(|line| line.trim() == "state = not running")
+    {
+        return Ok(None);
+    }
 
     // `RunAtLoad` fires when the job is *bootstrapped*, and a job stays
     // bootstrapped for the whole login session (nothing here unloads it, and

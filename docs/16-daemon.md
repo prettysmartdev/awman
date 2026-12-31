@@ -146,6 +146,12 @@ awman daemon stop
 awman daemon stop --now
 ```
 
+`awman daemon stop` asks the daemon to shut down through its local listener; it
+never signals the process ID in `awman.pid`. If a daemon holds the data folder
+but does not answer there, `stop` says so instead. If it is still starting,
+retry in a moment; otherwise stop it through whatever started it, such as the
+service manager or the container. Ctrl-C and `SIGTERM` still stop it gracefully.
+
 Inspect feature states, listeners, capacity, queued work, and any degraded
 features:
 
@@ -184,6 +190,94 @@ The log records lifecycle events, not agent output:
 Container output stays in each command's own logs. To see more detail, start
 the daemon with `RUST_LOG=debug`, which adds lines such as container names and
 pending dialogs.
+
+### One daemon per data folder
+
+Only one daemon can use a data folder (`AWMAN_HOME`, otherwise
+`$XDG_DATA_HOME/awman`, otherwise `~/.awman`). A running daemon holds an
+operating system file lock on `data/daemon/awman.lock` in that folder, from
+startup until it has finished shutting down. The operating system releases the
+lock when the process ends, however it ends.
+
+The lock decides whether a daemon is running. These files sit beside each other
+in `data/daemon/`:
+
+| File | Purpose |
+|---|---|
+| `awman.lock` | Locked by the running daemon. |
+| `awman.start.lock` | Locked briefly while a daemon starts and while commands check for one. |
+| `awman.pid` | The daemon's process ID, for information. It does not show that a daemon is running. |
+
+The two lock files stay after the daemon stops. That is normal: a file being
+there does not mean it is locked. **Do not delete or replace them.** Removing
+`awman.lock` under a running daemon lets a second one start on the same data.
+
+A second `awman daemon start` on a folder in use fails with:
+
+```text
+the awman daemon is already running (PID 1234); stop it with `awman daemon stop`
+```
+
+To find that daemon, run `awman daemon status` with the same `AWMAN_HOME` (and
+`XDG_DATA_HOME`) as the daemon. It shows the PID, uptime and version. A daemon
+that is still starting or does not answer is reported as not running, although
+it keeps the folder and a new start is still refused. Its PID is then in the
+message above, or in `data/daemon/awman.pid`. If the folder is shared between
+machines or containers, the PID belongs to the one that runs the daemon, so look
+there.
+
+A start can also fail with
+`the awman daemon is already running or starting (PID unavailable); retry in a moment`,
+when no usable PID has been written, or with
+`another awman daemon is starting (lock held at <path>); retry in a moment`.
+
+### Restarting after a crash or a killed container
+
+A daemon that was killed, or whose container or machine stopped, starts again on
+the same data folder with no manual cleanup. This includes a container or
+Kubernetes pod that restarts on a persistent volume, even when the new daemon
+gets the same process ID as the old one. A leftover `awman.pid` or lock file does
+not block the start, so an entrypoint or init container has nothing to delete. If
+a start is still refused as already running, a daemon is holding the folder: find
+it rather than removing files.
+
+The lock files must belong to the user that runs the daemon and give no access
+to group or others, so keep the same user ID across container restarts. Some
+platforms add group permissions to the files on a volume when they mount it
+(Kubernetes does this for a pod with `fsGroup`), and awman then refuses to start
+with `is accessible to other users`. Don't set `fsGroup` for this volume; run the
+container as the user that owns it, and make files that were already changed
+owner-only again (`chmod 600`).
+
+When upgrading from awman 0.15.3 or earlier, stop the old daemon first, along
+with anything that would restart it, and do the same before going back to an old
+version. Older daemons take no lock. A new one does not replace an old daemon
+that answers on its local listener, but starting both at the same time is not
+protected.
+
+### Network file systems
+
+Keep the data folder on a local disk when you can. One daemon per folder depends
+on file locks that work between every machine that can reach the folder. On NFS,
+SMB/CIFS and some Kubernetes (CSI) volumes this depends on the server and mount
+options: some keep locks local to one machine, which awman cannot detect, so two
+daemons could both start. Before relying on such a volume, check on your own
+mounts that a second machine is refused while a daemon runs, and that it can
+start after the first one is killed (releasing a remote lock can take a while).
+Otherwise use storage that only one machine can write to at a time.
+
+If the volume does not support locks, or a lock file cannot be opened safely,
+the daemon does not start:
+
+```text
+cannot lock /data/awman/data/daemon/awman.lock (<cause>). Check lock support and permissions, or move AWMAN_HOME to a local filesystem with working file locks
+```
+
+The message can name `awman.start.lock` instead. Read the cause in parentheses:
+fix the ownership or permissions if it names them, or enable locking on the
+mount. Otherwise set `AWMAN_HOME` to a folder on a local file system, moving your
+existing data there while no awman process is running. Deleting the lock file
+does not help.
 
 ### Work that a stop interrupted
 

@@ -11,6 +11,7 @@
 #![cfg(unix)]
 mod logins;
 mod owners;
+mod same_pid;
 mod secrets;
 mod world;
 

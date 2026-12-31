@@ -2934,6 +2934,16 @@ async fn resource_handler(
             command!(core::status(&api, &viewer).await)
         }
         Operation::CoreShutdown => {
+            // Older clients send an empty request. Check the discovered
+            // identity before cancelling this runtime when supplied.
+            if !body.is_empty() {
+                let expected = decode!(serde_json::Value);
+                if expected["pid"] != std::process::id()
+                    || expected["started_at"] != serde_json::json!(api.runtime.started_at)
+                {
+                    return ApiError::conflict("the daemon has changed").into_response();
+                }
+            }
             Json(serde_json::json!({"pid": core::request_shutdown(&api)})).into_response()
         }
         Operation::CoreConfigGet => Json(core::config_get(&api)).into_response(),

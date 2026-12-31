@@ -263,6 +263,55 @@ async fn invalid_config_unavailable_or_mismatched_backend_allocates_no_daemon() 
     s.finish();
 }
 
+/// Embedded hosts give up their claim at once. The runtime still owns the
+/// root until its shutdown ends, and no longer, whoever keeps the runtime. A
+/// start that fails after its claim owns nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_runtime_owns_its_root_until_shutdown_ends() {
+    let s =
+        support::sandbox("daemon::process_config::the_runtime_owns_its_root_until_shutdown_ends");
+    write_config(&s, "docker");
+    let env = support::env_snapshot(&s);
+    let paths = awman::data::fs::DataPaths::from_env(&env).unwrap();
+    let start = || {
+        DaemonRuntime::bootstrap_with_engine_factory(
+            bootstrap(env.clone(), &["agents.auth.refresh.enabled=false".into()]),
+            fake_engines,
+        )
+    };
+    let supervisor = awman::engine::daemon::DaemonSupervisor::for_paths(paths.daemon());
+    let own = std::process::id();
+    paths.daemon().ensure_root().unwrap();
+    // As PID 1 of a restarted container finds it.
+    std::fs::write(paths.daemon().pid_file(), own.to_string()).unwrap();
+
+    std::fs::create_dir(paths.db_path()).unwrap();
+    assert!(start().await.is_err(), "a directory is not a database");
+    assert_eq!(supervisor.running_pid().unwrap(), None);
+    assert!(!paths.daemon().pid_file().exists());
+    std::fs::remove_dir(paths.db_path()).unwrap();
+
+    std::fs::write(paths.daemon().pid_file(), own.to_string()).unwrap();
+    let (runtime, claim) = start().await.unwrap();
+    claim.finish();
+    assert_eq!(supervisor.running_pid().unwrap(), Some(own));
+    assert!(matches!(
+        start().await,
+        Err(CommandError::DaemonAlreadyRunning { pid }) if pid == own
+    ));
+    runtime.shutdown(StopMode::Now).await;
+    assert_eq!(supervisor.running_pid().unwrap(), None);
+    let (next, claim) = start().await.unwrap();
+    drop(runtime);
+    assert_eq!(supervisor.running_pid().unwrap(), Some(own));
+    next.shutdown(StopMode::Now).await;
+    // The host's own claim outlasts the runtime, for its listeners.
+    assert_eq!(supervisor.running_pid().unwrap(), Some(own));
+    claim.finish();
+    assert_eq!(supervisor.running_pid().unwrap(), None);
+    s.finish();
+}
+
 fn built_command(
     session: &Session,
     engines: &Engines,

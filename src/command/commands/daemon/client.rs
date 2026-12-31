@@ -7,7 +7,9 @@
 use super::actions::Request;
 use crate::command::error::CommandError;
 use crate::data::config::env::EnvSnapshot;
+use crate::data::fs::daemon_process::{Owner, Ownership};
 use crate::data::fs::DataPaths;
+use crate::engine::daemon::DaemonSupervisor;
 use crate::engine::remote::local::{discover, LocalClient, LocalEndpoint};
 use crate::engine::remote::HttpResponse;
 use serde::de::DeserializeOwned;
@@ -19,6 +21,8 @@ use std::time::Duration;
 pub struct DaemonClient {
     local: LocalClient,
     pid: u32,
+    /// With the PID, which one daemon this is: PIDs are used again.
+    started_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl DaemonClient {
@@ -37,7 +41,78 @@ impl DaemonClient {
         Self {
             local: LocalClient::new(endpoint.address),
             pid: endpoint.pid,
+            started_at: endpoint.sidecar.started_at,
         }
+    }
+
+    /// The daemon to stop, or `None` when nobody owns the root. An owner that
+    /// can't be reached is an error, never a reason to signal the PID in a
+    /// file, which may be another process's by now.
+    pub fn to_stop(
+        env: &EnvSnapshot,
+        supervisor: &DaemonSupervisor,
+    ) -> Result<Option<Self>, CommandError> {
+        if let Some(client) = Self::discover(env)? {
+            return Ok(Some(client));
+        }
+        match supervisor.ownership()? {
+            Ownership::Free => Ok(None),
+            Ownership::Held(owner) => Err(unreachable_owner(&owner, None)),
+        }
+    }
+
+    /// Ask this daemon to drain and exit, and wait until it has given up its
+    /// root. `false` when that took longer than `limit`.
+    pub async fn stop(
+        &self,
+        supervisor: &DaemonSupervisor,
+        limit: Option<Duration>,
+    ) -> Result<bool, CommandError> {
+        if let Err(error) = self.request_shutdown().await {
+            return match supervisor.ownership()? {
+                Ownership::Held(owner) if self.is(&owner) => {
+                    Err(unreachable_owner(&owner, Some(&error)))
+                }
+                // It exited before it could answer.
+                _ => Ok(true),
+            };
+        }
+        let started = tokio::time::Instant::now();
+        loop {
+            // A moment in which the owner can't be told is not a release.
+            match supervisor.try_ownership()? {
+                Some(Ownership::Held(owner)) if self.is(&owner) => {}
+                None => {}
+                Some(_) => return Ok(true),
+            }
+            if limit.is_some_and(|limit| started.elapsed() >= limit) {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn request_shutdown(&self) -> Result<(), CommandError> {
+        // The same socket may now serve a successor, even with the same PID.
+        let expected = serde_json::json!({"pid": self.pid, "started_at": self.started_at});
+        let request = Request::post("/v1/shutdown", Some(expected));
+        let answer = self.call(&request).await?;
+        if answer["pid"].as_u64() == Some(u64::from(self.pid)) {
+            return Ok(());
+        }
+        Err(CommandError::Other(
+            "invalid daemon shutdown response".into(),
+        ))
+    }
+
+    /// Whether `owner` can still be this daemon. What it does not name is no
+    /// sign of a change.
+    fn is(&self, owner: &Owner) -> bool {
+        let same_start = match &owner.sidecar {
+            Ok(Some(sidecar)) => sidecar.pid == self.pid && sidecar.started_at == self.started_at,
+            _ => true,
+        };
+        same_start && owner.pid.is_none_or(|pid| pid == self.pid)
     }
 
     pub fn with_timeout(self, timeout: Duration) -> Self {
@@ -47,7 +122,7 @@ impl DaemonClient {
         }
     }
 
-    /// The daemon's PID, from its live pidfile.
+    /// The daemon's PID, as it published it.
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -95,6 +170,18 @@ impl DaemonClient {
             }
         }
     }
+}
+
+fn unreachable_owner(owner: &Owner, error: Option<&CommandError>) -> CommandError {
+    let pid = owner.pid.map(|pid| format!(" (PID {pid})"));
+    let error = error.map(|error| format!(": {error}"));
+    CommandError::Other(format!(
+        "the awman daemon{} is running but does not answer on its local listener{}. If it is \
+         still starting, retry in a moment; otherwise stop it through what started it, such as \
+         its service manager or container",
+        pid.unwrap_or_default(),
+        error.unwrap_or_default()
+    ))
 }
 
 /// A response body as the text a user sees: strings verbatim, JSON compact.

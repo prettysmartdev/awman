@@ -5,18 +5,26 @@
 //! the daemon's paths, and its fixed `awman-daemon` systemd unit and
 //! `io.awman.daemon` launchd label.
 //!
-//! The *process* half — liveness probes, `systemd-run`, launchd, the direct
-//! spawn, SIGTERM/`taskkill` — moved to `engine::daemon::DaemonSupervisor` in
-//! WI 0114 F-29 (decision Q1: no process spawning in Layer 0). A supervisor
-//! owns one of these and reads the pidfile through it.
+//! An OS file lock alone decides who owns a daemon root (see
+//! [`DaemonProcess::claim_ownership`]). The system drops it when the process
+//! dies, however it dies. The PID file only names the owner for people: a PID
+//! repeats across container restarts, so it never proves that a daemon runs.
+//!
+//! The *process* half — `systemd-run`, launchd, the direct spawn — is
+//! `engine::daemon::DaemonSupervisor` (WI 0114 F-29, decision Q1: no process
+//! spawning in Layer 0). A supervisor owns one of these.
 
+use std::fs::{File, TryLockError};
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::data::error::DataError;
 use crate::data::fs::config_file::write_config_file_atomically;
 use crate::data::fs::daemon_paths::DaemonPaths;
+use crate::data::fs::daemon_sidecar::ServerSidecar;
+use crate::data::fs::private_files::{lock_private_timeout, open_private_lock, LockMode};
 
 /// systemd unit name / launchd plist label for the API daemon.
 pub const DAEMON_UNIT_NAME: &str = "awman-daemon";
@@ -40,6 +48,46 @@ pub struct ServerMeta {
     /// unauthenticated network listeners; the removed skip-auth flag is rejected.
     #[serde(default)]
     pub auth_disabled: bool,
+}
+
+/// Whether a daemon owns a root, as one consistent observation.
+#[derive(Debug)]
+pub enum Ownership {
+    /// Nobody does. Whatever files are there are left over.
+    Free,
+    Held(Owner),
+}
+
+/// What the owner of a root has published about itself.
+#[derive(Debug)]
+pub struct Owner {
+    /// `None` when the PID file is missing or unusable: still an owner.
+    pub pid: Option<u32>,
+    pub sidecar: Result<Option<ServerSidecar>, DataError>,
+}
+
+/// An exclusive lock on one of a root's two lock files, until dropped.
+///
+/// It is unlocked explicitly rather than only by closing: a child that
+/// another thread is spawning shares the open file until its exec, and would
+/// keep the lock for that long. The close follows in any case, so a failure to
+/// unlock is no concern.
+struct HeldLock(File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// While it is held nobody else can start or observe.
+pub struct PublicationLock {
+    _held: HeldLock,
+}
+
+/// While it is held this process owns the root.
+pub struct OwnershipLock {
+    _held: HeldLock,
 }
 
 /// Typed owner of one daemon's PID / meta / spawn lifecycle.
@@ -84,10 +132,67 @@ impl DaemonProcess {
         read_pid(&self.paths.pid_file())
     }
 
-    /// Race-safe exclusive PID claim (`O_CREAT|O_EXCL`). Returns `Ok(false)`
-    /// when the file already exists. (Was `write_pid_exclusive`.)
-    pub fn claim_pidfile(&self, pid: u32) -> Result<bool, DataError> {
-        write_pid_exclusive(&self.paths.pid_file(), pid)
+    /// The owner's PID as published, best effort. Never evidence that a
+    /// daemon runs.
+    pub fn published_pid(&self) -> Option<u32> {
+        self.read_pid().ok().flatten().filter(|pid| *pid != 0)
+    }
+
+    /// Take the publication lock exclusively, waiting up to `wait` for another
+    /// start or for observers. `None` when it stayed busy.
+    pub fn lock_publication(&self, wait: Duration) -> Result<Option<PublicationLock>, DataError> {
+        let path = self.paths.publication_lock_file();
+        let file = lock_private_timeout(&path, LockMode::Exclusive, wait, || Ok(()))
+            .map_err(|e| lock_failure(&path, e))?;
+        Ok(file.map(|file| PublicationLock {
+            _held: HeldLock(file),
+        }))
+    }
+
+    /// Try once to own the root. `None` means that a daemon owns it: no
+    /// observer can be in the way while the publication lock is held.
+    pub fn claim_ownership(
+        &self,
+        _publication: &PublicationLock,
+    ) -> Result<Option<OwnershipLock>, DataError> {
+        let path = self.paths.ownership_lock_file();
+        let file = open_private_lock(&path, true)
+            .map_err(|e| lock_failure(&path, e))?
+            .ok_or_else(|| DataError::Other(format!("lock {} vanished", path.display())))?;
+        let taken = lock_taken(&path, file.try_lock())?;
+        Ok(taken.then(|| OwnershipLock {
+            _held: HeldLock(file),
+        }))
+    }
+
+    /// Observe the root without waiting, creating or changing anything.
+    /// `None` while a daemon is publishing its start: neither free nor held.
+    pub fn try_ownership(&self) -> Result<Option<Ownership>, DataError> {
+        let path = self.paths.publication_lock_file();
+        let Some(file) = open_private_lock(&path, false).map_err(|e| lock_failure(&path, e))?
+        else {
+            // The first claim of a root creates it before anything else.
+            return Ok(Some(Ownership::Free));
+        };
+        if !lock_taken(&path, file.try_lock_shared())? {
+            return Ok(None);
+        }
+        let _publication = HeldLock(file);
+        let path = self.paths.ownership_lock_file();
+        let Some(file) = open_private_lock(&path, false).map_err(|e| lock_failure(&path, e))?
+        else {
+            return Ok(Some(Ownership::Free));
+        };
+        if lock_taken(&path, file.try_lock_shared())? {
+            // Given back before the publication lock: whoever gets that one
+            // next would take this probe for an owner.
+            drop(HeldLock(file));
+            return Ok(Some(Ownership::Free));
+        }
+        Ok(Some(Ownership::Held(Owner {
+            pid: self.published_pid(),
+            sidecar: ServerSidecar::read(&self.paths.server_meta_file()),
+        })))
     }
 
     /// Truncating PID overwrite. (Was `write_pid`.)
@@ -103,23 +208,9 @@ impl DaemonProcess {
     /// Remove the PID file **only while it still names `pid`**, reporting
     /// whether it did.
     ///
-    /// The pidfile is the claim on a daemon root, so it is also the one
-    /// ownership token an exiting daemon can check. `awman squad stop` sends
-    /// SIGTERM and releases the pidfile immediately, without waiting for the
-    /// process to go: by the time the dying daemon reaches its own teardown a
-    /// *successor* may already have claimed the root. An unconditional
-    /// [`release_pidfile`](Self::release_pidfile) there deletes the
-    /// successor's claim, and the next command — finding no pidfile — starts a
-    /// third daemon that inherits none of the payload environment the
-    /// successor was just handed.
+    /// A courtesy of the exiting owner, which still holds the root's lock.
     pub fn release_pidfile_owned_by(&self, pid: u32) -> Result<bool, DataError> {
         clear_pid_owned_by(&self.paths.pid_file(), pid)
-    }
-
-    /// Whether the pidfile currently names `pid` — that is, whether this
-    /// process still holds the claim on the daemon root.
-    pub fn owns_pidfile(&self, pid: u32) -> Result<bool, DataError> {
-        Ok(self.read_pid()? == Some(pid))
     }
 
     /// Persist server bind metadata.
@@ -138,6 +229,33 @@ impl DaemonProcess {
     }
 }
 
+/// Map one non-blocking attempt: only `WouldBlock` means that someone else has
+/// the lock. Everything else fails closed, as nothing else proves ownership.
+fn lock_taken(path: &Path, attempt: Result<(), TryLockError>) -> Result<bool, DataError> {
+    match attempt {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(lock_failure(path, DataError::io(path, e))),
+    }
+}
+
+/// Why a daemon lock can't be used and what to do. Never "remove it": a
+/// running daemon may hold that very file.
+fn lock_failure(path: &Path, error: DataError) -> DataError {
+    let cause = match error {
+        DataError::Io { source, .. } => source.to_string(),
+        DataError::InvalidPath { reason, .. } => {
+            reason.trim_end_matches("; remove it and retry").to_string()
+        }
+        other => other.to_string(),
+    };
+    DataError::Other(format!(
+        "cannot lock {} ({cause}). Check lock support and permissions, or move AWMAN_HOME \
+         to a local filesystem with working file locks",
+        path.display()
+    ))
+}
+
 // ─── Ported free functions (now pub(crate) implementation details) ──────────
 
 /// Truncating PID write — overwrites whatever is already on disk.
@@ -152,44 +270,6 @@ pub(crate) fn write_pid(pid_path: &Path, pid: u32) -> Result<(), DataError> {
     file.persist(pid_path)
         .map_err(|e| DataError::io(pid_path, e.error))?;
     Ok(())
-}
-
-/// Race-safe PID write via `O_CREAT|O_EXCL`. `Ok(false)` when the file exists.
-///
-/// Writes the content to a private temp file first, then publishes it with
-/// `hard_link` (which fails with `AlreadyExists` exactly like `create_new`
-/// would). Publishing this way — rather than `create_new` followed by a
-/// separate `write_all` — closes a real race: a concurrent reader (e.g. a
-/// second daemon's `DaemonGuard::check` racing this claim) could otherwise
-/// observe the freshly-created-but-still-empty pidfile between the two
-/// syscalls and fail with a spurious "invalid PID" error instead of either
-/// seeing the claim or finding nothing.
-pub(crate) fn write_pid_exclusive(pid_path: &Path, pid: u32) -> Result<bool, DataError> {
-    if let Some(parent) = pid_path.parent() {
-        if !parent.exists() {
-            crate::data::fs::private_files::create_private_dir(parent)?;
-        }
-    }
-    let tmp_path = pid_path.with_file_name(format!(
-        "{}.tmp.{}",
-        pid_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("pidfile"),
-        uuid::Uuid::new_v4()
-    ));
-    let mut file = crate::data::fs::private_files::create_private_file_new(&tmp_path)?;
-    if let Err(e) = std::io::Write::write_all(&mut file, pid.to_string().as_bytes()) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(DataError::io(&tmp_path, e));
-    }
-    let result = std::fs::hard_link(&tmp_path, pid_path);
-    let _ = std::fs::remove_file(&tmp_path);
-    match result {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(DataError::io(pid_path, e)),
-    }
 }
 
 pub(crate) fn read_pid(pid_path: &Path) -> Result<Option<u32>, DataError> {
@@ -218,8 +298,7 @@ pub(crate) fn clear_pid(pid_path: &Path) -> Result<(), DataError> {
 /// removal — when it is absent, unreadable, or names somebody else.
 pub(crate) fn clear_pid_owned_by(pid_path: &Path, pid: u32) -> Result<bool, DataError> {
     // A pidfile we cannot parse is not one we can claim to own, so it is left
-    // exactly where it is: `running_pid` already reports it, and guessing here
-    // would delete a file this process has no evidence about.
+    // exactly where it is.
     match read_pid(pid_path) {
         Ok(Some(existing)) if existing == pid => {
             clear_pid(pid_path)?;
@@ -282,4 +361,45 @@ pub(crate) fn ensure_private_log(log_path: &Path) -> Result<(), DataError> {
         std::fs::set_permissions(log_path, perms).map_err(|e| DataError::io(log_path, e))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    /// Only contention is an owner. A volume that can't lock is an error that
+    /// names the file, the cause and the way out.
+    #[test]
+    fn only_contention_means_held_and_other_lock_errors_fail_closed() {
+        let path = Path::new("/data/awman.lock");
+        assert!(lock_taken(path, Ok(())).unwrap());
+        assert!(!lock_taken(path, Err(TryLockError::WouldBlock)).unwrap());
+        let mut causes = vec![
+            Error::from(ErrorKind::Unsupported),
+            Error::from(ErrorKind::PermissionDenied),
+        ];
+        #[cfg(unix)]
+        causes.extend(
+            [libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOSYS, libc::EACCES]
+                .map(Error::from_raw_os_error),
+        );
+        for cause in causes {
+            let expected = cause.to_string();
+            let error = lock_taken(path, Err(TryLockError::Error(cause)))
+                .unwrap_err()
+                .to_string();
+            for part in ["/data/awman.lock", &expected, "local filesystem"] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
+        // A daemon may hold a lock file that this one refuses.
+        let refused = DataError::InvalidPath {
+            path: path.into(),
+            reason: "is accessible to other users; remove it and retry".into(),
+        };
+        let error = lock_failure(path, refused).to_string();
+        assert!(error.contains("accessible to other users"), "{error}");
+        assert!(!error.contains("remove it"), "{error}");
+    }
 }

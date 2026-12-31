@@ -480,6 +480,9 @@ paths = ["tests/component/frontend/**", "src/frontend/**", "src/command/instance
 filter = "test(/^frontend::/)"
 
 [suites.component-daemon]
+# These cases each launch hundreds of Git processes against a private remote.
+# Concurrent cases can exhaust the component deadline on shared runners.
+serial_filter = "test(/^daemon::session_snapshots::scale::/)"
 # Includes workflow_context's private resume-input projection boundary and resident multi-viewer synchronization.
 tier = "component"
 kind = "nextest"

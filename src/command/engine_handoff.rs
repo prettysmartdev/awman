@@ -230,8 +230,8 @@ pub enum EnableError {
 pub trait DaemonLink: Send + Sync {
     /// Sidecar + `GET /v1/status`.
     async fn probe(&self) -> DaemonProbe;
-    /// Start a background daemon with `engine` on. Serialised by 0140's
-    /// startup lock; a lost race connects to the winner's daemon.
+    /// Start a background daemon with `engine` on, or wait for the one that
+    /// is starting. A lost race connects to the winner's daemon.
     async fn start(&self) -> Result<(), String>;
     async fn enable_engine_ephemeral(&self) -> Result<(), EnableError>;
     /// Stop the running daemon and wait for it to be gone.
@@ -485,7 +485,7 @@ pub fn describe(selection: &BackendSelection) -> String {
 // ───────────────────────────── real link ─────────────────────────────
 
 /// The real [`DaemonLink`]: sidecar discovery and HTTP through
-/// [`DaemonClient`], spawn and stop through `DaemonSupervisor`.
+/// [`DaemonClient`], spawn through `DaemonSupervisor`.
 pub struct LocalDaemonLink {
     env: EnvSnapshot,
     config: EffectiveConfig,
@@ -571,8 +571,9 @@ impl DaemonLink for LocalDaemonLink {
         let supervisor = self.supervisor()?;
         let binary = std::env::current_exe().map_err(|e| e.to_string())?;
         let args = ephemeral_start_args(&self.config.layers().set.set_args());
-        // A concurrent invocation may win 0140's startup lock; the loser's
-        // process exits and we connect to the winner's daemon below.
+        // A concurrent invocation may own the daemon root already, or win the
+        // race for it; then the loser's process exits. Either way we connect
+        // to the winner's daemon below.
         supervisor
             .spawn_detached(&binary, &args)
             .map_err(|e| e.to_string())?;
@@ -603,15 +604,15 @@ impl DaemonLink for LocalDaemonLink {
 
     async fn stop(&self) -> Result<(), String> {
         let supervisor = self.supervisor()?;
-        supervisor.terminate().map_err(|e| e.to_string())?;
-        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
-        while supervisor.running_pid().ok().flatten().is_some() {
-            if tokio::time::Instant::now() >= deadline {
-                return Err("it did not exit in time".into());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        let client = DaemonClient::to_stop(&self.env, &supervisor).map_err(|e| e.to_string())?;
+        let Some(client) = client.map(|c| c.with_timeout(STATUS_TIMEOUT)) else {
+            return Ok(());
+        };
+        match client.stop(&supervisor, Some(READY_TIMEOUT)).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("it did not exit in time".into()),
+            Err(e) => Err(e.to_string()),
         }
-        Ok(())
     }
 
     fn endpoint(&self) -> Result<LocalEndpoint, String> {
@@ -626,7 +627,7 @@ impl LocalDaemonLink {
     async fn wait_ready(&self) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
         loop {
-            if let Ok(Some(client)) = self.client() {
+            if let Some(client) = self.client().map_err(|e| e.to_string())? {
                 if client.call(&Request::get("/v1/status")).await.is_ok() {
                     return Ok(());
                 }

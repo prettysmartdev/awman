@@ -364,7 +364,18 @@ async fn a_restart_ends_or_repeats_each_interrupted_command_by_its_kind() {
         );
         let runs = usize::from(status == "done");
         assert_eq!(launches(&host, command), runs, "{case:?}");
-        assert_eq!(terminal_events(&host, session, command), 1, "{case:?}");
+        // The terminal row is committed before the log writer appends Done.
+        // Observe publication before counting, including duplicate markers.
+        let events = wait_for_async(
+            "the command's final event",
+            Duration::from_secs(5),
+            || async {
+                let count = terminal_events(&host, session, command);
+                (count > 0).then_some(count)
+            },
+        )
+        .await;
+        assert_eq!(events, 1, "{case:?}");
     }
     assert_eq!(pending(&host).await, 0);
     host.finish(|_, _| {}).await;
