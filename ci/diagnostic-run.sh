@@ -17,7 +17,14 @@ observe() {
             cat "$file"
         fi
     done
-    df -Pk .
+    df -Pk . "${RUNNER_TEMP:-.}" /tmp || true
+    # Only this job's generated inputs and coverage output; no argv, secrets,
+    # host home scan, Docker requests or cleanup of evidence.
+    for directory in target/llvm-cov-target target/coverage-agent-images; do
+        if [ -d "$directory" ]; then
+            du -sk -- "$directory" 2>/dev/null || true
+        fi
+    done
     ps -e -o comm=,rss=,stat= | sort -k2,2nr | head -n 12 || true
 }
 monitor() {

@@ -214,9 +214,8 @@ const HEAD: &str = r####"  full:
           echo "$PWD/target/xtask-tools" >> "$GITHUB_PATH"
       - name: Mutate a sample (shard chosen by the date, so the whole tree cycles)
         env:
-          # Two mutation workers already run separate Cargo builds. Compiling
-          # each worker's library and test library together nearly consumed the
-          # measured runner memory and swap budget before an interruption.
+          # Keep each worker to one compiler. cargo-mutants' shared jobserver
+          # overrides this Cargo limit unless disabled explicitly below.
           CARGO_BUILD_JOBS: "1"
         run: |
           shards=40
@@ -225,7 +224,7 @@ const HEAD: &str = r####"  full:
           status=0
           bash ci/diagnostic-run.sh mutants/runner-telemetry.log cargo mutants --package awman --test-tool nextest \
             --file 'src/data/**/*.rs' --file 'src/command/**/*.rs' \
-            --shard "$shard/$shards" --jobs 2 --minimum-test-timeout 60 --output mutants || status=$?
+            --shard "$shard/$shards" --jobs 2 --jobserver=false --minimum-test-timeout 60 --output mutants || status=$?
           # Exit 2 means some mutants survived: that is the finding, not a failure to run.
           if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then exit "$status"; fi
       - name: Surviving mutants

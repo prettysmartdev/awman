@@ -72,6 +72,11 @@ The coverage job and its owned runtime reservation allow 90 minutes for fixture
 setup, instrumentation and the complete workload. The previous 45-minute job
 limit interrupted the 4,997-test workload after 3,774 tests; individual test
 deadlines, selected tests and failure verdicts remain unchanged.
+Coverage uses cargo-llvm-cov's supported `LLVM_PROFILE_FILE_NAME` override with
+LLVM's eight-slot per-binary merge pool. It retains all instrumented executions'
+counters without creating a complete raw profile for each test/child PID.
+The diagnostic log records generated coverage/input directory sizes as well as
+filesystem space. A runner disk failure or incomplete inventory stays nonpassing.
 
 ## Capabilities
 

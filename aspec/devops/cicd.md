@@ -270,10 +270,12 @@ reports, plus:
   to their job logs and retain them with their evidence. A runner shutdown without
   a completed inventory remains nonpassing; resource observations do not supply
   missing results or establish a shutdown cause by themselves.
-  Each of the two mutation workers uses one Cargo compiler job: parallel
-  library and test-library builds in both workers can exhaust the hosted
-  runner's memory and swap. This limit changes compilation scheduling, not
-  the selected mutants, test workers, assertions or job deadline.
+  Each of the two mutation workers uses one Cargo compiler job, with the
+  tool's shared jobserver disabled so it does not override that limit.
+  Parallel library and test-library builds in both workers nearly exhausted the
+  observed hosted memory/swap budget before an interruption; the shutdown
+  cause itself is unproven. This changes compilation scheduling, not the
+  selected mutants, test workers, assertions or job deadline.
 - `repro-build`: two clean-room unsigned Linux x86_64 default builds compared
   with each other; non-blocking. The four shipping target and feature
   combinations are not covered by a reproduction check.

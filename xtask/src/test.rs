@@ -88,7 +88,12 @@ fn coverage(root: &Path) -> Result<ExitCode> {
     )?;
     let profiles = root.join("target/llvm-cov-target");
     std::fs::create_dir_all(&profiles)?;
-    let profile = profiles.canonicalize()?.join("%m-%p.profraw");
+    // cargo-llvm-cov replaces LLVM_PROFILE_FILE itself. Its supported filename
+    // override must also omit %p, or every test/child leaves another full raw
+    // profile. LLVM's bounded per-binary merge pool retains all counters.
+    let profile_name = "awman-%8m.profraw";
+    let profile = profiles.canonicalize()?.join(profile_name);
+    command.env("LLVM_PROFILE_FILE_NAME", profile_name);
     command.env("LLVM_PROFILE_FILE", &profile);
     // Protocol helpers must observe the exact supplied child environment. LLVM's
     // runtime mutates it and writes default.profraw after env_clear; compile only
