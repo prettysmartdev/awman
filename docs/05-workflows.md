@@ -2061,6 +2061,16 @@ When the previous run completed every step there is nothing to resume, so awman 
 
 Runs with nobody at the keyboard (`--headless`, the API server) resume at the step the previous run stopped on, preserving the work already done. A squad task is the exception: each scheduled evaluation is its own run, so it always starts over. None of them can cancel — there is nobody to press Esc.
 
+### Resuming after a full disk
+
+If awman cannot save the workflow state because the disk is full, the run fails
+with a "no space left on device" message and its running step containers are
+stopped. Free space, then run the same `exec workflow` command and resume.
+Resume starts from the last state that was saved, so a step that finished but
+could not be recorded runs again. See
+[When the disk is full](16-daemon.md#when-the-disk-is-full) for what else is
+affected.
+
 ### Workflow file changed
 
 If the workflow file has changed since the state was saved, awman asks before resuming: `awman: workflow file changed since last run; resume anyway? [y/n]` in the CLI, or a **Resume workflow?** dialog in the TUI. Answering no stops the command and leaves the saved state alone. A `--headless` CLI run answers no, and the API answers yes.

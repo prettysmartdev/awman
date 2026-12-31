@@ -232,6 +232,10 @@ pub struct DaemonStatus {
     /// A live scheduler reload failure; absent for healthy or older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_error: Option<String>,
+    /// Why runs cannot be recorded right now, for example a full disk; absent
+    /// for healthy or older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_error: Option<String>,
     /// Where the daemon persists its payload environment (WI 0116 §5a):
     /// `"keychain"`, `"none"`, or `"unavailable(<reason>)"`.
     ///
@@ -1695,12 +1699,18 @@ impl TaskGateway for LocalTaskGateway {
         if let Some(task) = pending {
             status.pending_runs.remove(&task);
             status.cancellations.remove(&task);
-            self.store.finish_run(
+            // It will not run any more, whether or not that can be saved now:
+            // the store keeps the outcome and the scheduler saves it later.
+            if let Err(error) = self.store.settle_run(
+                &crate::data::ids::TaskId::parse(&task).expect("pending task id"),
                 id,
                 crate::data::fs::task_store::RunStatus::Canceled,
-                &Default::default(),
+                Default::default(),
                 crate::data::wire::now(),
-            )?;
+            ) {
+                tracing::warn!(run_id = %id, "squad: failed to record a canceled run: {error}");
+                status.storage_error = Some(error.to_string());
+            }
             return Ok(());
         }
         if let Some(cancel) = status
@@ -1964,6 +1974,7 @@ impl TaskGateway for LocalTaskGateway {
             last_tick: status.last_tick,
             in_flight: status.in_flight,
             config_error: status.config_error.clone(),
+            storage_error: status.storage_error.clone(),
             env_persistence,
             unmet_env,
         })

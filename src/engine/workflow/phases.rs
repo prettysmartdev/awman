@@ -227,8 +227,45 @@ impl WorkflowEngine {
     }
 
     /// The one phase runner behind [`Self::run_phase`] and
-    /// [`Self::run_teardown_cancelled`].
+    /// [`Self::run_teardown_cancelled`]. A phase ended by an error (its state
+    /// cannot be saved) leaves no step shown as running.
     fn run_phase_with<S, F>(
+        &mut self,
+        kind: PhaseKind,
+        steps: &[S],
+        abort_flags: &[bool],
+        on_failure_configs: &[Option<crate::data::workflow_definition::RemediationConfig>],
+        options: PhaseRunOptions,
+        container_for_step: F,
+    ) -> Result<PhaseOutcome, EngineError>
+    where
+        S: PhaseStepSpec,
+        F: FnMut(&PhaseStepRef) -> Result<Box<dyn AgentExec>, EngineError>,
+    {
+        use crate::data::workflow_state::PhaseStepStatus;
+
+        let result = self.drive_phase(
+            kind,
+            steps,
+            abort_flags,
+            on_failure_configs,
+            options,
+            container_for_step,
+        );
+        if let Err(error) = &result {
+            let running = self
+                .state
+                .phase_step_states(kind)
+                .iter()
+                .position(|step| matches!(step.status, PhaseStepStatus::Running));
+            if let Some(index) = running {
+                self.set_phase_step_failed(kind, index, &error.to_string());
+            }
+        }
+        result
+    }
+
+    fn drive_phase<S, F>(
         &mut self,
         kind: PhaseKind,
         steps: &[S],

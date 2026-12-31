@@ -109,7 +109,7 @@ pub enum EngineError {
     #[error(transparent)]
     Data(#[from] DataError),
 
-    #[error("io error at {path}: {source}")]
+    #[error("io error at {path}: {}", crate::data::storage_full::io_text(source))]
     Io {
         path: PathBuf,
         #[source]
@@ -1293,6 +1293,11 @@ impl EngineError {
                 | EngineError::NativePlanRouteUnsupported { .. }
                 | EngineError::AgentModeUnsupported { mode: "plan", .. }
         )
+    }
+
+    /// Whether a full disk caused this.
+    pub fn is_storage_full(&self) -> bool {
+        crate::data::storage_full::is_storage_full(self)
     }
 
     pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {

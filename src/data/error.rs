@@ -72,7 +72,7 @@ pub enum DataError {
         source: serde_json::Error,
     },
 
-    #[error("io error at {path}: {source}")]
+    #[error("io error at {path}: {}", crate::data::storage_full::io_text(source))]
     Io {
         path: PathBuf,
         #[source]
@@ -82,7 +82,7 @@ pub enum DataError {
     #[error("home directory cannot be determined")]
     HomeNotFound,
 
-    #[error("sqlite error: {0}")]
+    #[error("sqlite error: {}", crate::data::storage_full::sqlite_text(.0))]
     Sqlite(#[from] rusqlite::Error),
 
     #[error("workflow step has a missing dependency: step '{step}' depends on '{missing}'")]
