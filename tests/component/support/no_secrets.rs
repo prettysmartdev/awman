@@ -1,7 +1,10 @@
 //! No secret value anywhere on disk: reads every file below a folder as
 //! bytes, so a database, a log and a sidecar are all covered.
 use base64::{engine::general_purpose as b64, Engine as _};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 /// The forms in which `value` could have been written.
 fn forms(value: &str) -> Vec<String> {
@@ -59,7 +62,15 @@ fn scan(root: &Path, needles: &[String]) -> std::io::Result<(usize, Vec<PathBuf>
 /// entry left out: the whole folder is read again until one pass sees every
 /// entry it listed.
 pub fn files_with(root: &Path, values: &[&str]) -> Vec<PathBuf> {
-    let needles: Vec<String> = values.iter().flat_map(|value| forms(value)).collect();
+    // JSON and percent encoding leave many token strings unchanged, and the
+    // two Base64 alphabets can also agree. Search each distinct byte pattern
+    // once while retaining every representation and reading every file.
+    let needles: Vec<String> = values
+        .iter()
+        .flat_map(|value| forms(value))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let what = format!(
         "one pass over {} that sees every entry it listed",
         root.display()
