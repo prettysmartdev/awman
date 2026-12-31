@@ -971,12 +971,12 @@ impl RemotePushGit {
                 .text_guarded(&["config", "--get", key], false, sink, guard)
                 .ok();
             if configured.as_deref().is_none_or(str::is_empty) {
-                let host = crate::engine::host_cli::command(&self.env, "git")
+                let mut probe = crate::engine::host_cli::command(&self.env, "git");
+                probe
                     .args(["config", "--get", key])
                     .current_dir(self.private.path())
-                    .env("GIT_DIR", ".")
-                    .output()
-                    .map_err(io)?;
+                    .env("GIT_DIR", ".");
+                let host = self.plumbing_guard(guard).output(&mut probe)?;
                 let value = String::from_utf8_lossy(&host.stdout).trim().to_string();
                 fallback_used |= value.is_empty();
                 let fallback = if key == "user.name" {

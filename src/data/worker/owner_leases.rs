@@ -16,6 +16,7 @@ use crate::data::{
     error::DataError,
     fs::api_db::SqliteSessionStore,
     ids::{CommandId, LeaseId},
+    push_recovery::with_pushed,
     wire::format_timestamp,
 };
 
@@ -283,10 +284,11 @@ fn end_work(
 ) -> Result<EndedWork, DataError> {
     let now = Utc::now().to_rfc3339();
     let queued = tx
-        .prepare(
+        .prepare(&format!(
             "UPDATE commands SET status = 'cancelled', exit_code = ?2, finished_at = ?3, \
-             result = ?4 WHERE session_id = ?1 AND status IN ('queued', 'pending') RETURNING id",
-        )?
+             result = {} WHERE session_id = ?1 AND status IN ('queued', 'pending') RETURNING id",
+            with_pushed("?4")
+        ))?
         .query_map(
             params![
                 session,

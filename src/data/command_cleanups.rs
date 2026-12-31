@@ -259,15 +259,11 @@ impl CommandCleanupStore {
         })
     }
 
-    /// The runtime confirmed that the command has no container.
-    pub fn confirmed_gone(&self, command: &CommandId) -> Result<(), DataError> {
-        self.store.with_conn(|conn| {
-            conn.execute(
-                "DELETE FROM command_cleanups WHERE command_id = ?1",
-                params![command],
-            )?;
-            Ok(())
-        })
+    /// The runtime confirmed that the command has no container. `false` if its
+    /// session stays held, because the push of its work is still due.
+    pub fn confirmed_gone(&self, command: &CommandId) -> Result<bool, DataError> {
+        self.store
+            .with_conn(|conn| super::push_recovery::release_hold(conn, command))
     }
 
     /// Record where the command's containers are created, before the first one

@@ -34,6 +34,7 @@ struct Publication {
     durable_log: Option<Box<dyn crate::data::fs::api_command_log::EventLog>>,
     failure: Option<String>,
     recovery_required: bool,
+    handed_over: bool,
     reserved: Option<crate::data::automation_store::LifecycleProjection>,
     deferred: Vec<ExecutionEvent>,
     deferred_spool: Option<std::fs::File>,
@@ -77,6 +78,22 @@ impl EventBus {
             Ok(writer) => p.durable_log = Some(writer),
             Err(e) => p.failure = Some(e.to_string()),
         }
+    }
+
+    /// Go on after the events that an earlier owner of this attempt logged.
+    /// Before the first event, like the log writer.
+    pub(crate) fn resume_at(&self, sequence: u64) {
+        let mut p = self.publication.lock().expect("publication lock");
+        assert!(p.next_sequence == 0);
+        p.next_sequence = sequence;
+    }
+
+    /// Whether the end of the command is still to come from its recovery.
+    pub(crate) fn handed_over(&self) -> bool {
+        self.publication
+            .lock()
+            .expect("publication lock")
+            .handed_over
     }
 
     pub fn recovery_required(&self) -> bool {
@@ -193,6 +210,15 @@ impl EventBusSender {
             .lock()
             .expect("publication lock")
             .recovery_required = true;
+    }
+
+    /// The command's recovery publishes its end to the subscribers of this
+    /// bus, with [`Self::recovered_terminal`].
+    pub(crate) fn hand_over(&self) {
+        self.publication
+            .lock()
+            .expect("publication lock")
+            .handed_over = true;
     }
 
     pub fn redaction(&self) -> crate::engine::auth::redaction::RedactionSet {
@@ -327,6 +353,7 @@ impl EventBusSender {
             }
         }
         p.finished = true;
+        p.handed_over = false;
     }
     pub fn try_finish(&self, status: EventPayload) -> Result<(), crate::data::error::DataError> {
         self.finish(status);

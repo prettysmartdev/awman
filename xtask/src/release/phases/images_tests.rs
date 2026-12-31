@@ -293,15 +293,27 @@ fn an_attempt_without_images_seals_resumes_and_publishes_unchanged() {
 
 /// `accept`, `publish` and `verdict` run after a lost builder and fail for
 /// want of its image. The lost builder decides: one automatic rerun.
+fn a_lost_builder_is_rerun_once(kind: &'static str) {
+    let r = Release::new(&format!("release::images::lost_{kind}"));
+    r.dir.with(fail(kind));
+    r.run().unwrap();
+    assert_eq!(count(&r, "rerun "), 1, "{kind}");
+    assert_eq!(count(&r, "dispatch images.yml "), 1, "{kind}");
+}
+
 #[test]
-fn a_lost_image_builder_is_rerun_once_whatever_failed_after_it() {
-    for kind in ["infra", "cancelled", "sbom-attestation"] {
-        let r = Release::new(&format!("release::images::lost_{kind}"));
-        r.dir.with(fail(kind));
-        r.run().unwrap();
-        assert_eq!(count(&r, "rerun "), 1, "{kind}");
-        assert_eq!(count(&r, "dispatch images.yml "), 1, "{kind}");
-    }
+fn an_image_builder_lost_to_infrastructure_is_rerun_once() {
+    a_lost_builder_is_rerun_once("infra");
+}
+
+#[test]
+fn a_cancelled_image_builder_is_rerun_once() {
+    a_lost_builder_is_rerun_once("cancelled");
+}
+
+#[test]
+fn an_image_builder_lost_at_the_sbom_attestation_is_rerun_once() {
+    a_lost_builder_is_rerun_once("sbom-attestation");
 }
 
 #[test]
@@ -356,22 +368,34 @@ fn a_rerun_of_the_failed_image_jobs_is_picked_up_by_the_same_command() {
 
 /// Killed after each record is saved. The attempt number is in place before
 /// the first one, so the sealed evidence never lacks it.
-#[test]
-fn a_kill_between_image_records_keeps_the_finished_ones() {
-    for nth in 1..=3 {
-        let r = Release::new(&format!("release::images::record_killed_{nth}"));
-        r.fault("verify_image_attestation", nth, "crash");
-        assert_eq!(r.run().unwrap_err().code, "killed");
-        let j = json(&r, "state.json");
-        let saved = j["images"].as_object().map_or(0, |i| i.len());
-        assert_eq!(saved, nth as usize - 1);
-        if saved > 0 {
-            assert_eq!(j["images_run"]["run_attempt"], 1);
-        }
-        r.resume().unwrap();
-        let evidence = std::fs::read_to_string(r.state("evidence/release-evidence.json")).unwrap();
-        assert!(!evidence.contains("\"run_attempt\": 0"), "{evidence}");
+fn a_kill_keeps_the_finished_records(nth: u32) {
+    let r = Release::new(&format!("release::images::record_killed_{nth}"));
+    r.fault("verify_image_attestation", nth, "crash");
+    assert_eq!(r.run().unwrap_err().code, "killed");
+    let j = json(&r, "state.json");
+    let saved = j["images"].as_object().map_or(0, |i| i.len());
+    assert_eq!(saved, nth as usize - 1);
+    if saved > 0 {
+        assert_eq!(j["images_run"]["run_attempt"], 1);
     }
+    r.resume().unwrap();
+    let evidence = std::fs::read_to_string(r.state("evidence/release-evidence.json")).unwrap();
+    assert!(!evidence.contains("\"run_attempt\": 0"), "{evidence}");
+}
+
+#[test]
+fn a_kill_after_no_image_record_is_recovered() {
+    a_kill_keeps_the_finished_records(1);
+}
+
+#[test]
+fn a_kill_after_the_first_image_record_keeps_it() {
+    a_kill_keeps_the_finished_records(2);
+}
+
+#[test]
+fn a_kill_after_the_second_image_record_keeps_both() {
+    a_kill_keeps_the_finished_records(3);
 }
 
 /// A pushed digest can take a moment to be readable without a login.
@@ -419,35 +443,44 @@ fn the_tagging_job_is_exercised_on_the_sealed_images_before_the_confirmation() {
 
 /// Nothing irreversible has happened when the dry run fails, and the same
 /// command tries it again.
-#[test]
-fn a_failed_dry_run_stops_before_the_confirmation() {
-    for kind in ["product", "startup"] {
-        let r = Release::new(&format!("release::images::dry_run_{kind}"));
-        r.dir.with(|s| {
-            s.script.images_tag_check.fail.insert(1, kind.into());
-        });
-        let e = r.run().unwrap_err();
-        assert_eq!(e.code, "image-tag-check-failed", "{}", e.message);
-        assert!(!e.remedy.contains("SUPERSEDE"), "{}", e.remedy);
-        assert!(r.dir.load().tags.is_empty());
-        assert_eq!(count(&r, "confirm"), 0);
-        r.resume().unwrap();
-        assert_eq!((count(&r, DRY_RUN), count(&r, TAG_RUN)), (2, 1));
-    }
+fn a_dry_run_failure_stops_before_the_confirmation(kind: &str) {
+    let r = Release::new(&format!("release::images::dry_run_{kind}"));
+    r.dir.with(|s| {
+        s.script.images_tag_check.fail.insert(1, kind.into());
+    });
+    let e = r.run().unwrap_err();
+    assert_eq!(e.code, "image-tag-check-failed", "{}", e.message);
+    assert!(!e.remedy.contains("SUPERSEDE"), "{}", e.remedy);
+    assert!(r.dir.load().tags.is_empty());
+    assert_eq!(count(&r, "confirm"), 0);
+    r.resume().unwrap();
+    assert_eq!((count(&r, DRY_RUN), count(&r, TAG_RUN)), (2, 1));
 }
 
 #[test]
-fn a_dry_run_that_github_refuses_or_the_driver_loses_is_recovered() {
-    let op = "dispatch:images-tag.yml:dry-run";
+fn a_failed_dry_run_stops_before_the_confirmation() {
+    a_dry_run_failure_stops_before_the_confirmation("product");
+}
+
+#[test]
+fn a_dry_run_that_never_starts_stops_before_the_confirmation() {
+    a_dry_run_failure_stops_before_the_confirmation("startup");
+}
+
+#[test]
+fn a_dry_run_that_github_refuses_is_recovered() {
     let r = Release::new("release::images::dry_run_refused");
     r.dir
         .with(|s| s.script.reject_dispatch = Some("images-tag.yml:dry-run".into()));
     assert_eq!(r.run().unwrap_err().code, "image-tag-check-failed");
     r.dir.with(|s| s.script.reject_dispatch = None);
     r.resume().unwrap();
+}
 
+#[test]
+fn a_dry_run_dispatched_by_a_killed_driver_is_recovered() {
     let r = Release::new("release::images::dry_run_killed");
-    r.fault(op, 1, "crash-after-commit");
+    r.fault("dispatch:images-tag.yml:dry-run", 1, "crash-after-commit");
     assert_eq!(r.run().unwrap_err().code, "killed");
     r.resume().unwrap();
     assert_eq!(count(&r, DRY_RUN), 1);
@@ -470,64 +503,74 @@ fn images_are_tagged_after_the_release_branch_is_deleted() {
 
 /// Each way the tagging run can go missing after the Git tag: the release
 /// stays a draft, and the same command finishes it.
+fn a_missing_tagging_run_is_recovered(code: &str, setup: Setup, repair: Change) {
+    let r = Release::new(&format!("release::images::tag_{code}"));
+    setup(&r);
+    let e = r.run().unwrap_err();
+    assert_eq!(e.code, code, "{}", e.message);
+    assert!(!e.remedy.contains("SUPERSEDE"), "{}", e.remedy);
+    let s = r.dir.load();
+    assert!(s.tags.contains_key(VERSION) && s.releases[0].draft);
+    r.dir.with(repair);
+    r.resume().unwrap();
+    assert_eq!(count(&r, TAG_RUN), 1, "{code}");
+}
+
 #[test]
-fn a_tagging_run_that_never_shows_never_ends_or_is_refused_is_recovered() {
-    let setups: [(&str, Setup, Change); 3] = [
-        (
-            "dispatch-uncertain",
-            |r| r.fault("dispatch:images-tag.yml", 1, "error"),
-            |_| {},
-        ),
-        (
-            "timeout",
-            |r| r.dir.with(|s| s.script.images_tag.run_s = 2400),
-            |_| {},
-        ),
-        (
-            "image-tag-failed",
-            |r| {
-                r.dir
-                    .with(|s| s.script.reject_dispatch = Some("images-tag.yml".into()))
-            },
-            |s| s.script.reject_dispatch = None,
-        ),
-    ];
-    for (code, setup, repair) in setups {
-        let r = Release::new(&format!("release::images::tag_{code}"));
-        setup(&r);
-        let e = r.run().unwrap_err();
-        assert_eq!(e.code, code, "{}", e.message);
-        assert!(!e.remedy.contains("SUPERSEDE"), "{}", e.remedy);
-        let s = r.dir.load();
-        assert!(s.tags.contains_key(VERSION) && s.releases[0].draft);
-        r.dir.with(repair);
-        r.resume().unwrap();
-        assert_eq!(count(&r, TAG_RUN), 1, "{code}");
-    }
+fn a_tagging_run_that_never_shows_is_recovered() {
+    a_missing_tagging_run_is_recovered(
+        "dispatch-uncertain",
+        |r| r.fault("dispatch:images-tag.yml", 1, "error"),
+        |_| {},
+    );
+}
+
+#[test]
+fn a_tagging_run_that_never_ends_is_recovered() {
+    a_missing_tagging_run_is_recovered(
+        "timeout",
+        |r| r.dir.with(|s| s.script.images_tag.run_s = 2400),
+        |_| {},
+    );
+}
+
+#[test]
+fn a_refused_tagging_run_is_recovered() {
+    a_missing_tagging_run_is_recovered(
+        "image-tag-failed",
+        |r| {
+            r.dir
+                .with(|s| s.script.reject_dispatch = Some("images-tag.yml".into()))
+        },
+        |s| s.script.reject_dispatch = None,
+    );
 }
 
 /// The guard of the tag phase also holds between the Git tag and the image
 /// tags: nothing more is written.
+fn a_change_stops_the_remaining_image_tags(code: &str, change: Change) {
+    let r = Release::new(&format!("release::images::guard_{code}"));
+    r.dir.with(|s| {
+        s.script.images_tag.fail.insert(1, "partial".into());
+    });
+    assert_eq!(r.run().unwrap_err().code, "image-tag-failed");
+    r.dir.with(change);
+    let e = r.resume().unwrap_err();
+    assert_eq!(e.code, code, "{}", e.message);
+    assert_eq!((count(&r, TAG_RUN), count(&r, "tag-image ")), (1, 1));
+    assert!(r.dir.load().releases[0].draft);
+}
+
 #[test]
-fn expired_evidence_or_a_new_policy_stops_the_remaining_image_tags() {
-    let changes: [(&str, Change); 2] = [
-        ("evidence-expired", |s| {
-            s.clock += chrono::Duration::days(15)
-        }),
-        ("policy-changed", move_policy),
-    ];
-    for (code, change) in changes {
-        let r = Release::new(&format!("release::images::guard_{code}"));
-        r.dir.with(|s| {
-            s.script.images_tag.fail.insert(1, "partial".into());
-        });
-        assert_eq!(r.run().unwrap_err().code, "image-tag-failed");
-        r.dir.with(change);
-        let e = r.resume().unwrap_err();
-        assert_eq!(e.code, code, "{}", e.message);
-        assert_eq!((count(&r, TAG_RUN), count(&r, "tag-image ")), (1, 1));
-        assert!(r.dir.load().releases[0].draft);
-    }
+fn expired_evidence_stops_the_remaining_image_tags() {
+    a_change_stops_the_remaining_image_tags("evidence-expired", |s| {
+        s.clock += chrono::Duration::days(15)
+    });
+}
+
+#[test]
+fn a_new_policy_stops_the_remaining_image_tags() {
+    a_change_stops_the_remaining_image_tags("policy-changed", move_policy);
 }
 
 /// Published long ago, then one package turns private: that is all there is
@@ -555,7 +598,7 @@ fn a_published_release_never_reports_an_unpublished_draft() {
 /// An unreachable attestation service is retried, and says nothing about the
 /// image; a missing attestation does.
 #[test]
-fn verification_tells_an_unreachable_attestation_from_a_missing_one() {
+fn an_unreachable_attestation_service_is_retried() {
     let r = Release::new("release::images::attestation_unreachable");
     // One read per image in collect; the fourth is the first after publishing.
     for nth in 4..7 {
@@ -564,7 +607,10 @@ fn verification_tells_an_unreachable_attestation_from_a_missing_one() {
     let e = r.run().unwrap_err();
     assert_eq!(e.code, "verify-unavailable", "{}", e.message);
     r.resume().unwrap();
+}
 
+#[test]
+fn a_missing_attestation_is_a_mismatch_of_the_image() {
     let r = Release::new("release::images::attestation_missing");
     r.fault("checkpoint:verify", 1, "error");
     r.run().unwrap_err();

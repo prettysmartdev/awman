@@ -764,7 +764,7 @@ fn ref_spelling_problem(name: &str) -> Option<String> {
     basic_ref_problem(name)
 }
 
-fn branch_name_problem(name: &str) -> Option<String> {
+pub(crate) fn branch_name_problem(name: &str) -> Option<String> {
     if let Some(problem) = basic_ref_problem(name) {
         return Some(problem);
     }

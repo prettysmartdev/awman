@@ -1,5 +1,6 @@
 //! Keeps stopping the containers of commands with a cleanup row until the
-//! runtime confirms that they are gone, then runs what waited for that.
+//! runtime confirms that they are gone, then runs what waited for that: the
+//! push of a command that had ended, and the teardown of a cancelled one.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,7 +13,8 @@ use crate::command::{
     automation::ExecutionController,
     commands::{
         api_server::{
-            cancel::TokenRegistry, owned_runtime::CommandContainers, ApiSessionLifecycle,
+            cancel::TokenRegistry, owned_runtime::CommandContainers, queue_worker::CloneAccess,
+            ApiSessionLifecycle,
         },
         launch_policy::profile_recovery::{ProfileRecovery, ProfileRecoveryOutcome},
     },
@@ -52,15 +54,28 @@ const LIST_AGAIN_AFTER: Duration = Duration::from_secs(1);
 const KILL_BUDGET: Duration = Duration::from_secs(20);
 /// What a start waits for the cleanups, whatever the runtime does.
 const START_WAIT: Duration = Duration::from_secs(2);
+/// How long the push of an ended command waits until nothing else can write
+/// to its clone. Then it has failed.
+const PUSH_WAIT: Duration = Duration::from_secs(120);
 
-/// Runs the teardown that a cancelled workflow still owes.
+/// Finishes what a command left when awman stopped.
 #[async_trait::async_trait]
-pub trait CancelledTeardown: Send + Sync {
-    /// Does nothing for a command that owes none. Only called once the
+pub trait UnfinishedWork: Send + Sync {
+    /// Run the teardown that a cancelled workflow still owes. Does nothing
+    /// for a command that owes none. Only called once the
     /// command's containers are confirmed gone. [`CommandError::LeaseLost`]
     /// if the session got another owner meanwhile: then the teardown was
     /// stopped and is not owed any more, but it may have left a container.
-    async fn finish(&self, command: &CommandId) -> Result<(), CommandError>;
+    async fn finish_teardown(&self, command: &CommandId) -> Result<(), CommandError>;
+
+    /// Push the work of a command that had ended, and end it. `true` for a
+    /// command that owes no push (any more). `false` if that has to wait for
+    /// [`CloneAccess::Confirmed`]. After an error the push is still owed.
+    async fn finish_push(
+        &self,
+        command: &CommandId,
+        access: CloneAccess,
+    ) -> Result<bool, CommandError>;
 }
 
 /// Knows which commands something still runs, in this process or another.
@@ -138,6 +153,7 @@ struct Progress {
     /// Doubles with every failed try.
     wait: Option<Duration>,
     tried: bool,
+    first_tried: Option<Instant>,
     /// When a try first left no container.
     gone_since: Option<Instant>,
     /// One listing without a container is not enough.
@@ -166,7 +182,7 @@ pub struct CleanupParts {
     pub runtime: Arc<dyn AgentRuntimeEngine>,
     pub paths: ApiPaths,
     pub cancels: Arc<TokenRegistry>,
-    pub teardown: Arc<dyn CancelledTeardown>,
+    pub unfinished: Arc<dyn UnfinishedWork>,
     /// Publishes or refuses the history of a lost run, and frees its profile.
     pub profiles: ProfileRecovery,
     pub git: Arc<GitEngine>,
@@ -249,7 +265,14 @@ impl ContainerCleanups {
         }
         let id = &row.command_id;
         let _trying = Trying(&self, id);
-        let first = !self.update(id, |p| std::mem::replace(&mut p.tried, true));
+        let first = !self.update(id, |p| {
+            p.first_tried.get_or_insert_with(Instant::now);
+            std::mem::replace(&mut p.tried, true)
+        });
+        // One that can't be pushed anyway does not wait for the runtime.
+        if let Err(error) = self.finish_push(id, CloneAccess::Unknown).await {
+            tracing::warn!(command_id = %id, %error, "The push of an ended command is not resolved yet");
+        }
         // The agent of a run that awman gave up itself had its grace.
         let graceful = first && row.reason == CleanupReason::Restart && row.attempts == 0;
         let tried = self
@@ -275,7 +298,10 @@ impl ContainerCleanups {
                 p.not_before = Some(now + TICK);
                 false
             }),
-            Tried::NotConfirmed(error) => return self.not_confirmed(id, &error),
+            Tried::NotConfirmed(error) => {
+                self.give_up_push(id).await;
+                return self.not_confirmed(id, &error);
+            }
         };
         if let Err(error) = self.rows.stopped(id) {
             tracing::error!(command_id = %id, %error, "Failed to record a cleanup");
@@ -286,9 +312,28 @@ impl ContainerCleanups {
         }
     }
 
+    async fn finish_push(&self, id: &CommandId, access: CloneAccess) -> Result<bool, CommandError> {
+        self.parts.unfinished.finish_push(id, access).await
+    }
+
+    /// After [`PUSH_WAIT`], end a command that waits for its push. Its
+    /// session stays held until its containers are gone.
+    async fn give_up_push(&self, id: &CommandId) {
+        let waited = self.update(id, |p| p.first_tried.map(|at| at.elapsed()));
+        if waited.is_some_and(|waited| waited >= PUSH_WAIT) {
+            if let Err(error) = self.finish_push(id, CloneAccess::Unavailable).await {
+                tracing::warn!(command_id = %id, %error, "The push of an ended command is not resolved yet");
+            }
+        }
+    }
+
     /// The session stays held, and the row is tried again later.
     fn not_confirmed(&self, id: &CommandId, error: &str) {
         tracing::warn!(command_id = %id, %error, "A command's containers are not confirmed gone");
+        self.try_later(id, error);
+    }
+
+    fn try_later(&self, id: &CommandId, error: &str) {
         self.update(id, |p| {
             let wait = p.wait.map_or(FIRST_WAIT, |w| (w * 2).min(LONGEST_WAIT));
             p.gone_since = None;
@@ -347,9 +392,19 @@ impl ContainerCleanups {
     async fn finish(&self, row: &CommandCleanup) {
         let id = &row.command_id;
         if let Err(error) = self.executions_gone(row).await {
+            self.give_up_push(id).await;
             return self.not_confirmed(id, &error);
         }
-        match self.parts.teardown.finish(id).await {
+        match self.finish_push(id, CloneAccess::Confirmed).await {
+            Ok(true) => {}
+            // The worker that ran the command has not let go of it yet.
+            Ok(false) => return,
+            Err(error) => {
+                tracing::warn!(command_id = %id, %error, "The push of an ended command is not resolved yet");
+                return self.try_later(id, &error.to_string());
+            }
+        }
+        match self.parts.unfinished.finish_teardown(id).await {
             Ok(()) => {}
             // The next try ends what the stopped teardown left.
             Err(error @ (CommandError::LeaseLost | CommandError::LeaseRequired)) => {
@@ -366,9 +421,14 @@ impl ContainerCleanups {
                 }
             }
         }
-        if let Err(error) = self.rows.confirmed_gone(id) {
-            tracing::error!(command_id = %id, %error, "Failed to record a cleanup");
-            return;
+        match self.rows.confirmed_gone(id) {
+            Ok(true) => {}
+            // A push became due meanwhile.
+            Ok(false) => return,
+            Err(error) => {
+                tracing::error!(command_id = %id, %error, "Failed to record a cleanup");
+                return;
+            }
         }
         tracing::info!(command_id = %id, "A command's containers are confirmed gone");
         if let Err(error) = self

@@ -143,14 +143,17 @@ fn a_release_goes_out_without_the_named_failed_image_and_says_so_everywhere() {
     assert_eq!(count(&r, "dispatch images"), 2);
 }
 
-/// An installer that awman's own checks refuse, and one that hangs or whose
-/// builder is lost twice, count as failed too.
+/// An installer that awman's own checks refuse counts as failed too. So does
+/// one that hangs or whose builder is lost twice (the next two tests).
 #[test]
-fn a_refused_or_twice_lost_build_can_be_left_out() {
+fn a_refused_build_can_be_left_out() {
     let r = failed("release::late::refused", "accept");
     assert_eq!(r.run().unwrap_err().code, "image-build-failed");
     without(&r, &[CODEX]).unwrap();
+}
 
+#[test]
+fn a_twice_lost_build_can_be_left_out() {
     let r = failed("release::late::lost", "infra");
     r.dir.with(|s| {
         s.script.images.fail.insert(2, "infra".into());
@@ -164,7 +167,10 @@ fn a_refused_or_twice_lost_build_can_be_left_out() {
     );
     without(&r, &[CODEX]).unwrap();
     assert_eq!(count(&r, "rerun "), 1);
+}
 
+#[test]
+fn a_hung_build_can_be_left_out() {
     let r = failed("release::late::hung", "timed_out");
     assert_eq!(r.run().unwrap_err().code, "build-infrastructure");
     without(&r, &[CODEX]).unwrap();
@@ -203,27 +209,37 @@ fn an_image_that_only_could_not_be_pushed_is_not_left_out() {
 }
 
 #[test]
-fn a_choice_before_the_image_run_failed_is_refused() {
-    // A new attempt.
+fn a_choice_in_a_new_attempt_is_refused() {
     let r = failed("release::late::new", "product");
     assert_eq!(
         without(&r, &[CODEX]).unwrap_err().code,
         "without-images-refused"
     );
     assert_eq!(count(&r, "dispatch ") + count(&r, "claim "), 0);
-    // A run that has not started, and one that has not finished.
-    for (id, at, why) in [
-        ("early", "checkpoint:dispatch", "has not started"),
-        ("running", "checkpoint:collect", "has not finished"),
-    ] {
-        let r = failed(&format!("release::late::{id}"), "product");
-        r.dir.with(|s| s.script.images.run_s = 3000);
-        r.fault(at, 1, "error");
-        assert_eq!(r.run().unwrap_err().code, "network");
-        let e = without(&r, &[CODEX]).unwrap_err();
-        assert!(e.message.contains(why), "{}", e.message);
-    }
-    // After the seal, and for an image that passed.
+}
+
+fn a_choice_during_the_image_run_is_refused(id: &str, at: &str, why: &str) {
+    let r = failed(&format!("release::late::{id}"), "product");
+    r.dir.with(|s| s.script.images.run_s = 3000);
+    r.fault(at, 1, "error");
+    assert_eq!(r.run().unwrap_err().code, "network");
+    let e = without(&r, &[CODEX]).unwrap_err();
+    assert!(e.message.contains(why), "{}", e.message);
+}
+
+#[test]
+fn a_choice_before_the_image_run_started_is_refused() {
+    a_choice_during_the_image_run_is_refused("early", "checkpoint:dispatch", "has not started");
+}
+
+#[test]
+fn a_choice_before_the_image_run_finished_is_refused() {
+    a_choice_during_the_image_run_is_refused("running", "checkpoint:collect", "has not finished");
+}
+
+/// After the seal, and for an image that passed.
+#[test]
+fn a_choice_after_the_seal_is_refused() {
     let r = Release::new("release::late::sealed");
     r.fault("checkpoint:confirm", 1, "error");
     r.run().unwrap_err();
@@ -251,23 +267,33 @@ fn a_superseding_attempt_does_not_inherit_the_choice() {
     assert!(j.get("images_left_out").is_none());
 }
 
-/// Killed around the recording of the choice, and with the journal lost after
-/// the seal: the same release comes out.
-#[test]
-fn the_recorded_choice_survives_a_kill_and_a_lost_journal() {
-    for effect in ["crash", "crash-after-commit"] {
-        let r = stopped(&format!("release::late::kill_{effect}"));
-        // The next claim write is the one that records the choice.
-        fault_next(&r, "write_claim", effect);
-        assert_eq!(without(&r, &[CODEX]).unwrap_err().code, "killed");
-        // Recorded: the option is not needed again.
-        r.resume().unwrap();
-        assert_eq!(
-            json(&r, "evidence/receipt.json")["images_left_out"][0]["name"],
-            CODEX
-        );
-    }
+/// Killed around the recording of the choice: the same release comes out.
+fn choice_survives_a_kill(effect: &str) {
+    let r = stopped(&format!("release::late::kill_{effect}"));
+    // The next claim write is the one that records the choice.
+    fault_next(&r, "write_claim", effect);
+    assert_eq!(without(&r, &[CODEX]).unwrap_err().code, "killed");
+    // Recorded: the option is not needed again.
+    r.resume().unwrap();
+    assert_eq!(
+        json(&r, "evidence/receipt.json")["images_left_out"][0]["name"],
+        CODEX
+    );
+}
 
+#[test]
+fn the_choice_survives_a_kill_before_it_is_recorded() {
+    choice_survives_a_kill("crash");
+}
+
+#[test]
+fn the_choice_survives_a_kill_after_it_is_recorded() {
+    choice_survives_a_kill("crash-after-commit");
+}
+
+/// The journal lost after the seal: the same release comes out.
+#[test]
+fn the_recorded_choice_survives_a_lost_journal() {
     let r = stopped("release::late::journal_lost");
     r.fault("checkpoint:confirm", 1, "error");
     assert_eq!(without(&r, &[CODEX]).unwrap_err().code, "network");

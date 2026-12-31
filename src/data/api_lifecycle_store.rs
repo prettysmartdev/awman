@@ -17,6 +17,7 @@ use crate::data::command_status::{
 use crate::data::error::DataError;
 use crate::data::fs::api_db::SqliteSessionStore;
 use crate::data::ids::{CommandId, WorkerSessionId};
+use crate::data::push_recovery::with_pushed;
 
 /// A `/v1/worker/runs` command and the session created for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,8 +147,11 @@ impl CommandLifecycleStore {
         let result = cancelled_result_json(None, CancelReason::Requested);
         self.store.with_conn(|conn| {
             let changed = conn.execute(
-                "UPDATE commands SET status = 'cancelled', exit_code = ?1, finished_at = ?2, result = ?3
-                 WHERE id = ?4 AND status IN ('queued', 'pending')",
+                &format!(
+                    "UPDATE commands SET status = 'cancelled', exit_code = ?1, finished_at = ?2, result = {}
+                     WHERE id = ?4 AND status IN ('queued', 'pending')",
+                    with_pushed("?3")
+                ),
                 params![CANCELLED_EXIT_CODE, finished_at, result, command_id],
             )?;
             Ok(changed > 0)
@@ -166,9 +170,12 @@ impl CommandLifecycleStore {
         let result = cancelled_result_json(Some(&request.requested_at), request.reason);
         self.store.with_conn(|conn| {
             let changed = conn.execute(
-                "UPDATE commands SET status = 'cancelled', exit_code = ?1, finished_at = ?2, result = ?3
-                 WHERE id = ?4 AND status = 'running'
-                   AND NOT EXISTS (SELECT 1 FROM agent_executions WHERE command_id = commands.id AND (launch_phase != 'ended' OR pending_events_json IS NOT NULL))",
+                &format!(
+                    "UPDATE commands SET status = 'cancelled', exit_code = ?1, finished_at = ?2, result = {}
+                     WHERE id = ?4 AND status = 'running'
+                       AND NOT EXISTS (SELECT 1 FROM agent_executions WHERE command_id = commands.id AND (launch_phase != 'ended' OR pending_events_json IS NOT NULL))",
+                    with_pushed("?3")
+                ),
                 params![CANCELLED_EXIT_CODE, finished_at, result, command_id],
             )?;
             Ok(changed > 0)
@@ -211,14 +218,15 @@ impl CommandLifecycleStore {
     /// `cancelled` (exit 130, result error "cancelled"). Returns their ids.
     pub fn cancel_marked_queued(&self, finished_at: &str) -> Result<Vec<CommandId>, DataError> {
         self.store.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "UPDATE commands SET status = 'cancelled', exit_code = ?1, finished_at = ?2,
-                        result = json_set(?3, '$.cancelled_at', (SELECT requested_at FROM
+                        result = json_set({}, '$.cancelled_at', (SELECT requested_at FROM
                             command_cancellations k WHERE k.command_id = commands.id))
                  WHERE status IN ('queued', 'pending')
                    AND id IN (SELECT command_id FROM command_cancellations)
                  RETURNING id",
-            )?;
+                with_pushed("?3")
+            ))?;
             let ids = stmt
                 .query_map(
                     params![
@@ -244,8 +252,11 @@ impl CommandLifecycleStore {
     ) -> Result<bool, DataError> {
         self.store.with_conn(|conn| {
             let changed = conn.execute(
-                "UPDATE commands SET status = 'error', exit_code = 1, finished_at = ?1, result = ?2
-                 WHERE id = ?3 AND status IN ('queued', 'pending')",
+                &format!(
+                    "UPDATE commands SET status = 'error', exit_code = 1, finished_at = ?1, result = {}
+                     WHERE id = ?3 AND status IN ('queued', 'pending')",
+                    with_pushed("?2")
+                ),
                 params![finished_at, result_json, command_id],
             )?;
             Ok(changed > 0)

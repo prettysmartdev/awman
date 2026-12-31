@@ -1,5 +1,7 @@
 //! Queue worker — claims commands from the SQLite queue and executes them.
 
+mod recovered_push;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,11 +26,12 @@ use crate::data::execution_event::{
 };
 use crate::data::fs::api_command_log::{CommandLogWriter, CommandStateWriter, ResultContributions};
 use crate::data::fs::api_db::{
-    failure_codes, CommandFailure, CommandRecord, CommandResult, FailedStepPhase,
+    failure_codes, CommandFailure, CommandRecord, CommandResult, FailedStepPhase, SessionRecord,
     SqliteSessionStore,
 };
 use crate::data::fs::api_paths::ApiPaths;
 use crate::data::ids::CommandId;
+use crate::data::push_recovery::SavedPushBaseline;
 use crate::data::session_manager::SessionManager;
 use crate::engine::agent_runtime::StopRequest;
 use crate::engine::lease::LeaseFence;
@@ -41,6 +44,8 @@ const COMPLETION_WRITE_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// one try to end its containers may take then.
 const LEASE_END_POLL: Duration = Duration::from_millis(100);
 const LEASE_END_KILL_BUDGET: Duration = Duration::from_secs(2);
+
+pub(crate) use recovered_push::CloneAccess;
 
 pub(crate) async fn wait_for_output_drains(event_bus: &EventBus, command_id: &str) {
     if !event_bus.wait_output_drained(OUTPUT_DRAIN_TIMEOUT).await {
@@ -112,6 +117,51 @@ fn failure(
         step,
         details: None,
     }
+}
+
+/// Add what became of the push. A failed one fails the command, whatever its
+/// execution did.
+fn apply_push(result: &mut CommandResult, push: &Result<PushBackOutcome, PushBackError>) {
+    match push {
+        Ok(PushBackOutcome::NotConfigured) => {}
+        Ok(PushBackOutcome::NothingToPush) => result.pushed = Some(None),
+        Ok(PushBackOutcome::Pushed(pushed)) => result.pushed = Some(Some(pushed.clone())),
+        Err(error) => {
+            result.outcome = Some(CommandStatusKind::Error);
+            result.exit_code = Some(1);
+            result.error = Some(error.message.clone());
+            result.error_status = Some(500);
+            result.stage = Some(error.stage.into());
+            result.failure = Some(failure(
+                error.stage,
+                error.code(),
+                error.message.clone(),
+                None,
+            ));
+            result.pushed = Some(None);
+        }
+    }
+}
+
+/// Whether awman pushes after a success of this subcommand.
+fn is_published(subcommand: &str) -> bool {
+    let path: Vec<&str> = subcommand.split_whitespace().collect();
+    matches!(
+        crate::command::dispatch::catalogue::CommandCatalogue::get()
+            .canonical_path(&path)
+            .as_slice(),
+        ["exec", "prompt" | "workflow"]
+    )
+}
+
+/// Whether awman pushes the work of the session's commands.
+pub(crate) fn session_pushes(
+    store: &SqliteSessionStore,
+    session_id: &str,
+) -> Result<bool, crate::data::error::DataError> {
+    Ok(store
+        .get_session(session_id)?
+        .is_some_and(|session| session.pushes()))
 }
 
 /// Preserve the legacy explicit setup_error:null through the foundation
@@ -322,27 +372,36 @@ impl QueuedCommandResult {
         if !failed.is_empty() {
             json.failed_steps = Some(contributions.failed_steps);
         }
-        match push {
-            Ok(PushBackOutcome::NotConfigured) => {}
-            Ok(PushBackOutcome::NothingToPush) => json.pushed = Some(None),
-            Ok(PushBackOutcome::Pushed(pushed)) => json.pushed = Some(Some(pushed.clone())),
+        apply_push(&mut json, push);
+        Self::from_result(json)
+    }
+
+    /// With an explicit `pushed: null` if the session pushes and nothing is
+    /// said about it.
+    fn with_pushed(self, store: &SqliteSessionStore, session_id: &str) -> Self {
+        match session_pushes(store, session_id) {
+            Ok(true) => self.map_result(|result| {
+                result.pushed.get_or_insert(None);
+            }),
+            Ok(false) => self,
             Err(error) => {
-                outcome = CommandStatusKind::Error;
-                json.outcome = Some(outcome);
-                json.exit_code = Some(1);
-                json.error = Some(error.message.clone());
-                json.error_status = Some(500);
-                json.stage = Some(error.stage.into());
-                json.failure = Some(failure(
-                    error.stage,
-                    error.code(),
-                    error.message.clone(),
-                    None,
-                ));
-                json.pushed = Some(None);
+                tracing::warn!(%error, session_id, "Failed to read whether a session pushes");
+                self
             }
         }
-        Self::from_result(json)
+    }
+
+    /// The result, if the push that this command owed is decided in it.
+    fn with_known_push(&self) -> Option<CommandResult> {
+        let result = read_command_result(&self.result_json)?;
+        let failed = result.stage.as_deref().is_some_and(|stage| {
+            use crate::data::fs::api_db::failure_stages::{GIT_AUTH, PUSH};
+            [PUSH, GIT_AUTH].contains(&stage)
+        });
+        let known = self.status == CommandStatus::Done
+            || failed
+            || result.pushed.as_ref().is_some_and(Option::is_some);
+        known.then_some(result)
     }
 
     fn from_result(result: CommandResult) -> Self {
@@ -446,6 +505,23 @@ impl QueuedCommandResult {
         command: &CommandRecord,
         sender: &super::event_bus::EventBusSender,
     ) {
+        let this = Self {
+            exit_code: self.exit_code,
+            status: self.status,
+            result_json: self.result_json.clone(),
+        };
+        this.with_pushed(store, &command.session_id)
+            .seal_and_publish(store, paths, command, sender)
+            .await;
+    }
+
+    async fn seal_and_publish(
+        &self,
+        store: &SqliteSessionStore,
+        paths: &ApiPaths,
+        command: &CommandRecord,
+        sender: &super::event_bus::EventBusSender,
+    ) {
         // The one point that decides between this result and the end of the
         // command's lease: whichever is recorded first stands.
         let id = CommandId::parse(&command.id).expect("persisted command id");
@@ -527,10 +603,20 @@ impl QueuedCommandResult {
                             &error.to_string(),
                         )?;
                     }
-                    recover_automation_executions(store, paths)?;
+                    // Other commands may still run here, so only this one.
+                    let scope = RecoveryScope {
+                        only: Some(&id),
+                        damaged: &[],
+                        known_push: self.with_known_push(),
+                    };
+                    recover_automation_executions(store, paths, &scope)?;
                     Ok(())
                 })();
                 match recovered {
+                    Ok(()) if store.is_push_deferred(&id).unwrap_or(false) => {
+                        sender.hand_over();
+                        tracing::warn!(command_id = %command.id, "The command's push is finished by its recovery");
+                    }
                     Ok(())
                         if store
                             .get_command(&command.id)
@@ -624,13 +710,21 @@ impl QueuedCommandResult {
 /// result) is finalized from that durable execution: its frozen assurance,
 /// its recorded primary failure (cancellation included) and the last turn's
 /// confirmed answer. Returns the finalized command IDs.
+///
+/// A success of a session that pushes is not finalized here: whether its work
+/// was pushed is not known. The command stays `running`, and
+/// [`QueueWorker::finish_recovered_push`] ends it.
 pub(crate) fn recover_automation_executions(
     store: &SqliteSessionStore,
     paths: &ApiPaths,
+    scope: &RecoveryScope<'_>,
 ) -> Result<Vec<String>, crate::data::error::DataError> {
     let automation = crate::data::automation_store::AutomationStore::from_store(store);
     for execution in automation.list_recoverable()? {
-        if execution.pending_events.is_none() || automation.lease_held(&execution.execution_id)? {
+        if execution.pending_events.is_none()
+            || scope.only.is_some_and(|id| id != &execution.command_id)
+            || automation.lease_held(&execution.execution_id)?
+        {
             continue;
         }
         let _authority = automation.acquire_lease(&execution.execution_id)?;
@@ -643,11 +737,15 @@ pub(crate) fn recover_automation_executions(
             &execution.command_id,
         )?;
     }
-    let commands = crate::command::automation::ExecutionController::recover(&automation)
-        .map_err(crate::data::error::DataError::Other)?;
+    use crate::command::automation::ExecutionController;
+    let commands = match scope.only {
+        Some(id) => ExecutionController::recover_command(&automation, id),
+        None => ExecutionController::recover(&automation),
+    }
+    .map_err(crate::data::error::DataError::Other)?;
     let mut finalized = Vec::new();
     for id in commands {
-        let recovered = finalize_automation_command(store, paths, &automation, &id);
+        let recovered = finalize_automation_command(store, paths, &automation, &id, scope);
         match unless_database(recovered, &id)? {
             Some(Finalized::Now) => finalized.push(id.as_str().to_owned()),
             Some(Finalized::WriteLost) => {
@@ -655,10 +753,21 @@ pub(crate) fn recover_automation_executions(
                     "recovered automation command finalization lost its compare-and-swap".into(),
                 ))
             }
-            Some(Finalized::NotDue) | None => {}
+            Some(Finalized::NotDue | Finalized::Deferred) | None => {}
         }
     }
     Ok(finalized)
+}
+
+/// What [`recover_automation_executions`] looks at, and what is known of it.
+#[derive(Default)]
+pub(crate) struct RecoveryScope<'a> {
+    /// `None`: every command without an owner.
+    pub only: Option<&'a CommandId>,
+    /// Commands whose recorded completion was of no use.
+    pub damaged: &'a [CommandId],
+    /// The result of a command whose push is decided already.
+    pub known_push: Option<CommandResult>,
 }
 
 /// `None` for a failure that concerns only this command: it is logged, and the
@@ -684,6 +793,38 @@ enum Finalized {
     NotDue,
     /// The database did not take the write, though nobody else owns the row.
     WriteLost,
+    /// It stays `running` until its push is resolved.
+    Deferred,
+}
+
+/// The end of a command, derived from the records of its execution.
+struct RecoveredEnd {
+    command: CommandRecord,
+    session: Option<SessionRecord>,
+    status: CommandStatus,
+    result: CommandResult,
+    /// It succeeded, and its session pushes the work of such a command.
+    owes_push: bool,
+}
+
+impl RecoveredEnd {
+    fn apply_push(&mut self, push: &Result<PushBackOutcome, PushBackError>) {
+        apply_push(&mut self.result, push);
+        if push.is_err() {
+            self.status = CommandStatus::Error;
+        }
+        self.owes_push = false;
+    }
+
+    fn completion(&self) -> CommandCompletion {
+        CommandCompletion {
+            attempt: self.command.attempt,
+            status: self.status,
+            exit_code: self.result.exit_code.unwrap_or(0),
+            result_json: serde_json::to_string(&self.result).expect("typed command result"),
+            finished_at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
 }
 
 fn finalize_automation_command(
@@ -691,15 +832,74 @@ fn finalize_automation_command(
     paths: &ApiPaths,
     automation: &crate::data::automation_store::AutomationStore,
     id: &CommandId,
+    scope: &RecoveryScope<'_>,
 ) -> Result<Finalized, crate::data::error::DataError> {
-    use crate::data::command_status::{CommandCompletion, CommandStatus};
-    let Some(command) = store.get_command(id.as_str())? else {
-        tracing::error!(command_id = %id, "An execution names a command that is not stored; it is skipped");
+    if store.is_push_deferred(id)? {
+        return Ok(Finalized::Deferred);
+    }
+    let damaged = scope.damaged.contains(id);
+    let Some(mut end) = recovered_end(store, paths, automation, id, damaged, None)? else {
         return Ok(Finalized::NotDue);
     };
-    if command.status != CommandStatus::Running {
-        return Ok(Finalized::NotDue);
+    if let Some(known) = &scope.known_push {
+        if end.owes_push && known.stage.is_some() {
+            end.status = CommandStatus::Error;
+            end.result.outcome = Some(CommandStatusKind::Error);
+            end.result.exit_code = Some(1);
+            end.result.error = known.error.clone();
+            end.result.error_status = known.error_status;
+            end.result.stage = known.stage.clone();
+            end.result.failure = known.failure.clone();
+        }
+        if known.pushed.is_some() {
+            end.result.pushed = known.pushed.clone();
+        }
+        end.owes_push = false;
     }
+    let completion = end.completion();
+    if end.owes_push {
+        // Nothing is pushed for a result that could not be recorded.
+        store.with_conn(|conn| {
+            crate::data::automation_store::validate_command_result(
+                conn,
+                id.as_str(),
+                Some(&completion.result_json),
+            )
+        })?;
+        return Ok(if store.defer_push(id, end.command.attempt)? {
+            Finalized::Deferred
+        } else {
+            Finalized::WriteLost
+        });
+    }
+    if store.finalize_running_command(id.as_str(), &completion)? {
+        finalize_unowned_command(store, paths, id.as_str())?;
+        Ok(Finalized::Now)
+    } else {
+        Ok(Finalized::WriteLost)
+    }
+}
+
+/// How a `running` command whose execution has ended ends, `None` if it does
+/// not run any more. `damaged`: its recorded completion was of no use.
+/// `stopped` cancels it for a reason that is not recorded with it.
+fn recovered_end(
+    store: &SqliteSessionStore,
+    paths: &ApiPaths,
+    automation: &crate::data::automation_store::AutomationStore,
+    id: &CommandId,
+    damaged: bool,
+    stopped: Option<CancelRequest>,
+) -> Result<Option<RecoveredEnd>, crate::data::error::DataError> {
+    let Some(command) = store.get_command(id.as_str())? else {
+        tracing::error!(command_id = %id, "An execution names a command that is not stored; it is skipped");
+        return Ok(None);
+    };
+    if command.status != CommandStatus::Running {
+        return Ok(None);
+    }
+    let session = store.get_session(&command.session_id)?;
+    let pushes = session.as_ref().is_some_and(SessionRecord::pushes);
     if let Some(execution) = automation.current_execution(id)? {
         if automation.profile_cleanup_pending(&execution.execution_id)? {
             automation.finish_profile_cleanup(&execution.execution_id, false)?;
@@ -718,7 +918,9 @@ fn finalize_automation_command(
     );
     let end_failure = execution.as_ref().and_then(|e| e.end_failure.clone());
     let lost_message = "awman stopped while this execution was running; it was finalized without replay (use an explicit native resume to continue)";
-    let request = store.with_conn(|conn| CancelRequest::read(conn, id))?;
+    let request = store
+        .with_conn(|conn| CancelRequest::read(conn, id))?
+        .or(stopped);
     let cancelled = end_failure
         .as_ref()
         .is_some_and(|f| f.code == crate::command::automation::admission::codes::CANCELLED)
@@ -743,11 +945,30 @@ fn finalize_automation_command(
     };
     // The provider's exit died with the process: the one automation
     // exit rule decides from the cancellation and the failure.
-    let exit_code = crate::command::automation::launch::automation_exit_code(
+    let mut exit_code = crate::command::automation::launch::automation_exit_code(
         crate::command::automation::launch::ProviderExit::Unknown,
         cancelled,
         end_failure.is_some(),
     );
+    // Only a run that ended well is pushed, so an exit code that was seen
+    // after all counts here.
+    let failed_exit = command
+        .result
+        .as_deref()
+        .and_then(read_command_result)
+        .and_then(|interim| interim.exit_code)
+        .filter(|code| pushes && *code != 0);
+    let published = pushes && is_published(&command.subcommand);
+    // An execution says nothing about the other steps of a workflow.
+    let unknown = published && (damaged || command.subcommand != "exec prompt");
+    let step_failure = |code: &str, message: String| {
+        failure(
+            crate::data::fs::api_db::failure_stages::STEP,
+            code,
+            message,
+            None,
+        )
+    };
     let (status, kind, failure_record) = match &end_failure {
         _ if cancelled => (
             CommandStatus::Cancelled,
@@ -760,6 +981,24 @@ fn finalize_automation_command(
                         .failure(crate::data::fs::api_db::failure_stages::STEP)
                 }),
         ),
+        None if failed_exit.is_some() || unknown => {
+            let failure = match failed_exit {
+                Some(code) => step_failure(
+                    failure_codes::STEP_FAILED,
+                    format!("Command exited with code {code}"),
+                ),
+                None => step_failure(
+                    crate::data::agent_failure::EXECUTION_LOST,
+                    "awman stopped while this command ended, and how it ended is not known; it was not started again".into(),
+                ),
+            };
+            exit_code = failed_exit.unwrap_or(1);
+            (
+                CommandStatus::Error,
+                CommandStatusKind::Error,
+                Some(failure),
+            )
+        }
         None => (CommandStatus::Done, CommandStatusKind::Done, None),
         Some(f) => (
             CommandStatus::Error,
@@ -790,21 +1029,19 @@ fn finalize_automation_command(
         outputs: Some(crate::data::fs::command_outputs::summarize_output_dir(
             &paths.command_output_dir(&command.session_id, &command.id),
         )),
+        pushed: pushes.then_some(None),
         ..CommandResult::default()
     };
-    let completion = CommandCompletion {
-        attempt: command.attempt,
+    let owes_push = published
+        && status == CommandStatus::Done
+        && command.worker_id.as_deref() != Some(crate::command::recovery::PULLED);
+    Ok(Some(RecoveredEnd {
+        command,
+        session,
         status,
-        exit_code,
-        result_json: serde_json::to_string(&result).expect("typed command result"),
-        finished_at: chrono::Utc::now().to_rfc3339(),
-    };
-    if store.finalize_running_command(id.as_str(), &completion)? {
-        finalize_unowned_command(store, paths, id.as_str())?;
-        Ok(Finalized::Now)
-    } else {
-        Ok(Finalized::WriteLost)
-    }
+        result,
+        owes_push,
+    }))
 }
 
 /// Read the terminal event from the same row the status route serves. The row
@@ -837,12 +1074,7 @@ pub(crate) fn finalize_unowned_command(
     paths: &ApiPaths,
     id: &str,
 ) -> Result<(), crate::data::error::DataError> {
-    // Setup completion and a queued cancellation can race. Both write through
-    // here, so only one can inspect/append a command's final pair at a time.
-    static FINALIZATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = FINALIZATION
-        .lock()
-        .expect("terminal finalization lock poisoned");
+    let _guard = one_finalization();
     let Some(command) = store.get_command(id)? else {
         return Ok(());
     };
@@ -912,6 +1144,9 @@ pub(crate) fn finalize_unowned_command(
             &paths.command_output_dir(&command.session_id, id),
         ));
     }
+    if result.pushed.is_none() && session_pushes(store, &command.session_id)? {
+        result.pushed = Some(None);
+    }
     // There is no captured base for an unowned command. Never attribute the
     // user's existing files to a command that did not start.
     let completion = QueuedCommandResult::from_result(result);
@@ -920,6 +1155,16 @@ pub(crate) fn finalize_unowned_command(
         CommandLogWriter::append_terminal(paths, &command, store, terminal_payload(&command))?;
     }
     Ok(())
+}
+
+/// Setup completion and a queued cancellation can race, and so can a start of
+/// the worker and the recovery of a push. Only one at a time can inspect and
+/// append a command's final pair.
+fn one_finalization() -> std::sync::MutexGuard<'static, ()> {
+    static FINALIZATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    FINALIZATION
+        .lock()
+        .expect("terminal finalization lock poisoned")
 }
 
 /// Startup: apply terminal sidecars left by the previous daemon. A `running`
@@ -950,6 +1195,7 @@ pub(crate) fn finalize_completed_from_sidecars(
                 // The previous daemon stopped between the row and the sidecar's
                 // removal, possibly before logging the terminal pair (a no-op
                 // when the pair is already there).
+                let _guard = one_finalization();
                 if let Err(error) = CommandLogWriter::append_terminal(
                     paths,
                     &command,
@@ -962,7 +1208,16 @@ pub(crate) fn finalize_completed_from_sidecars(
                 }
                 remove_applied_sidecar(paths, session_id, id);
             }
+            // The recovery of its push reads it itself.
+            CommandStatus::Running
+                if store
+                    .is_push_deferred(&CommandId::parse(id).expect("persisted command id"))? => {}
             CommandStatus::Running => match finalize_running_from_sidecar(store, paths, &command) {
+                // A second crash can fall between setting a damaged completion
+                // aside and recording the loss. Absence then proves nothing.
+                Ok(false) if paths.has_command_completion_aside(session_id, id) => {
+                    unknown.push(CommandId::parse(id).expect("persisted command id"));
+                }
                 Ok(_) => {}
                 Err(error @ crate::data::error::DataError::Sqlite(_)) => return Err(error),
                 Err(error) => {
@@ -1020,17 +1275,52 @@ pub(super) fn finalize_running_from_sidecar(
         command,
         &crate::data::automation_store::AutomationStore::from_store(store),
     )?;
+    let completion = with_pushed_field(store, command, completion)?;
     if !store.finalize_running_command(id, &completion)? {
         return Ok(false);
     }
     // Skips the pair if the previous owner already logged the in-memory
     // terminal event carrying these same values.
-    if let Err(error) = finalize_unowned_command(store, paths, id) {
-        tracing::error!(%error, session_id, command_id = id, "Failed to append terminal events");
+    match finalize_unowned_command(store, paths, id) {
+        Ok(()) => remove_applied_sidecar(paths, session_id, id),
+        // The row stands. With the sidecar, the next start tries the log again.
+        Err(error) => {
+            tracing::error!(%error, session_id, command_id = id, "Failed to append terminal events");
+        }
     }
-    remove_applied_sidecar(paths, session_id, id);
     tracing::info!(session_id, command_id = id, attempt = completion.attempt, status = %completion.status, "Finalized command from completion sidecar");
     Ok(true)
+}
+
+/// Say so in a recorded completion that lacks the `pushed` of a session that
+/// pushes. A recorded success without it proves no push: that is a failure.
+fn with_pushed_field(
+    store: &SqliteSessionStore,
+    command: &CommandRecord,
+    mut completion: CommandCompletion,
+) -> Result<CommandCompletion, crate::data::error::DataError> {
+    if !session_pushes(store, &command.session_id)? {
+        return Ok(completion);
+    }
+    let mut result = read_command_result(&completion.result_json).ok_or_else(|| {
+        crate::data::error::DataError::Other("invalid push session completion result".into())
+    })?;
+    if result.pushed.is_some() {
+        return Ok(completion);
+    }
+    result.pushed = Some(None);
+    if completion.status == CommandStatus::Done && is_published(&command.subcommand) {
+        apply_push(
+            &mut result,
+            &Err(PushBackError::failed(
+                "awman stopped before it recorded whether the command's work was pushed",
+            )),
+        );
+        completion.status = CommandStatus::Error;
+        completion.exit_code = 1;
+    }
+    completion.result_json = serde_json::to_string(&result).expect("typed command result");
+    Ok(completion)
 }
 
 fn remove_applied_sidecar(paths: &ApiPaths, session_id: &str, command_id: &str) {
@@ -1821,7 +2111,7 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                         (*self.engines.git_engine).clone(),
                         record,
                         ctx,
-                        PushEventSink(event_bus.sender()),
+                        PushEventSink::new(event_bus.sender()),
                     )
                     .await
                 }
@@ -1832,6 +2122,46 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                 e.to_string(),
             ))),
         };
+        // A restart after the command's end pushes from this. Without it the
+        // command does not start: its work could not be told from what was
+        // there before.
+        let published =
+            is_published(&subcommand) && session_record.as_ref().is_some_and(SessionRecord::pushes);
+        if published {
+            match self.save_baseline(&secret_id, cmd.attempt, &baseline).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::error!(command_id = %command_id, "The command is not this worker's any more; it does not start");
+                    event_bus
+                        .sender()
+                        .lifecycle_publisher()
+                        .abort("the command has another owner");
+                    event_bus.sender().require_recovery();
+                    self.cleanup_event_bus(&command_id).await;
+                    return;
+                }
+                Err(error) => {
+                    tracing::error!(command_id = %command_id, %error, "Failed to record the branch before a command");
+                    let completion = QueuedCommandResult::new(
+                        &Err(CommandError::Other(
+                            "the state of the branch could not be recorded, so the command was not started".into(),
+                        )),
+                        &Ok(PushBackOutcome::NotConfigured),
+                    )
+                    .map_result(|r| {
+                        if let Some(failure) = &mut r.failure {
+                            failure.stage = "preflight".into();
+                        }
+                    });
+                    completion
+                        .publish(&self.store, &self.paths, &cmd, &event_bus.sender())
+                        .await;
+                    self.cleanup_event_bus(&command_id).await;
+                    self.post_execution_check(&session_id, &command_id).await;
+                    return;
+                }
+            }
+        }
 
         // WI 0143: the command is a push-origin job of the worker's one job
         // model, and records whether `/awman/output` is actually mounted.
@@ -2113,19 +2443,7 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                     (Err(error), _) | (Ok(_), Err(error)) => Err(error),
                     (Ok(baseline), Ok(mut ctx)) => {
                         ctx.work_item_source = work_item_source.clone();
-                        ctx.noted = self.snapshots.as_ref().zip(self.leases.as_ref()).and_then(
-                            |(work, leases)| {
-                                let (git, transport) = (&self.engines.git_engine, &ctx.transport);
-                                work.push_note(
-                                    &self.store,
-                                    leases,
-                                    &record,
-                                    git,
-                                    transport,
-                                    &push_cancel,
-                                )
-                            },
-                        );
+                        ctx.noted = self.push_note(&record, &ctx);
                         publish_after_success(
                             (*self.engines.git_engine).clone(),
                             record,
@@ -2133,9 +2451,13 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                             args.clone(),
                             baseline,
                             ctx,
-                            PushEventSink(event_bus.sender()),
+                            PushEventSink::new(event_bus.sender()),
                         )
                         .await
+                        .and_then(|outcome| match outcome {
+                            PushBackOutcome::NotConfigured if published => Err(not_configured()),
+                            outcome => Ok(outcome),
+                        })
                     }
                 },
                 Ok(None) => Ok(PushBackOutcome::NotConfigured),
@@ -2379,6 +2701,9 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         let mut result = read_command_result(&completion.result_json).expect("serialized result");
         // An automation run is recovered from its own records.
         if result.automation.is_none() {
+            if session_pushes(&self.store, &cmd.session_id).unwrap_or(false) {
+                result.pushed.get_or_insert(None);
+            }
             sender.redaction().redact_result(&mut result);
             let redacted = QueuedCommandResult {
                 exit_code: completion.exit_code,
@@ -2416,7 +2741,53 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
             )?,
             work_item_source: Default::default(),
             noted: None,
+            recovered: false,
         })
+    }
+
+    /// Tells the workspace snapshots of the session about its push.
+    fn push_note(
+        &self,
+        record: &SessionRecord,
+        ctx: &PushBackContext,
+    ) -> Option<crate::command::daemon_api::session_snapshots::PushNote> {
+        let (work, leases) = self.snapshots.as_ref().zip(self.leases.as_ref())?;
+        let git = &self.engines.git_engine;
+        work.push_note(
+            &self.store,
+            leases,
+            record,
+            git,
+            &ctx.transport,
+            &ctx.cancel,
+        )
+    }
+
+    /// Keep what [`capture_baseline`] found with the command's attempt.
+    /// `false` if this attempt does not run any more.
+    async fn save_baseline(
+        &self,
+        id: &CommandId,
+        attempt: u32,
+        baseline: &Result<Option<crate::data::push_recovery::PushBaseline>, PushBackError>,
+    ) -> Result<bool, crate::data::error::DataError> {
+        let saved = match baseline {
+            Ok(Some(baseline)) => SavedPushBaseline::Ready(baseline.clone()),
+            Ok(None) => {
+                let error = not_configured();
+                SavedPushBaseline::failed(error.stage, error.code())
+            }
+            Err(error) => SavedPushBaseline::failed(error.stage, error.code()),
+        };
+        let mut result = self.store.save_push_baseline(id, attempt, &saved);
+        for _ in 1..COMPLETION_WRITE_ATTEMPTS {
+            if result.is_ok() {
+                break;
+            }
+            tokio::time::sleep(COMPLETION_WRITE_RETRY_DELAY).await;
+            result = self.store.save_push_baseline(id, attempt, &saved);
+        }
+        result
     }
 
     /// The container credential listener of a `git_auth` session's command
@@ -2490,10 +2861,15 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
             .lock()
             .await
             .get(command_id)
-            .is_some_and(|bus| bus.recovery_required())
+            .is_some_and(|bus| bus.recovery_required() || bus.handed_over())
         {
             return;
         }
+        self.retire_event_bus(command_id);
+    }
+
+    /// Late subscribers still get the last events for a moment.
+    fn retire_event_bus(&self, command_id: &str) {
         let buses = Arc::clone(&self.event_buses);
         let cmd_id = command_id.to_string();
         tokio::spawn(async move {
@@ -2527,6 +2903,11 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
             tracing::error!(worker_id = %self.worker_id, %error, session_id, "Failed to finish closing session");
         }
     }
+}
+
+/// A session that pushes, without what that needs.
+fn not_configured() -> PushBackError {
+    PushBackError::failed("the session has no branch, repository URL or clone to push from")
 }
 
 /// A paused/interrupted execution has no process exit code, even though the
@@ -3168,10 +3549,148 @@ mod automation_completion_tests {
                 events[events.len() - 2].payload,
                 EventPayload::CommandStatus { .. }
             ));
-            assert!(recover_automation_executions(&db, &paths)
-                .unwrap()
-                .is_empty());
+            assert!(
+                recover_automation_executions(&db, &paths, &Default::default())
+                    .unwrap()
+                    .is_empty()
+            );
             drop(received);
+            drop(bus);
+            drop(store);
+            drop(db);
+            s.finish();
+        }
+    }
+
+    /// The end of a prompt that awman pushes could not be logged. What became
+    /// of its push is kept if that was decided. Otherwise its recovery decides
+    /// it, and tells those who still listen.
+    #[tokio::test]
+    async fn an_in_process_repair_never_forgets_a_push() {
+        use crate::data::fs::api_db::{failure_stages, NewSessionRow, PushedRef};
+        use crate::data::session_setup_event::SessionSetupStatus;
+        let pushed = PushedRef {
+            remote: "origin".into(),
+            branch: "work".into(),
+            sha: "a1".repeat(20),
+        };
+        let refused = || PushBackError::failed("refused");
+        for push in [
+            None,
+            Some(Ok(PushBackOutcome::Pushed(pushed.clone()))),
+            Some(Err(refused())),
+        ] {
+            let s =
+                awman_test_support::TestSandbox::for_test(awman_test_support::TestCase::component(
+                    "queue_worker::an_in_process_repair_never_forgets_a_push",
+                ));
+            let db = Arc::new(SqliteSessionStore::open(&s.tmp().join("db")).unwrap());
+            CommandLifecycleStore::open(db.clone()).unwrap();
+            let (sid, cid) = (WorkerSessionId::new(), CommandId::new());
+            let work = s.work().to_path_buf();
+            let clone = work.to_str().unwrap();
+            db.insert_session_full(NewSessionRow {
+                id: sid.as_str(),
+                workdir: clone,
+                created_at: &chrono::Utc::now().to_rfc3339(),
+                setup_status: SessionSetupStatus::Ready,
+                kind: crate::data::session::SessionKind::Remote,
+                cloned_path: Some(clone),
+            })
+            .unwrap();
+            db.with_conn(|c| Ok(c.execute("UPDATE sessions SET push = 1", [])?))
+                .unwrap();
+            db.enqueue_command(cid.as_str(), sid.as_str(), "exec prompt", "[]", "/log")
+                .unwrap();
+            let command = db.claim_next_command("worker").unwrap().unwrap();
+            let store = AutomationStore::open(db.clone()).unwrap();
+            let paths = ApiPaths::from_root(s.tmp().join("api"));
+            let bus = EventBus::new(64);
+            bus.set_log_writer(Ok(Box::new(FlushOnce {
+                log: OrderedCommandLog::open(&paths, sid.as_str(), cid.as_str()).unwrap(),
+                armed: true,
+                completion: false,
+            })));
+            let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/terminal-frames.json"
+            )))
+            .unwrap();
+            let mut snapshot: AutomationSnapshot =
+                serde_json::from_value(fixture["automation_examples"]["snapshot"].clone()).unwrap();
+            snapshot.execution_id = ExecutionId::new();
+            snapshot.state = AutomationState::Starting;
+            snapshot.revision = 0;
+            snapshot.active_turn_id = None;
+            snapshot.native_session_id = None;
+            snapshot.status_support = StatusSupport::None;
+            snapshot.status_source = StatusSource::None;
+            let profile_binding = ExecutionProfileBinding {
+                repository_key: "123456789abcdef0".into(),
+                root_sha256: "123456789abcdef0".repeat(4),
+                provider: snapshot.provider.clone(),
+                name: SettingsProfileName::parse("fixture").unwrap(),
+            };
+            let mut run = HeadlessRun::reserve(
+                AutomationHost {
+                    store: store.clone(),
+                    command_id: cid.clone(),
+                    attempt: 1,
+                    owner_key: "uid:fixture".into(),
+                    events: Some(bus.sender().lifecycle_publisher()),
+                    finished: None,
+                },
+                snapshot,
+                profile_binding,
+                "fixture".into(),
+                None,
+                &Default::default(),
+                "one turn",
+            )
+            .unwrap();
+            run.launching().unwrap();
+            run.running().unwrap();
+            run.finish_observed(
+                &HeadlessObservation {
+                    identity: Some(NativeSessionId::parse("session-1").unwrap()),
+                    outcome: Some(Ok(Some("verified answer".into()))),
+                    protocol_error: None,
+                },
+                Ok(0),
+                false,
+            );
+            // The worker saw the failed write as the end of the command,
+            // before or after it pushed.
+            let failed = Err(CommandError::Data(crate::data::error::DataError::Other(
+                "storage_error".into(),
+            )));
+            let decided = push.is_some();
+            let failed_push = matches!(push, Some(Err(_)));
+            let completion = QueuedCommandResult::new(
+                &failed,
+                &push.unwrap_or(Ok(PushBackOutcome::NotConfigured)),
+            );
+            completion
+                .publish(&db, &paths, &command, &bus.sender())
+                .await;
+            assert_eq!(db.is_push_deferred(&cid).unwrap(), !decided);
+            assert_eq!(bus.handed_over(), !decided);
+            assert!(!bus.recovery_required());
+            let saved = db.get_command(cid.as_str()).unwrap().unwrap();
+            let result = read_command_result(saved.result.as_deref().unwrap()).unwrap();
+            if decided {
+                let failure = result.failure.map(|failure| failure.stage);
+                let expected = failed_push.then(|| failure_stages::PUSH.to_owned());
+                assert_eq!(failure, expected);
+                assert_eq!(result.pushed, Some((!failed_push).then(|| pushed.clone())));
+                assert!(saved.status.is_terminal());
+            } else {
+                assert_eq!(saved.status, CommandStatus::Running);
+                assert_eq!(CommandCleanupStore::new(db.clone()).count().unwrap(), 1);
+                // Another start leaves it to its recovery, too.
+                recover_automation_executions(&db, &paths, &Default::default()).unwrap();
+                assert!(db.is_push_deferred(&cid).unwrap());
+            }
             drop(bus);
             drop(store);
             drop(db);

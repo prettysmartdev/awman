@@ -174,7 +174,11 @@ impl World {
             let client = DaemonClient::discover(&env).ok().flatten()?;
             let client = client.with_timeout(Duration::from_secs(10));
             let status = client.call(&Request::get("/v1/status")).await.ok()?;
-            (status["pid"].as_u64() == Some(pid)).then_some(client)
+            // The listener can answer before the daemon releases its startup
+            // claim. Killing it then strands that claim for the next boot.
+            (status["pid"].as_u64() == Some(pid)
+                && !self.paths().daemon().startup_lock_file().exists())
+            .then_some(client)
         })
         .await;
         self.client = Some(client);
@@ -523,8 +527,22 @@ impl World {
         open_fifo(&self.fifo("git-fifo"));
     }
 
+    /// How many pushes the remote has taken, and requests it was sent.
+    pub(super) fn remote_calls(&self) -> (usize, usize) {
+        (self.http.receive_packs(), self.http.requests().len())
+    }
+
     /// The remote holds every push that arrives.
     pub(super) fn hold_pushes(&self) {
+        self.hold_in_hook("pre-receive");
+    }
+
+    /// The same, once the remote has the pushed commits.
+    pub(super) fn hold_landed_pushes(&self) {
+        self.hold_in_hook("post-receive");
+    }
+
+    fn hold_in_hook(&self, name: &str) {
         let (fifo, held) = (self.fifo("push-fifo"), self.fifo("push-held"));
         mkfifo(&fifo);
         let hooks = self.s.root().join("remotes/origin.git/hooks");
@@ -534,7 +552,7 @@ impl World {
             fifo.display(),
             held.display()
         );
-        let hook = hooks.join("pre-receive");
+        let hook = hooks.join(name);
         std::fs::write(&hook, text).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }

@@ -24,12 +24,13 @@ impl World {
 /// Each case goes on where the one before it ended, so that together they are
 /// one line of work. One test can't hold it: the daemon starts some twenty
 /// processes for each snapshot, and a component test has a minute.
+/// A case is short enough for that when other tests keep the machine busy.
 const SNAPSHOTS: u64 = 1000;
 #[cfg(not(target_os = "macos"))]
-const SNAPSHOTS_PER_CASE: u64 = 50;
+const SNAPSHOTS_PER_CASE: u64 = 25;
 const COMMANDS: u64 = 100;
 #[cfg(not(target_os = "macos"))]
-const COMMANDS_PER_CASE: u64 = 10;
+const COMMANDS_PER_CASE: u64 = 5;
 
 #[cfg(not(target_os = "macos"))]
 async fn snapshots_leave_a_bounded_remote(id: &'static str, case: u64) {
@@ -128,40 +129,70 @@ macro_rules! cases {
 // middle of the work is run instead.
 #[cfg(not(target_os = "macos"))]
 cases!(snapshots_leave_a_bounded_remote:
-    snapshots_0001_to_0050 0
-    snapshots_0051_to_0100 1
-    snapshots_0101_to_0150 2
-    snapshots_0151_to_0200 3
-    snapshots_0201_to_0250 4
-    snapshots_0251_to_0300 5
-    snapshots_0301_to_0350 6
-    snapshots_0351_to_0400 7
-    snapshots_0401_to_0450 8
-    snapshots_0451_to_0500 9
-    snapshots_0501_to_0550 10
-    snapshots_0551_to_0600 11
-    snapshots_0601_to_0650 12
-    snapshots_0651_to_0700 13
-    snapshots_0701_to_0750 14
-    snapshots_0751_to_0800 15
-    snapshots_0801_to_0850 16
-    snapshots_0851_to_0900 17
-    snapshots_0901_to_0950 18
-    snapshots_0951_to_1000 19
+    snapshots_0001_to_0025 0
+    snapshots_0026_to_0050 1
+    snapshots_0051_to_0075 2
+    snapshots_0076_to_0100 3
+    snapshots_0101_to_0125 4
+    snapshots_0126_to_0150 5
+    snapshots_0151_to_0175 6
+    snapshots_0176_to_0200 7
+    snapshots_0201_to_0225 8
+    snapshots_0226_to_0250 9
+    snapshots_0251_to_0275 10
+    snapshots_0276_to_0300 11
+    snapshots_0301_to_0325 12
+    snapshots_0326_to_0350 13
+    snapshots_0351_to_0375 14
+    snapshots_0376_to_0400 15
+    snapshots_0401_to_0425 16
+    snapshots_0426_to_0450 17
+    snapshots_0451_to_0475 18
+    snapshots_0476_to_0500 19
+    snapshots_0501_to_0525 20
+    snapshots_0526_to_0550 21
+    snapshots_0551_to_0575 22
+    snapshots_0576_to_0600 23
+    snapshots_0601_to_0625 24
+    snapshots_0626_to_0650 25
+    snapshots_0651_to_0675 26
+    snapshots_0676_to_0700 27
+    snapshots_0701_to_0725 28
+    snapshots_0726_to_0750 29
+    snapshots_0751_to_0775 30
+    snapshots_0776_to_0800 31
+    snapshots_0801_to_0825 32
+    snapshots_0826_to_0850 33
+    snapshots_0851_to_0875 34
+    snapshots_0876_to_0900 35
+    snapshots_0901_to_0925 36
+    snapshots_0926_to_0950 37
+    snapshots_0951_to_0975 38
+    snapshots_0976_to_1000 39
 );
 
 #[cfg(not(target_os = "macos"))]
 cases!(pushed_commands_leave_one_note:
-    pushed_commands_001_to_010 0
-    pushed_commands_011_to_020 1
-    pushed_commands_021_to_030 2
-    pushed_commands_031_to_040 3
-    pushed_commands_041_to_050 4
-    pushed_commands_051_to_060 5
-    pushed_commands_061_to_070 6
-    pushed_commands_071_to_080 7
-    pushed_commands_081_to_090 8
-    pushed_commands_091_to_100 9
+    pushed_commands_001_to_005 0
+    pushed_commands_006_to_010 1
+    pushed_commands_011_to_015 2
+    pushed_commands_016_to_020 3
+    pushed_commands_021_to_025 4
+    pushed_commands_026_to_030 5
+    pushed_commands_031_to_035 6
+    pushed_commands_036_to_040 7
+    pushed_commands_041_to_045 8
+    pushed_commands_046_to_050 9
+    pushed_commands_051_to_055 10
+    pushed_commands_056_to_060 11
+    pushed_commands_061_to_065 12
+    pushed_commands_066_to_070 13
+    pushed_commands_071_to_075 14
+    pushed_commands_076_to_080 15
+    pushed_commands_081_to_085 16
+    pushed_commands_086_to_090 17
+    pushed_commands_091_to_095 18
+    pushed_commands_096_to_100 19
 );
 
 #[cfg(target_os = "macos")]

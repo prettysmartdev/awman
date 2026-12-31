@@ -421,6 +421,13 @@ impl ApiPaths {
         Ok(aside)
     }
 
+    /// Whether [`Self::set_command_completion_aside`] kept one of the command.
+    pub fn has_command_completion_aside(&self, session_id: &str, command_id: &str) -> bool {
+        self.command_completion_path(session_id, command_id)
+            .with_extension("json.unreadable")
+            .exists()
+    }
+
     /// Remove a command's terminal sidecar; absent is success.
     pub fn remove_command_completion(
         &self,
