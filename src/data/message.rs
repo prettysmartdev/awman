@@ -23,6 +23,38 @@ pub enum MessageLevel {
     Success,
 }
 
+impl MessageLevel {
+    /// What awman's stderr output puts before a one-line message.
+    pub fn stderr_prefix(self) -> &'static str {
+        match self {
+            Self::Warning => "awman warning: ",
+            Self::Error => "awman error: ",
+            Self::Info | Self::Success => "awman: ",
+        }
+    }
+}
+
+impl UserMessage {
+    /// The message as the CLI writes it to stderr, without the final newline.
+    /// A multi-line message (the API-key banner, a table) is verbatim: a
+    /// prefix on its first line would misalign the rest.
+    pub fn stderr_line(&self) -> String {
+        if self.text.contains('\n') {
+            self.text.clone()
+        } else {
+            format!("{}{}", self.level.stderr_prefix(), self.text)
+        }
+    }
+}
+
+/// Cut `text` to at most `max` bytes, on a character boundary, and mark the cut.
+pub fn truncate_marked(text: &mut String, max: usize) {
+    if text.len() > max {
+        text.truncate(text.floor_char_boundary(max));
+        text.push_str("… [truncated]");
+    }
+}
+
 /// A sink for awman-authored status messages displayed in the awman UI, NOT
 /// inside a container's terminal window. Defined by Layer 0; implemented by
 /// Layer 3.
@@ -185,12 +217,7 @@ impl StderrMessageSink {
 
 impl UserMessageSink for StderrMessageSink {
     fn write_message(&mut self, msg: UserMessage) {
-        let prefix = match msg.level {
-            MessageLevel::Warning => "awman warning: ",
-            MessageLevel::Error => "awman error: ",
-            MessageLevel::Info | MessageLevel::Success => "awman: ",
-        };
-        eprintln!("{prefix}{}", msg.text);
+        eprintln!("{}{}", msg.level.stderr_prefix(), msg.text);
     }
 
     fn replay_queued(&mut self) {}

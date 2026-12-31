@@ -11,8 +11,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 pub const FRONTEND_SUBPROTOCOL: &str = "awman.frontend.v1";
-/// Encoded size of one WebSocket text frame, inclusive. Oversized → ProtocolError::Oversized → close + fatal path.
+/// Encoded size of one WebSocket text frame, inclusive. A larger frame from a
+/// frontend is refused. A larger engine frame is never sent: the daemon logs
+/// and drops it, and the frontend catches up from a snapshot.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// The most free text or raw bytes the engine puts in one frame. JSON escaping
+/// can make text six times longer, which still fits MAX_FRAME_BYTES.
+pub const FRAME_PAYLOAD_BYTES: usize = 128 * 1024;
 /// Payload target per `SnapshotChunk` so the envelope stays under MAX_FRAME_BYTES.
 pub const SNAPSHOT_CHUNK_BYTES: usize = 768 * 1024;
 pub const PRIMARY_RECONNECT_GRACE: Duration = Duration::from_secs(2);
@@ -1016,6 +1021,89 @@ impl ProjectResult {
 }
 
 impl EngineFrame {
+    /// The frame's wire type, and a delta's kind (`delta.workflow`): all a
+    /// log may say about a frame. Serializes the frame, so not for every frame.
+    pub fn kind(&self) -> String {
+        let value = serde_json::to_value(self).unwrap_or_default();
+        let delta = &value["delta"];
+        match delta.as_str().or_else(|| delta["delta"].as_str()) {
+            Some(delta) => format!("delta.{delta}"),
+            None => value["type"].as_str().unwrap_or("unknown").to_string(),
+        }
+    }
+
+    /// For a frame its frontend waits on or cannot get from a snapshot: the
+    /// same frame cut down to fit, when the whole one is too large. `None`
+    /// for every other frame, whose state a snapshot carries.
+    pub fn without_payload(self) -> Option<Self> {
+        use crate::data::message::truncate_marked;
+        const TOO_LARGE: &str = "the result is too large to send";
+        Some(match self {
+            // The exit code, error code and (cut) error text survive. A
+            // result with no error had an outcome, which cannot be cut, so
+            // the command is reported as failed rather than as silent.
+            Self::CommandFinished { tab_id, result } => {
+                let error = match result.error {
+                    Some(mut error) => {
+                        truncate_marked(&mut error.message, FRAME_PAYLOAD_BYTES);
+                        ErrorWire {
+                            details: None,
+                            ..error
+                        }
+                    }
+                    None => ErrorWire {
+                        code: "result_too_large".into(),
+                        message: format!(
+                            "the command finished with exit code {}, but {TOO_LARGE}",
+                            result.exit_code
+                        ),
+                        details: None,
+                    },
+                };
+                Self::CommandFinished {
+                    tab_id,
+                    result: CommandResultWire {
+                        automation: None,
+                        exit_code: match result.exit_code {
+                            0 => 1,
+                            code => code,
+                        },
+                        outcome: None,
+                        error: Some(error),
+                    },
+                }
+            }
+            Self::Notice { level, mut text } => {
+                truncate_marked(&mut text, FRAME_PAYLOAD_BYTES);
+                Self::Notice { level, text }
+            }
+            Self::ProjectResult { request_id, .. } => Self::ProjectResult {
+                request_id,
+                result: ProjectResult::error(
+                    crate::data::project::ProjectErrorCode::ProjectUnavailable,
+                    TOO_LARGE,
+                ),
+            },
+            Self::WorkerQueue { request_id, .. } => Self::WorkerQueue {
+                request_id,
+                reply: crate::data::worker::queue::QueueReply::Error(
+                    crate::data::worker::queue::PickError::Failed(TOO_LARGE.into()),
+                ),
+            },
+            Self::UiAck {
+                request_seq,
+                outcome,
+            } => Self::UiAck {
+                request_seq,
+                outcome: UiOutcome {
+                    detail: None,
+                    ..outcome
+                },
+            },
+            _ => return None,
+        })
+    }
+
     /// The tab a frame is about, if any (see `InstanceDelta::tab_id`).
     pub fn tab_id(&self) -> Option<&TabId> {
         match self {
