@@ -45,12 +45,12 @@ pub async fn run(
     notices: Vec<String>,
 ) -> ExitCode {
     for line in startup_messages.iter().chain(&notices) {
-        eprintln!("{line}");
+        output::stderr_line(line);
     }
     let engines = ctx.engines.clone();
     let code = run_command(matches, ctx).await;
     for notice in engines.take_runtime_notices() {
-        eprintln!("{notice}");
+        output::stderr_line(notice);
     }
     code
 }
@@ -243,11 +243,11 @@ fn outcome_exit_code(outcome: &CommandOutcome) -> u8 {
 /// Render a [`CommandError`] to stderr and return the corresponding
 /// process exit code.
 fn render_error(err: &CommandError) -> ExitCode {
-    eprintln!("{}", format_error(err));
+    output::stderr_line(format_error(err));
     if let Some(observed) =
         crate::frontend::host_settings::observations(err.code(), err.details().as_ref())
     {
-        eprintln!("{observed}");
+        output::stderr_line(observed);
     }
     ExitCode::from(error_exit_code(err))
 }

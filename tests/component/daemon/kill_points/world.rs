@@ -169,16 +169,19 @@ impl World {
             .spawn();
         let env = support::env_snapshot(&self.s);
         let pid = u64::from(daemon.pid());
+        // It answers a little before it has started: it still holds its startup
+        // lock, and a kill then would be one in the middle of a start.
+        daemon.wait_for_stderr("awman daemon listening", PATIENCE);
         self.daemon = Some(daemon);
+        // A listener can answer before the daemon releases its startup claim.
+        // Killing it then strands startup.lock across the immediate restart.
+        let startup_lock = self.paths().daemon().startup_lock_file();
         let client = wait_for_async("the daemon answers", PATIENCE, || async {
             let client = DaemonClient::discover(&env).ok().flatten()?;
             let client = client.with_timeout(Duration::from_secs(10));
             let status = client.call(&Request::get("/v1/status")).await.ok()?;
-            // The listener can answer before the daemon releases its startup
-            // claim. Killing it then strands that claim for the next boot.
-            (status["pid"].as_u64() == Some(pid)
-                && !self.paths().daemon().startup_lock_file().exists())
-            .then_some(client)
+            (status["pid"].as_u64() == Some(pid) && !startup_lock.try_exists().ok()?)
+                .then_some(client)
         })
         .await;
         self.client = Some(client);
@@ -398,7 +401,9 @@ impl World {
         let what = format!("`docker {first}` is held");
         wait_for_async(&what, PATIENCE, || async {
             let mut calls = self.docker.calls().into_iter();
-            calls.find(|call| call.argv[0] == first && call.held && call.exit.is_none())
+            calls.find(|call| {
+                call.argv.starts_with(&[first.into()]) && call.held && call.exit.is_none()
+            })
         })
         .await
     }
@@ -467,7 +472,9 @@ impl World {
     /// remove the container.
     pub(super) async fn removed(&self, container: &str, n: usize) {
         let stops = |call: &&Call| {
-            ["stop", "kill", "rm"].contains(&call.argv[0].as_str())
+            ["stop", "kill", "rm"]
+                .iter()
+                .any(|name| call.argv.starts_with(&[(*name).into()]))
                 && call.argv.iter().any(|arg| arg == container)
         };
         wait_for_async("awman removes the container", PATIENCE, || async {
@@ -482,7 +489,7 @@ impl World {
     pub(super) fn teardowns(&self) -> Vec<usize> {
         let calls = self.docker.calls().into_iter().enumerate();
         calls
-            .filter(|(_, call)| call.argv[0] == "exec")
+            .filter(|(_, call)| call.argv.starts_with(&["exec".into()]))
             .filter(|(_, call)| call.argv.iter().any(|arg| arg.contains("owed-teardown")))
             .map(|(at, _)| at)
             .collect()

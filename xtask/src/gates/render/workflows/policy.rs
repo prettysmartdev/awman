@@ -183,6 +183,9 @@ fn allowed_write(path: &str, job: &str, scope: &str) -> bool {
             | ("fixtures.yml", "publish", "contents")
             | ("fixtures.yml", "build", "id-token" | "attestations")
             | ("nightly.yml", "flake-hunt", "issues")
+            // Re-runs the failed jobs of a main CI run that never got a runner.
+            // The job checks out nothing; its script is ci/rerun-unacquired.sh.
+            | ("ci-retry.yml", "rerun", "actions")
             // Default agent images (issue #204). Packages are written with the
             // job's own token, only by these jobs, and neither workflow has a
             // trigger other than a schedule or a dispatch (`publishing_rules`).

@@ -392,6 +392,8 @@ pub struct WorkflowEngine {
     /// An agent could not be stopped and may still be changing the
     /// workspace: nothing else starts there, cancelled or not.
     agent_not_stopped: bool,
+    /// The last save of `state` failed, so the checkpoint on disk is older.
+    checkpoint_unsaved: bool,
     last_exit_info: Option<AgentExitInfo>,
     /// Automatic credential refresh/retry is permitted once per workflow step.
     /// Kept independently of an individual container slot so a relaunch cannot
@@ -921,6 +923,9 @@ impl WorkflowEngine {
                 .and_then(|resolver| resolver.workflow_lease(state.invocation_id))
                 .map_err(|error| {
                     tracing::warn!(%error, "workflow scratch lease is unavailable");
+                    if crate::data::storage_full::is_storage_full(&error) {
+                        return EngineError::Data(error);
+                    }
                     EngineError::Data(crate::data::error::DataError::Other(
                         "workflow scratch is unavailable".into(),
                     ))
@@ -966,6 +971,7 @@ impl WorkflowEngine {
             non_interactive: false,
             abort_on_failure_triggered: false,
             agent_not_stopped: false,
+            checkpoint_unsaved: false,
             last_exit_info: None,
             auth_retries_used: HashSet::new(),
             auto_retried_steps: HashSet::new(),
@@ -1027,7 +1033,11 @@ impl WorkflowEngine {
         if self.state.cancelled_at.is_none() {
             self.state.cancelled_at = Some(chrono::Utc::now());
         }
-        self.persist()?;
+        // The run is over whether or not that can be recorded.
+        if let Err(error) = self.persist() {
+            let error = self.redaction.redact(&error.to_string());
+            self.msg_warning(format!("cancel: the workflow state was not saved: {error}"));
+        }
         let outcome = WorkflowOutcome::Cancelled;
         self.frontend.report_workflow_completed(&outcome);
         Ok(outcome)
@@ -1091,8 +1101,49 @@ impl WorkflowEngine {
     }
 
     /// Drive every step until the workflow finishes, the user pauses, or a
-    /// step fails terminally.
+    /// step fails terminally. When the run's state can no longer be saved, or
+    /// the disk is full, the run ends with that error and no container left.
     pub async fn run_to_completion(&mut self) -> Result<WorkflowOutcome, EngineError> {
+        let result = self.drive_to_completion().await;
+        if let Err(error) = &result {
+            if self.checkpoint_unsaved || error.is_storage_full() {
+                self.end_unsaved_run(error).await;
+            }
+        }
+        result
+    }
+
+    /// `error` ends the run early: stop what still runs and record why. The
+    /// save is tried once more, because stopping may have freed some space; if
+    /// it fails too, the last good checkpoint is what a resume starts from.
+    async fn end_unsaved_run(&mut self, error: &EngineError) {
+        self.stop_active_steps(None).await;
+        self.active_steps.clear();
+        let reason = self.redaction.redact(&format!("step stopped: {error}"));
+        for step in self.workflow.steps.clone() {
+            if !matches!(
+                self.state.status_of(&step.name),
+                Some(StepState::Running { .. })
+            ) {
+                continue;
+            }
+            self.state.set_status(
+                &step.name,
+                StepState::Failed {
+                    exit_code: -1,
+                    error_message: Some(reason.clone()),
+                },
+            );
+            self.frontend
+                .report_step_status(&step, WorkflowStepStatus::Failed { exit_code: -1 });
+        }
+        if let Err(save_error) = self.persist() {
+            tracing::error!(error = %self.redaction.redact(&save_error.to_string()),
+                "could not save the state of a workflow that ended early");
+        }
+    }
+
+    async fn drive_to_completion(&mut self) -> Result<WorkflowOutcome, EngineError> {
         let completed_count = self.state.completed_steps.len();
         let total_count = self.workflow.steps.len();
         if completed_count > 0 {
@@ -1142,7 +1193,16 @@ impl WorkflowEngine {
                 ready.len() > 1 && (self.max_concurrent != Some(1) || final_review_group);
 
             if use_parallel {
-                match self.run_parallel_group(ready).await? {
+                let group = match self.run_parallel_group(ready).await {
+                    Ok(group) => group,
+                    Err(error) => {
+                        // The members' waits are gone, so nobody else would
+                        // stop a container that still runs.
+                        self.close_failed_parallel_group().await;
+                        return Err(error);
+                    }
+                };
+                match group {
                     GroupOutcome::Ended(wo) => return Ok(wo),
                     GroupOutcome::Rewound => continue,
                     GroupOutcome::Drained { failed } => {

@@ -2741,7 +2741,8 @@ Failure handling:
   database. Recoverable failures also run this reconciliation in-process.
   Permanent storage failure remains recovery-required and is exposed by an
   id-less `operation_error` SSE frame with `storage_error`, followed by stream
-  closure. It allocates no replay cursor, asserts no durable command completion,
+  closure. A full disk adds `"reason":"storage_full"` and says "no space left on
+  device" in the message. It allocates no replay cursor, asserts no durable command completion,
   and tells the caller to repair storage/restart without resubmitting the task.
 - Task input is delivered at most once. No failure or recovery path re-queues
   a command or re-sends a turn; an unacknowledged turn becomes

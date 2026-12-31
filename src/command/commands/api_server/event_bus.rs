@@ -102,6 +102,15 @@ impl EventBus {
             .expect("publication lock")
             .recovery_required
     }
+    /// Whether what made this command's storage unusable was a full disk.
+    pub fn storage_full(&self) -> bool {
+        self.publication
+            .lock()
+            .expect("publication lock")
+            .failure
+            .as_deref()
+            .is_some_and(crate::data::storage_full::text_says_storage_full)
+    }
     pub fn attempt(&self) -> u32 {
         self.attempt
     }
@@ -320,7 +329,10 @@ impl EventBusSender {
             match written {
                 Ok(()) => publication.next_sequence += 1,
                 Err(error) => {
-                    publication.failure = Some(format!("deferred output storage failed: {error}"))
+                    publication.failure = Some(format!(
+                        "deferred output storage failed: {}",
+                        crate::data::storage_full::io_text(&error)
+                    ))
                 }
             }
             return;
@@ -399,7 +411,7 @@ impl EventBusSender {
                 }
             });
             if let Err(e) = saved {
-                publication.failure = Some(e.to_string());
+                publication.failure = Some(crate::data::storage_full::io_text(&e));
                 return;
             }
         }
@@ -482,12 +494,15 @@ impl LifecyclePublisher {
         self.sender.redaction()
     }
 
+    /// Publish nothing more. The first failure stays: later ones only follow
+    /// from it.
     pub fn abort(&self, error: &str) {
         self.sender
             .publication
             .lock()
             .expect("publication lock")
-            .failure = Some(error.to_owned());
+            .failure
+            .get_or_insert_with(|| error.to_owned());
     }
     pub fn reserve(
         &self,
@@ -562,9 +577,10 @@ impl LifecyclePublisher {
             .try_for_each(|event| log.append(event))
             .and_then(|()| log.flush());
         if let Err(e) = saved {
-            p.failure = Some(e.to_string());
+            let message = crate::data::storage_full::io_text(&e);
+            p.failure = Some(message.clone());
             return Err(DataError::Other(format!(
-                "completion recorded, not yet published: {e}"
+                "completion recorded, not yet published: {message}"
             )));
         }
         for event in &batch.events {
@@ -596,7 +612,10 @@ impl LifecyclePublisher {
                 Ok(())
             })();
             if let Err(error) = replay {
-                p.failure = Some(format!("deferred output replay failed: {error}"));
+                p.failure = Some(format!(
+                    "deferred output replay failed: {}",
+                    crate::data::storage_full::io_text(&error)
+                ));
             }
         }
         // Completion itself was flushed and delivered. A later output error

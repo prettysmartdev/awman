@@ -19,7 +19,9 @@ impl DaemonCommandFrontend for CliFrontend {
         env: crate::data::config::env::EnvSnapshot,
         set: crate::data::config::overrides::ConfigOverrides,
     ) -> Result<(), CommandError> {
-        eprintln!("awman daemon starting (Ctrl-C stops it; a second Ctrl-C cancels running jobs)");
+        crate::frontend::cli::output::stderr_line(
+            "awman daemon starting (Ctrl-C stops it; a second Ctrl-C cancels running jobs)",
+        );
         // The CLI's first Ctrl-C drains; the daemon claims the second, so it
         // forces a stop the daemon still finishes instead of exiting past it.
         let stop = crate::frontend::daemon::DaemonStop {

@@ -90,10 +90,18 @@ impl ExecutionPhase {
                 command: cmd.subcommand.clone(),
                 exit_code: cmd.exit_code.unwrap_or(0),
             },
-            InvocationStatus::Error(message) => Self::Error {
-                command: cmd.subcommand.clone(),
-                message: message.clone(),
-            },
+            InvocationStatus::Error(message) => {
+                // An error can quote a subprocess's whole stderr.
+                let mut message = message.clone();
+                crate::data::message::truncate_marked(
+                    &mut message,
+                    crate::data::frontend_protocol::FRAME_PAYLOAD_BYTES,
+                );
+                Self::Error {
+                    command: cmd.subcommand.clone(),
+                    message,
+                }
+            }
         }
     }
 }

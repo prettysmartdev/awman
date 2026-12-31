@@ -114,7 +114,7 @@ enum StreamEnd {
 #[derive(Debug)]
 pub enum DecodedFrame {
     /// Id-less transport health failure; never advances the replay cursor.
-    RecoveryRequired,
+    RecoveryRequired { storage_full: bool },
     /// An event, with its `id:` cursor when the frame had one. Frames without
     /// an id are live-only: delivered, never used as a resume cursor.
     Event {
@@ -143,9 +143,13 @@ pub fn decode_execution_frame(item: SseItem) -> DecodedFrame {
         },
         SseItem::Frame(SseFrame {
             event: Some(event),
-            data: Some(_),
+            data: Some(data),
             ..
-        }) if event == "operation_error" => DecodedFrame::RecoveryRequired,
+        }) if event == "operation_error" => DecodedFrame::RecoveryRequired {
+            // Older daemons give no reason.
+            storage_full: serde_json::from_str::<serde_json::Value>(&data)
+                .is_ok_and(|data| data["reason"] == "storage_full"),
+        },
         SseItem::Frame(SseFrame { data: None, .. }) => DecodedFrame::Ignored,
         SseItem::Frame(SseFrame { event, .. })
             if event
@@ -361,7 +365,8 @@ impl RemoteClient {
                 .map_err(|e| EngineError::RemoteProtocol(e.to_string()))?;
             for item in items.drain(..) {
                 match decode_execution_frame(item) {
-                    DecodedFrame::RecoveryRequired => return Err(EngineError::RemoteProtocol("command storage requires recovery; repair storage and restart the daemon; do not resubmit the task".into())),
+                    DecodedFrame::RecoveryRequired { storage_full: true } => return Err(EngineError::RemoteProtocol("command storage requires recovery: no space left on device; free disk space and restart the daemon; do not resubmit the task".into())),
+                    DecodedFrame::RecoveryRequired { storage_full: false } => return Err(EngineError::RemoteProtocol("command storage requires recovery; repair storage and restart the daemon; do not resubmit the task".into())),
                     DecodedFrame::Ignored => {}
                     DecodedFrame::Malformed { cursor, reason } => {
                         state.malformed += 1;
@@ -513,14 +518,22 @@ mod transport_health_tests {
     use super::*;
     #[test]
     fn storage_failure_is_terminal_transport_health_without_a_replay_cursor() {
-        let item = SseItem::Frame(SseFrame {
-            id: None,
-            event: Some("operation_error".into()),
-            data: Some(r#"{"code":"storage_error"}"#.into()),
-        });
+        let decode = |data: &str| {
+            decode_execution_frame(SseItem::Frame(SseFrame {
+                id: None,
+                event: Some("operation_error".into()),
+                data: Some(data.into()),
+            }))
+        };
         assert!(matches!(
-            decode_execution_frame(item),
-            DecodedFrame::RecoveryRequired
+            decode(r#"{"code":"storage_error"}"#),
+            DecodedFrame::RecoveryRequired {
+                storage_full: false
+            }
+        ));
+        assert!(matches!(
+            decode(r#"{"code":"storage_error","reason":"storage_full"}"#),
+            DecodedFrame::RecoveryRequired { storage_full: true }
         ));
     }
 }

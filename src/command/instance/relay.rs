@@ -23,6 +23,7 @@ use crate::data::daemon_state::FeatureName;
 use crate::data::dialog::{DialogRequest, DialogResponse};
 use crate::data::frontend_protocol::{
     AnsweredBy, CommandResultWire, ErrorWire, OutputStream, TabKindWire, WorkflowRequestWire,
+    FRAME_PAYLOAD_BYTES,
 };
 use crate::data::ids::{DialogId, TabId, TerminalId};
 use crate::data::instance_snapshot::{
@@ -30,7 +31,7 @@ use crate::data::instance_snapshot::{
     LabelColorWire, SessionView, SlotId, SlotSnapshot, StatusLine, StepViewStatus, TabLabelWire,
     TabSnapshot, WorkflowViewState, YoloState,
 };
-use crate::data::message::MessageLevel;
+use crate::data::message::{truncate_marked, MessageLevel, UserMessage};
 use crate::data::program_status::EffectiveStatus;
 use crate::data::session::{Session, SessionId};
 use crate::data::terminal::{DetachReason, TerminalOwner, TerminalOwnerInfo};
@@ -686,19 +687,33 @@ impl TabRelay {
     pub fn pump(&mut self, session: Option<&Session>) -> Vec<InstanceEvent> {
         let mut events = Vec::new();
         for event in self.feeds.command_bytes.drain() {
-            events.push(match event {
-                super::output::OutputEvent::Bytes(stream, bytes) => InstanceEvent::CommandBytes {
+            use super::output::OutputEvent;
+            let (stream, bytes) = match event {
+                OutputEvent::Bytes(stream, bytes) => (stream, bytes),
+                OutputEvent::Message(level, text) if text.len() <= FRAME_PAYLOAD_BYTES => {
+                    events.push(InstanceEvent::CommandOutput {
+                        tab_id: self.tab_id.clone(),
+                        stream: OutputStream::Stderr,
+                        level,
+                        text,
+                    });
+                    continue;
+                }
+                // A message too long for one frame goes as the bytes the CLI
+                // writes for it, which the CLI joins again without loss.
+                OutputEvent::Message(level, text) => {
+                    let mut line = UserMessage { level, text }.stderr_line();
+                    line.push('\n');
+                    (OutputStream::Stderr, line.into_bytes())
+                }
+            };
+            for chunk in bytes.chunks(FRAME_PAYLOAD_BYTES) {
+                events.push(InstanceEvent::CommandBytes {
                     tab_id: self.tab_id.clone(),
                     stream,
-                    bytes,
-                },
-                super::output::OutputEvent::Message(level, text) => InstanceEvent::CommandOutput {
-                    tab_id: self.tab_id.clone(),
-                    stream: OutputStream::Stderr,
-                    level,
-                    text,
-                },
-            });
+                    bytes: chunk.to_vec(),
+                });
+            }
         }
         self.pump_slot_events(&mut events);
         self.pump_stuck(&mut events);
@@ -1185,6 +1200,10 @@ impl TabRelay {
             .map(|mut log| std::mem::take(&mut *log))
             .unwrap_or_default();
         for mut line in lines {
+            // The status log is a presentation. A relayed CLI's complete
+            // output travels on `command_bytes` instead.
+            const MAX_LINE_BYTES: usize = 4096;
+            truncate_marked(&mut line.text, MAX_LINE_BYTES);
             if !self.feeds.command_bytes.enabled() {
                 events.push(InstanceEvent::CommandOutput {
                     tab_id: self.tab_id.clone(),
@@ -1192,12 +1211,6 @@ impl TabRelay {
                     level: line.level,
                     text: line.text.clone(),
                 });
-            }
-            const MAX_LINE_BYTES: usize = 4096;
-            if line.text.len() > MAX_LINE_BYTES {
-                line.text
-                    .truncate(line.text.floor_char_boundary(MAX_LINE_BYTES));
-                line.text.push_str("… [truncated]");
             }
             events.push(self.delta(InstanceDelta::StatusLine {
                 tab_id: self.tab_id.clone(),
