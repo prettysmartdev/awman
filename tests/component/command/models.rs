@@ -106,12 +106,28 @@ fn session_trace(actions: &[u8], id: &'static str) {
 
 #[test]
 fn session_admission_close_and_reopen_follow_the_reference_model() {
+    session_cases(
+        0,
+        "command::models::session_admission_close_and_reopen_follow_the_reference_model",
+    );
+}
+
+#[test]
+fn session_admission_close_and_reopen_follow_the_reference_model_second_half() {
+    session_cases(1, "command::models::session_admission_close_and_reopen_follow_the_reference_model_second_half");
+}
+
+fn session_cases(half: usize, id: &'static str) {
+    // Generate the same fixed-seed stream in both processes. Alternate the
+    // SQLite traces so each process gets a mix of short and long histories.
+    let index = std::cell::Cell::new(0);
     runner()
         .run(&proptest::collection::vec(0u8..4, 1..36), |actions| {
-            session_trace(
-                &actions,
-                "command::models::session_admission_close_and_reopen_follow_the_reference_model",
-            );
+            if index.get() % 2 == half {
+                session_trace(&actions, id);
+            }
+            // Advance only after success so shrinking stays on the failing trace.
+            index.set(index.get() + 1);
             Ok(())
         })
         .unwrap();

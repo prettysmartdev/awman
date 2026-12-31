@@ -2580,7 +2580,8 @@ async fn handle_stream_command_logs(
                 }),
                 update = events.next_update() => match update {
                     None => return,
-                    Some(CommandLogUpdate::RecoveryRequired) => Event::default().event("operation_error").data(r#"{"code":"storage_error","message":"Command storage requires recovery; repair storage and restart the daemon. Do not resubmit the task."}"#),
+                    Some(CommandLogUpdate::RecoveryRequired { storage_full: true }) => Event::default().event("operation_error").data(r#"{"code":"storage_error","reason":"storage_full","message":"Command storage requires recovery: no space left on device. Free disk space and restart the daemon. Do not resubmit the task."}"#),
+                    Some(CommandLogUpdate::RecoveryRequired { storage_full: false }) => Event::default().event("operation_error").data(r#"{"code":"storage_error","message":"Command storage requires recovery; repair storage and restart the daemon. Do not resubmit the task."}"#),
                     Some(CommandLogUpdate::Waiting(value)) => {
                         waiting = value;
                         keepalive.reset();

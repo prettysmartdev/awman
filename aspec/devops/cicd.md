@@ -11,7 +11,7 @@ symbol requirement before publishing its build record.
 Platform: GitHub Actions
 
 What CI runs is defined once, in `ci/gates.toml` (the **gate manifest**). The CI
-workflows `ci.yml` and `nightly.yml` are **generated** from it by
+workflows `ci.yml`, `nightly.yml` and `ci-retry.yml` are **generated** from it by
 `cargo xtask gates render`; `cargo xtask gates check` (the first step of every
 `ci.yml` run, and the `xtask-gates` suite) fails on any difference between the
 manifest, the generated files, the Makefile contract and this document's
@@ -127,6 +127,7 @@ reported as passed because it was skipped.
 |---|---|---|
 | `ci.yml` (generated) | pull request, merge group, push to `main`, `workflow_call`, `workflow_dispatch` (`gate` is `pr`, `main` or `release`; `ref`, `key`) | the `pr`, `main` and `release` gates, and the base of `nightly` |
 | `nightly.yml` (generated) | daily schedule, `workflow_dispatch` | the `nightly` gate and its modes |
+| `ci-retry.yml` (generated) | a finished `ci.yml` run | for a failed push run on `main` only: re-run the failed jobs when every one of them never got a hosted runner (no step ran, no runner assigned, GitHub's "was not acquired by Runner" annotation). A job that ran and failed is never re-run. At most three re-requests per run; the rule is `ci/rerun-unacquired.sh` |
 | `release.yml` | `workflow_dispatch` (`asset`, `version`, `commit`, `key`) | one asset per run on hosted runners: `produce` builds, signs and attests the exact bytes and its native kits (two each for `awman-macos-arm64` and `awman-linux-amd64`); `validate` verifies the attestation, smoke-tests those bytes and writes the build record |
 | `images.yml` | daily schedule (04:41 UTC), `workflow_dispatch` (`mode` is `nightly`, `release` or `rehearse`; `version`, `commit`, `key`, `image`) | build, test, push by digest and attest the default agent images; move `nightly` and clean up in nightly mode |
 | `images-check.yml` (generated from `images.yml`) | pull requests that change the templates, the image list, the image code or its workflows | the same plan, build and test jobs, with no write permission and no push |
@@ -265,6 +266,10 @@ reports, plus:
   infrastructure are non-passing outcomes, never detected defects.
 - `mutation`: `cargo-mutants` on `src/data` and `src/command`, sampled.
 - `coverage`: `cargo-llvm-cov` per layer; diagnostic.
+  Coverage and mutation stream Linux memory, cgroup pressure and disk observations
+  to their job logs and retain them with their evidence. A runner shutdown without
+  a completed inventory remains nonpassing; resource observations do not supply
+  missing results or establish a shutdown cause by themselves.
 - `repro-build`: two clean-room unsigned Linux x86_64 default builds compared
   with each other; non-blocking. The four shipping target and feature
   combinations are not covered by a reproduction check.
@@ -336,6 +341,8 @@ local `uses: ./` action in `release.yml`; the workflow lint rejects each.
 - `release.yml` has top-level `contents: read`. Only the `produce` job holds
   `id-token` and `attestations` write, and `validate` only reads. Neither can
   create a release; the operator's login does that.
+- `ci-retry.yml` has top-level `contents: read`; its one job holds `actions: write`
+  to re-run failed jobs, checks out nothing and runs only the inlined script.
 - `images.yml` and `images-tag.yml` also have top-level `contents: read` and grant
   write scopes [per job](#agent-image-workflows). They push and tag container
   images with the job's own token; they cannot create a release or a Git tag.

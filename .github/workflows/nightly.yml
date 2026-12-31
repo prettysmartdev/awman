@@ -232,7 +232,7 @@ jobs:
           shard=$(( $(date -u +%j | sed 's/^0*//') % shards ))
           echo "mutation shard $shard of $shards" | tee -a "$GITHUB_STEP_SUMMARY"
           status=0
-          cargo mutants --package awman --test-tool nextest \
+          bash ci/diagnostic-run.sh mutants/runner-telemetry.log cargo mutants --package awman --test-tool nextest \
             --file 'src/data/**/*.rs' --file 'src/command/**/*.rs' \
             --shard "$shard/$shards" --jobs 2 --minimum-test-timeout 60 --output mutants || status=$?
           # Exit 2 means some mutants survived: that is the finding, not a failure to run.
@@ -334,7 +334,7 @@ jobs:
           : "${AWMAN_PRIVATE_REGISTRY_RESOURCES:?private registry setup did not record resources}"
           : "${AWMAN_COVERAGE_AGENT_IMAGES:?image fixtures were not verified}"
           export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES,agent-images=$AWMAN_COVERAGE_AGENT_IMAGES"
-          cargo xtask test coverage
+          bash ci/diagnostic-run.sh target/coverage-telemetry.log cargo xtask test coverage
       - name: Remove the owned private registry and disposable credentials
         if: ${{ always() }}
         run: bash ci/private-registry.sh cleanup
@@ -358,6 +358,7 @@ jobs:
           path: |
             lcov.info
             target/coverage-run.json
+            target/coverage-telemetry.log
             target/coverage-junit.xml
             target/coverage-records
             target/coverage-images-producer.json

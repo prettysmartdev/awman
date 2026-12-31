@@ -123,6 +123,9 @@ pub struct SchedulerStatus {
     pub in_flight: usize,
     /// Current reload failure; cleared by the next successful reload.
     pub config_error: Option<String>,
+    /// Why the last tick or run could not be recorded (a full disk, say).
+    /// Cleared by the next tick that can write.
+    pub storage_error: Option<String>,
     /// One cancellation handle per in-flight evaluation, keyed by task id.
     /// `squad cancel` fires it; the evaluation removes its own entry when it
     /// ends, however it ends.
@@ -152,6 +155,13 @@ impl RunCancellation {
 }
 
 impl SchedulerStatus {
+    fn storage_failed(status: &Mutex<Self>, error: &crate::data::error::DataError) {
+        status
+            .lock()
+            .expect("scheduler status poisoned")
+            .storage_error = Some(error.to_string());
+    }
+
     /// Cancel the in-flight run of the task with id `task_id`, returning the
     /// run it cancelled, or `None` when nothing is running for that task.
     ///
@@ -295,6 +305,9 @@ impl SquadScheduler {
 
         // Stop accepting new work; let the in-flight evaluations finish.
         while tasks.join_next().await.is_some() {}
+        if let Err(error) = self.store.save_unsaved_outcomes() {
+            tracing::error!("squad: run outcomes are lost with this process: {error}");
+        }
     }
 
     /// Re-read the global config's squad policy. A genuinely absent file yields
@@ -382,6 +395,17 @@ impl SquadScheduler {
             status.tick_count += 1;
         }
 
+        // Before the selection: a task whose last outcome is not saved has a
+        // `running` row, so it is not evaluated again until this works.
+        let saved = self.store.save_unsaved_outcomes();
+        if let Err(error) = &saved {
+            tracing::warn!("squad: finished runs are still not recorded: {error}");
+        }
+        self.status
+            .lock()
+            .expect("scheduler status poisoned")
+            .storage_error = saved.err().map(|error| error.to_string());
+
         let Some(squad) = squad else {
             return;
         };
@@ -394,6 +418,7 @@ impl SquadScheduler {
             Ok(due) => due,
             Err(error) => {
                 tracing::warn!("squad: due_for_evaluation failed: {error}");
+                SchedulerStatus::storage_failed(&self.status, &error);
                 return;
             }
         };
@@ -522,6 +547,7 @@ impl SquadScheduler {
                 Ok(run_id) => run_id,
                 Err(error) => {
                     tracing::warn!("squad: failed to open run row for {:?}: {error}", task.name);
+                    SchedulerStatus::storage_failed(&self.status, &error);
                     continue;
                 }
             };
@@ -534,12 +560,7 @@ impl SquadScheduler {
                         error: Some(format!("preparing per-container log directory: {error}")),
                         ..Default::default()
                     };
-                    let _ = self.store.finish_run(
-                        &run_id,
-                        RunStatus::Failed,
-                        &detail,
-                        self.clock.now_utc(),
-                    );
+                    self.fail_unstarted_run(&task, &run_id, detail);
                     tracing::warn!(
                         task = %task.name,
                         run_id = %run_id,
@@ -569,12 +590,7 @@ impl SquadScheduler {
                         error: Some(format!("reading the task's config.json: {error}")),
                         ..Default::default()
                     };
-                    let _ = self.store.finish_run(
-                        &run_id,
-                        RunStatus::Failed,
-                        &detail,
-                        self.clock.now_utc(),
-                    );
+                    self.fail_unstarted_run(&task, &run_id, detail);
                     tracing::warn!(
                         task = %task.name,
                         run_id = %run_id,
@@ -632,6 +648,19 @@ impl SquadScheduler {
                 .await;
             });
         }
+    }
+
+    /// Close a run whose evaluation never began.
+    fn fail_unstarted_run(&self, task: &Task, run_id: &RunId, detail: RunDetail) {
+        settle_run(
+            &self.store,
+            &self.status,
+            task,
+            run_id,
+            RunStatus::Failed,
+            detail,
+            self.clock.now_utc(),
+        );
     }
 
     /// How many evaluations are executing right now.
@@ -757,6 +786,27 @@ struct EvaluateArgs {
     resolved_leaders: Arc<Mutex<HashMap<String, ResolvedLeader>>>,
 }
 
+/// Record how a run ended. If that fails the store keeps the outcome and shows
+/// it to every reader, the next tick writes it, and `squad status` says why.
+fn settle_run(
+    store: &TaskStore,
+    status: &Mutex<SchedulerStatus>,
+    task: &Task,
+    run_id: &RunId,
+    run_status: RunStatus,
+    detail: RunDetail,
+    finished_at: DateTime<Utc>,
+) {
+    if let Err(error) = store.settle_run(&task.id, run_id, run_status, detail, finished_at) {
+        tracing::warn!(
+            task = %task.name,
+            run_id = %run_id,
+            "squad: failed to record the run's outcome; retrying on the next tick: {error}"
+        );
+        SchedulerStatus::storage_failed(status, &error);
+    }
+}
+
 /// Open a run row, delegate evaluation, record the terminal status, and adjust
 /// backoff. Every store failure is logged and swallowed — one task's bad
 /// tick must never take down the daemon.
@@ -819,6 +869,7 @@ async fn evaluate_task(args: EvaluateArgs) {
     let Some(outcome) = outcome else {
         finish_canceled_run(
             &store,
+            &status,
             &task,
             &run_id,
             &run_log_dir,
@@ -853,12 +904,15 @@ async fn evaluate_task(args: EvaluateArgs) {
             "squad task run finished"
         );
     }
-    if let Err(error) = store.finish_run(&run_id, run_status, &detail, finished_at) {
-        tracing::warn!(
-            "squad: failed to record run outcome for {:?}: {error}",
-            task.name
-        );
-    }
+    settle_run(
+        &store,
+        &status,
+        &task,
+        &run_id,
+        run_status,
+        detail,
+        finished_at,
+    );
 
     if failed {
         let attempt = {
@@ -1002,6 +1056,7 @@ fn adjust_in_flight(status: &Arc<Mutex<SchedulerStatus>>, delta: isize) {
 /// task's backoff and failure streak are left exactly as they were.
 async fn finish_canceled_run(
     store: &TaskStore,
+    status: &Mutex<SchedulerStatus>,
     task: &Task,
     run_id: &RunId,
     run_log_dir: &std::path::Path,
@@ -1014,10 +1069,13 @@ async fn finish_canceled_run(
         status = ?RunStatus::Canceled,
         "squad task run canceled"
     );
-    if let Err(error) = store.finish_run(
+    settle_run(
+        store,
+        status,
+        task,
         run_id,
         RunStatus::Canceled,
-        &RunDetail {
+        RunDetail {
             // A leader that already wrote its verdict before the cancel keeps
             // its reason on the record.
             reason: crate::data::fs::RunVerdict::read_from(run_log_dir)
@@ -1026,12 +1084,7 @@ async fn finish_canceled_run(
             ..Default::default()
         },
         now,
-    ) {
-        tracing::warn!(
-            "squad: failed to record canceled run for {:?}: {error}",
-            task.name
-        );
-    }
+    );
     let Some(runtime) = runtime else {
         return;
     };
@@ -1134,3 +1187,6 @@ mod classify_tests {
         assert!(failed && detail.error.unwrap().contains("paused"));
     }
 }
+
+#[cfg(test)]
+mod disk_full_tests;

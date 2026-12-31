@@ -201,8 +201,13 @@ pub(crate) fn render_squad(outcome: &SquadOutcome, json: bool) -> Option<String>
                 .as_ref()
                 .map(|error| format!("; config reload failed: {error}"))
                 .unwrap_or_default();
+            let storage = status
+                .storage_error
+                .as_ref()
+                .map(|error| format!("; runs cannot be recorded: {error}"))
+                .unwrap_or_default();
             Some(format!(
-                "squad on the awman daemon (PID {pid}) at {address}; {} tasks ({} active); last tick {last_tick}{unmet}{persistence}{config}",
+                "squad on the awman daemon (PID {pid}) at {address}; {} tasks ({} active); last tick {last_tick}{unmet}{persistence}{config}{storage}",
                 status.task_count, status.active_count
             ))
         }
@@ -359,5 +364,27 @@ fn relative_age(since: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
         s if s < 3600 => format!("{}m ago", s / 60),
         s if s < 86_400 => format!("{}h ago", s / 3600),
         s => format!("{}d ago", s / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn status_says_why_runs_cannot_be_recorded() {
+        let status = |storage_error: Option<&str>| {
+            let status = serde_json::from_value(serde_json::json!({
+                "running": true, "pid": 1, "bound_addr": null, "task_count": 1,
+                "active_count": 1, "in_flight": 0, "storage_error": storage_error,
+                "env_persistence": null, "unmet_env": [],
+            }))
+            .unwrap();
+            render_squad(&SquadOutcome::Status(status), false).unwrap()
+        };
+        let full = status(Some("sqlite error: no space left on device"));
+        assert!(full.contains("runs cannot be recorded"), "{full}");
+        assert!(full.contains("no space left on device"), "{full}");
+        assert!(!status(None).contains("recorded"));
     }
 }

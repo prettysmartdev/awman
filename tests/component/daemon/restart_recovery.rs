@@ -270,12 +270,23 @@ async fn submit(host: &Host, session: &str) -> (u16, Value) {
         .await
 }
 
-fn terminal_events(host: &Host, session: &str, command: &CommandId) -> usize {
-    paths(host)
-        .read_command_events(session, command.as_str())
-        .iter()
-        .filter(|event| matches!(event.payload, EventPayload::Done))
-        .count()
+async fn assert_one_terminal_event(host: &Host, session: &str, command: &CommandId) {
+    // The command row is committed before the terminal event is appended.
+    let paths = paths(host);
+    let count = wait_for_async(
+        "the terminal event is durable",
+        Duration::from_secs(5),
+        || async {
+            let count = paths
+                .read_command_events(session, command.as_str())
+                .iter()
+                .filter(|event| matches!(event.payload, EventPayload::Done))
+                .count();
+            (count > 0).then_some(count)
+        },
+    )
+    .await;
+    assert_eq!(count, 1, "{command}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -350,11 +361,7 @@ async fn a_restart_ends_or_repeats_each_interrupted_command_by_its_kind() {
     for ((case, session), command) in cases.iter().zip(&sessions).zip(&commands) {
         let (status, code) = case.4;
         let value = until(&host, command, "the command ended", |value| {
-            // The row becomes terminal before its event is published. Wait
-            // for both, then still require exactly one terminal event below.
-            value["status"] == status
-                && value.get("cleanup_status").is_none()
-                && terminal_events(&host, session, command) > 0
+            value["status"] == status && value.get("cleanup_status").is_none()
         })
         .await;
         assert_eq!(
@@ -368,7 +375,7 @@ async fn a_restart_ends_or_repeats_each_interrupted_command_by_its_kind() {
         );
         let runs = usize::from(status == "done");
         assert_eq!(launches(&host, command), runs, "{case:?}");
-        assert_eq!(terminal_events(&host, session, command), 1, "{case:?}");
+        assert_one_terminal_event(&host, session, command).await;
     }
     assert_eq!(pending(&host).await, 0);
     host.finish(|_, _| {}).await;
@@ -431,7 +438,7 @@ async fn a_restart_ends_a_pulled_command_with_its_result_and_event() {
     assert_eq!(value["status"], "cancelled", "{value}");
     assert_eq!(value["exit_code"], 130);
     assert_eq!(value["result"]["failure"]["code"], "daemon_restarted");
-    assert_eq!(terminal_events(&host, session.as_str(), &command), 1);
+    assert_one_terminal_event(&host, session.as_str(), &command).await;
     host.accepting().await;
     assert_eq!(host.runs().len(), runs);
     host.finish(|_, _| {}).await;
@@ -474,7 +481,7 @@ async fn a_restart_stops_the_agent_of_a_lost_automation_run() {
     assert_eq!(value["status"], "error", "{value}");
     assert_eq!(value["result"]["failure"]["code"], "execution_lost");
     assert_eq!(launches(&host, &command), 0);
-    assert_eq!(terminal_events(&host, &session, &command), 1);
+    assert_one_terminal_event(&host, &session, &command).await;
     host.finish(|_, _| {}).await;
 }
 

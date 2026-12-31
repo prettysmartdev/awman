@@ -2949,3 +2949,5 @@ async fn a_failed_stop_of_an_on_failure_agent_ends_the_phase() {
     assert_eq!(failed_stops(&seen), [&warning]);
     s.finish();
 }
+
+mod disk_full;

@@ -3,7 +3,9 @@ use super::error::ApiError;
 use crate::{
     command::{daemon_api::DaemonApi, instance::host::EngineInstanceHost},
     data::{
-        frontend_protocol::{Codec, FrontendFrame, FRONTEND_SUBPROTOCOL, MAX_FRAME_BYTES},
+        frontend_protocol::{
+            Codec, EngineFrame, FrontendFrame, ProtocolError, FRONTEND_SUBPROTOCOL, MAX_FRAME_BYTES,
+        },
         ids::InstanceId,
     },
 };
@@ -105,7 +107,7 @@ pub(super) async fn serve_frontend_socket(
     let hello = match incoming.decode::<FrontendFrame>(&first) {
         Ok((_, FrontendFrame::Hello(hello))) => hello,
         // A removed web-only hello field gets its fixed, clear reason.
-        Err(crate::data::frontend_protocol::ProtocolError::Retired(reason)) => {
+        Err(ProtocolError::Retired(reason)) => {
             refuse(&mut socket, "protocol_error", reason).await;
             return;
         }
@@ -123,6 +125,11 @@ pub(super) async fn serve_frontend_socket(
         }
     };
     let mut outgoing = Codec::new();
+    // Set while a snapshot is on its way to replace state this frontend
+    // missed. A frontend that counts its updates would see a gap in the ones
+    // queued before that snapshot, so those are not sent. Any other frontend
+    // applies them and then takes the snapshot.
+    let mut resyncing = false;
     loop {
         tokio::select! {
         biased;
@@ -137,7 +144,36 @@ pub(super) async fn serve_frontend_socket(
             },
             frame = rx.recv() => {
                 let Some(frame) = frame else { break };
-                let Ok(text) = outgoing.encode(&frame) else { refuse(&mut socket,"protocol_error","engine frame exceeds limit").await; break; };
+                match &frame {
+                    EngineFrame::Snapshot(_) | EngineFrame::SnapshotChunk { .. } => resyncing = false,
+                    EngineFrame::SequencedDelta { .. } if resyncing => continue,
+                    _ => {}
+                }
+                let text = match outgoing.encode(&frame) {
+                    Ok(text) => text,
+                    // Never end a session over one frame (and never log its
+                    // content). An answer goes cut down to fit; any other
+                    // frame is dropped and its state resent as a snapshot,
+                    // which always fits because it is split into chunks.
+                    Err(ProtocolError::Oversized { bytes, .. }) => {
+                        tracing::warn!(
+                            instance = %session.instance_id,
+                            frontend = %session.frontend_id,
+                            frame = %frame.kind(),
+                            tab = frame.tab_id().map(tracing::field::display),
+                            bytes,
+                            "engine frame exceeds the frame limit and was not sent"
+                        );
+                        match frame.without_payload().and_then(|frame| outgoing.encode(&frame).ok()) {
+                            Some(text) => text,
+                            None => {
+                                resyncing = resyncing || session.resync();
+                                continue;
+                            }
+                        }
+                    }
+                    Err(_) => { refuse(&mut socket,"protocol_error","invalid engine frame").await; break; }
+                };
             tokio::select! {
                 _ = session.subscription_lagged() => break,
                 sent = socket.send(Message::Text(text.into())).with_subscriber(tracing::subscriber::NoSubscriber::default()) => if sent.is_err() { break; },

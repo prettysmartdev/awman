@@ -9,6 +9,7 @@ mod nightly;
 mod pieces;
 mod policy;
 mod release;
+mod retry;
 
 #[allow(unused_imports)]
 pub use graph::{build_job_id, ci_builds, ci_test_jobs, lint_suites, test_job_id, TestJob};
@@ -19,6 +20,7 @@ pub fn outputs(m: &Manifest) -> anyhow::Result<Vec<(String, String)>> {
         (".github/workflows/ci.yml".into(), ci::render(m)?),
         (".github/workflows/nightly.yml".into(), nightly::render(m)?),
         (".github/workflows/release.yml".into(), release::render(m)?),
+        (".github/workflows/ci-retry.yml".into(), retry::render()),
     ])
 }
 use std::{collections::BTreeSet, path::Path};

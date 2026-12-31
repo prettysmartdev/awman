@@ -285,3 +285,57 @@ fn image_warnings_accumulate_once_each_and_outlive_the_run() {
         Some("base is stale\nagent is stale")
     );
 }
+
+/// The run row and the task's own row are written together: a caller that got
+/// an error must not leave a `running` row, which no evaluation would ever end.
+#[test]
+fn a_run_that_fails_to_open_leaves_no_running_row() {
+    let store = empty_store();
+    store.migrate().unwrap();
+    let task = task("alpha");
+    store.create(&task).unwrap();
+    store
+        .lock()
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON squad_tasks
+             BEGIN SELECT RAISE(FAIL, 'fixture'); END;",
+        )
+        .unwrap();
+    assert!(store.start_run(&task.id, None, now()).is_err());
+    assert!(store.runs_for("alpha", 10).unwrap().is_empty());
+}
+
+#[test]
+fn a_large_unsaved_result_does_not_block_another_task() {
+    let (store, first, run) = running();
+    let second = task("beta");
+    store.create(&second).unwrap();
+    store
+        .lock()
+        .execute_batch("PRAGMA max_page_count = 1")
+        .unwrap();
+    let detail = RunDetail {
+        error: Some("x".repeat(50_000)),
+        ..Default::default()
+    };
+    let error = store
+        .settle_run(&first.id, &run, RunStatus::Failed, detail, now())
+        .unwrap_err();
+    assert!(crate::data::storage_full::is_storage_full(&error));
+    let other = store.start_run(&second.id, None, now()).unwrap();
+    store
+        .settle_run(
+            &second.id,
+            &other,
+            RunStatus::NotTriggered,
+            RunDetail::default(),
+            now(),
+        )
+        .unwrap();
+    assert!(store.save_unsaved_outcomes().is_err());
+    assert_eq!(
+        store.run_status(&other).unwrap(),
+        Some(RunStatus::NotTriggered)
+    );
+    assert_eq!(store.run_status(&run).unwrap(), Some(RunStatus::Failed));
+}

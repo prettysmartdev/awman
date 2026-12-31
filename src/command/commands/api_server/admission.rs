@@ -900,6 +900,7 @@ impl ApiAdmission {
             );
             if let Some(policy) = dispatch
                 .prerequisite_admission(&path_parts)
+                .await
                 .map_err(AdmissionError::CommandAdmission)?
             {
                 flags_applied["prerequisites"] = policy;

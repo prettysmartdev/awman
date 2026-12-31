@@ -689,6 +689,7 @@ impl Command for SquadCommand {
                     last_tick: None,
                     in_flight: 0,
                     config_error: None,
+                    storage_error: None,
                     env_persistence: None,
                     unmet_env: Vec::new(),
                 };

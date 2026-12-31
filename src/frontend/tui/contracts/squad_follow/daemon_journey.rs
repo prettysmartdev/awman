@@ -45,9 +45,11 @@ impl OwnerResolver for Events {
 }
 
 struct Daemon {
+    hub: Arc<TerminalHub>,
     ops: Arc<TerminalOperations>,
     clients: AtomicUsize,
     frames: Mutex<Vec<(TerminalId, TerminalClientFrame)>>,
+    expected_stale_resize: Mutex<Option<TerminalId>>,
     streams: Mutex<CancellationToken>,
 }
 
@@ -80,6 +82,7 @@ async fn terminal(
                 incoming = socket.recv() => {
                     let Some(Ok(Message::Text(text))) = incoming else { break; };
                     let frame: TerminalClientFrame = serde_json::from_str(&text).unwrap();
+                    let resize = matches!(frame, TerminalClientFrame::Resize { .. });
                     daemon.frames.lock().unwrap().push((id.clone(), frame.clone()));
                     match session.handle_client_frame(frame) {
                         Ok(response) => {
@@ -88,17 +91,28 @@ async fn terminal(
                             }
                             if response.detached { break; }
                         }
-                        Err(refusal) => {
-                            // Exit or a control transfer can fence an in-flight resize.
-                            // Match the production socket: refuse it, keep output alive,
-                            // and reach detach/cleanup instead of panicking the worker.
-                            let error = crate::frontend::api::terminals::refusal_error(&refusal);
-                            let frame = TerminalFrame::Error {
-                                code: error.code.to_owned(),
-                                error: error.message,
-                            };
+                        // This regression deliberately fences one in-flight resize.
+                        // Every other refusal on an open terminal still fails the fixture.
+                        Err(crate::command::terminals::TerminalRefusal::InputNotAllowed)
+                            if resize && {
+                                let mut expected = daemon.expected_stale_resize.lock().unwrap();
+                                if expected.as_ref() == Some(&id) { expected.take(); true } else { false }
+                            } => {
+                            let error = crate::frontend::api::terminals::refusal_error(
+                                &crate::command::terminals::TerminalRefusal::InputNotAllowed,
+                            );
+                            let frame = TerminalFrame::Error { code: error.code.to_owned(), error: error.message };
                             if socket.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.is_err() { break; }
                         }
+                        // As in production, a frame that crosses the terminal's exit is
+                        // answered and the viewer still gets its `Exit`. While the
+                        // terminal is open, a correct client is never refused.
+                        Err(refusal) if daemon.hub.get(&id).is_ok_and(|t| t.state != crate::data::terminal::TerminalState::Open) => {
+                            let error = crate::frontend::api::terminals::refusal_error(&refusal);
+                            let frame = TerminalFrame::Error { code: error.code.to_owned(), error: error.message };
+                            if socket.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.is_err() { break; }
+                        }
+                        Err(_) => panic!("the client sent a frame refused by terminal policy"),
                     }
                 }
                 frame = session.next_frame() => {
@@ -296,9 +310,11 @@ impl Fixture {
             Arc::new(Events),
         ));
         let daemon = Arc::new(Daemon {
+            hub: hub.clone(),
             ops,
             clients: AtomicUsize::new(0),
             frames: Mutex::new(vec![]),
+            expected_stale_resize: Mutex::new(None),
             streams: Mutex::new(CancellationToken::new()),
         });
         let router = axum::Router::new()
@@ -433,6 +449,7 @@ async fn stale_viewer_resize_is_refused_and_output_and_cleanup_continue() {
     replacement
         .handle_client_frame(TerminalClientFrame::TakeControl)
         .unwrap();
+    *f.daemon.expected_stale_resize.lock().unwrap() = Some(producer.id().clone());
     stream
         .send(TerminalClientFrame::Resize {
             cols: 101,
@@ -455,6 +472,7 @@ async fn stale_viewer_resize_is_refused_and_output_and_cleanup_continue() {
     })
     .await
     .unwrap();
+    assert!(f.daemon.expected_stale_resize.lock().unwrap().is_none());
     assert!(replacement.holds_grant());
     assert!(
         input.try_recv().is_err(),

@@ -16,6 +16,8 @@ use crate::data::workflow_state::WorkflowState;
 #[derive(Debug, Clone)]
 pub struct WorkflowStateStore {
     git_root: PathBuf,
+    #[cfg(test)]
+    pub(crate) disk: test_disk::Disk,
 }
 
 impl WorkflowStateStore {
@@ -23,6 +25,8 @@ impl WorkflowStateStore {
     pub fn new(session: &Session) -> Self {
         Self {
             git_root: session.git_root().to_path_buf(),
+            #[cfg(test)]
+            disk: Default::default(),
         }
     }
 
@@ -31,6 +35,8 @@ impl WorkflowStateStore {
     pub fn at_git_root(git_root: impl Into<PathBuf>) -> Self {
         Self {
             git_root: git_root.into(),
+            #[cfg(test)]
+            disk: Default::default(),
         }
     }
 
@@ -169,6 +175,10 @@ impl WorkflowStateStore {
         let path = self.path_for(state)?;
         let json = serde_json::to_string_pretty(state)
             .map_err(|e| DataError::ConfigSerialize { source: e })?;
+        #[cfg(test)]
+        self.disk
+            .write()
+            .map_err(|error| DataError::io(&path, error))?;
         write_config_file_atomically(&path, &json)?;
         Ok(path)
     }
@@ -257,4 +267,33 @@ fn project_state_parent(
 fn revision_key(pin: &crate::data::project::ProjectPin) -> String {
     let key = format!("{}\n{}", pin.metadata_digest, pin.config_revision);
     sha256_hex(key.as_bytes())[..16].to_string()
+}
+
+/// A disk that fills up, for tests of what a run does then.
+#[cfg(test)]
+pub(crate) mod test_disk {
+    use std::sync::{Arc, Mutex};
+
+    /// How many more saves fit; `None` is a disk with room. Clones share it.
+    #[derive(Debug, Clone, Default)]
+    pub(crate) struct Disk(Arc<Mutex<Option<usize>>>);
+
+    impl Disk {
+        pub(crate) fn full_after(&self, saves: usize) {
+            *self.0.lock().unwrap() = Some(saves);
+        }
+        pub(crate) fn free(&self) {
+            *self.0.lock().unwrap() = None;
+        }
+        pub(super) fn write(&self) -> std::io::Result<()> {
+            match &mut *self.0.lock().unwrap() {
+                None => Ok(()),
+                Some(0) => Err(std::io::ErrorKind::StorageFull.into()),
+                Some(left) => {
+                    *left -= 1;
+                    Ok(())
+                }
+            }
+        }
+    }
 }

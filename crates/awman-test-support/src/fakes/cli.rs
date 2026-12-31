@@ -179,7 +179,10 @@ impl FakeCli {
         }
         let mut temp = tempfile::NamedTempFile::new_in(&self.dir).expect("rules temp file");
         temp.write_all(text.as_bytes()).expect("write rules");
-        temp.persist(self.dir.join("rules")).expect("install rules");
+        // Not `persist`: on Windows it cannot replace a file that a running
+        // fake has open. `std::fs::rename` falls back to a POSIX rename there.
+        let temp = temp.into_temp_path();
+        std::fs::rename(&temp, self.dir.join("rules")).expect("install rules");
     }
 
     /// Opt into a private Docker image store. Successful builds publish their

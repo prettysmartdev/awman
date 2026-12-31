@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Stream Linux runner resource observations while an unchanged diagnostic runs.
+# Command names only: argv and environment can contain credentials.
+set -euo pipefail
+log=${1:?usage: diagnostic-run.sh LOG COMMAND [ARGS...]}
+shift
+[ "$#" -gt 0 ]
+mkdir -p -- "$(dirname -- "$log")"
+observe() {
+    date -u +'%FT%TZ'
+    for file in /proc/meminfo /proc/pressure/memory /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current; do
+        if [ -r "$file" ]; then
+            printf '%s\n' "$file"
+            cat "$file"
+        fi
+    done
+    df -Pk .
+    ps -e -o comm=,rss=,stat= | sort -k2,2nr | head -n 12 || true
+}
+monitor() {
+    sleep_pid=
+    trap '
+        if [ -n "$sleep_pid" ]; then
+            kill "$sleep_pid" 2>/dev/null || true
+            wait "$sleep_pid" 2>/dev/null || true
+        fi
+        exit 0
+    ' TERM INT
+    while :; do
+        observe | tee -a "$log"
+        sleep 30 &
+        sleep_pid=$!
+        wait "$sleep_pid"
+        sleep_pid=
+    done
+}
+monitor &
+monitor_pid=$!
+cleanup() {
+    kill "$monitor_pid" 2>/dev/null || true
+    wait "$monitor_pid" 2>/dev/null || true
+}
+trap cleanup EXIT
+status=0
+"$@" || status=$?
+cleanup
+trap - EXIT
+observe | tee -a "$log"
+printf 'command_exit=%s\n' "$status" | tee -a "$log"
+exit "$status"

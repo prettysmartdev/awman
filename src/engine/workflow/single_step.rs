@@ -84,7 +84,8 @@ impl WorkflowEngine {
     /// Persist both sides of the factory call. A failed spawn has no live
     /// container; record Failed and attempt to save it before returning the
     /// factory error. A failed save is logged and resume handles the prior
-    /// interrupted Running checkpoint.
+    /// interrupted Running checkpoint. A launch that cannot be recorded fails
+    /// the same way, and its container, which no slot owns yet, is stopped.
     pub(super) async fn spawn_prepared_step(
         &mut self,
         step: &WorkflowStep,
@@ -92,7 +93,10 @@ impl WorkflowEngine {
     ) -> Result<StepLaunch, EngineError> {
         self.state
             .set_status(&step.name, StepState::Running { container_id: None });
-        self.persist()?;
+        if let Err(error) = self.persist() {
+            self.record_failed_launch(step, &error);
+            return Err(error);
+        }
         let execution = match self
             .agent_factory
             .execution_for_step(step, &self.session, &prepared.runtime)
@@ -100,17 +104,7 @@ impl WorkflowEngine {
         {
             Ok(execution) => execution,
             Err(error) => {
-                self.state.set_status(
-                    &step.name,
-                    StepState::Failed {
-                        exit_code: -1,
-                        error_message: Some(error.to_string()),
-                    },
-                );
-                if let Err(save_error) = self.persist() {
-                    tracing::error!(step = %self.redaction.redact(&step.name), error = %self.redaction.redact(&save_error.to_string()),
-                            spawn_error = %self.redaction.redact(&error.to_string()), "could not persist failed workflow launch");
-                }
+                self.record_failed_launch(step, &error);
                 return Err(error);
             }
         };
@@ -122,7 +116,11 @@ impl WorkflowEngine {
         );
         self.state
             .record_step_container(&step.name, &execution.handle().name);
-        self.persist()?;
+        if let Err(error) = self.persist() {
+            self.stop_unrecorded_execution(step, execution).await;
+            self.record_failed_launch(step, &error);
+            return Err(error);
+        }
         let agent = prepared.runtime.step_agent;
         let model = prepared.runtime.step_model;
         self.last_launched_identity = Some((agent.clone(), model.clone()));
@@ -131,6 +129,40 @@ impl WorkflowEngine {
             agent,
             model,
         })
+    }
+
+    fn record_failed_launch(&mut self, step: &WorkflowStep, error: &EngineError) {
+        self.state.set_status(
+            &step.name,
+            StepState::Failed {
+                exit_code: -1,
+                error_message: Some(error.to_string()),
+            },
+        );
+        if let Err(save_error) = self.persist() {
+            tracing::error!(step = %self.redaction.redact(&step.name), error = %self.redaction.redact(&save_error.to_string()),
+                spawn_error = %self.redaction.redact(&error.to_string()), "could not persist failed workflow launch");
+        }
+    }
+
+    /// Stop a container that just started and is in no slot. Its end is still
+    /// awaited, so that the factory can settle what it holds for it.
+    async fn stop_unrecorded_execution(
+        &mut self,
+        step: &WorkflowStep,
+        mut execution: AgentExecution,
+    ) {
+        let handle = execution.handle().clone();
+        let interrupt = execution.cancel_handle();
+        let factory = self.agent_factory.clone();
+        tokio::spawn(async move {
+            let result = execution.wait().await;
+            factory
+                .execution_finished(execution.handle().clone(), succeeded(&result))
+                .await;
+        });
+        self.stop_agents(vec![(format!("step '{}'", step.name), handle, interrupt)])
+            .await;
     }
 
     /// The attribution of a main step's container (WI 0137 §5): its index

@@ -312,6 +312,7 @@ impl TaskGateway for DaemonSquadClient {
                 .unwrap_or(None),
             in_flight: record.running,
             config_error: detail["config_error"].as_str().map(str::to_string),
+            storage_error: detail["storage_error"].as_str().map(str::to_string),
             env_persistence: serde_json::from_value(detail["env_persistence"].clone()).ok(),
             unmet_env: serde_json::from_value(detail["unmet_env"].clone()).unwrap_or_default(),
         })

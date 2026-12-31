@@ -666,7 +666,7 @@ impl<F: CommandFrontend> Dispatch<F> {
 
     /// Validate credential flags before remote admission, using the same
     /// parser and policy ceiling as command construction. Returns names only.
-    pub fn prerequisite_admission(
+    pub async fn prerequisite_admission(
         &self,
         path: &[&str],
     ) -> Result<Option<serde_json::Value>, CommandError> {
@@ -685,11 +685,9 @@ impl<F: CommandFrontend> Dispatch<F> {
         }
         let flags = ResolvedFlags::resolve(&self.frontend, &canonical, spec)?;
         let args = ResolvedArgs::resolve(&self.frontend, &canonical, spec.arguments)?;
-        let session = self
-            .session
-            .try_read()
-            .map_err(|_| CommandError::Other("session is write-locked".into()))?
-            .clone();
+        // Wait for the session instead of refusing: an earlier queued command
+        // of this session may be reading its configuration right now.
+        let session = self.session.read().await.clone();
         let with_check = declares(prerequisites::FLAG_CHECK);
         let project_local_owner = self.project_local_owner(&session);
         let ctx = BuildContext {
@@ -1118,6 +1116,23 @@ impl From<&str> for CliConnectError {
     }
 }
 
+/// The questions a snapshot holds for one tab.
+fn pending_dialogs(
+    tab_id: &crate::data::ids::TabId,
+    snapshot: crate::data::instance_snapshot::InstanceSnapshot,
+) -> impl Iterator<
+    Item = (
+        crate::data::ids::DialogId,
+        crate::data::dialog::DialogRequest,
+    ),
+> + '_ {
+    snapshot
+        .pending_dialogs
+        .into_iter()
+        .filter(move |dialog| &dialog.tab_id == tab_id)
+        .map(|dialog| (dialog.dialog_id, dialog.request))
+}
+
 enum CliRenderEvent {
     Bytes(crate::data::frontend_protocol::OutputStream, Vec<u8>),
     Output(
@@ -1268,6 +1283,8 @@ impl CliRelayConnection {
         let _interrupt_on_drop = lifetime.clone().drop_guard();
         let mut dialogs =
             std::collections::HashMap::<crate::data::ids::DialogId, CancellationToken>::new();
+        let mut asked = std::collections::HashSet::new();
+        let mut snapshots = crate::data::frontend_protocol::SnapshotAssembler::default();
         self.sender
             .send(&FrontendFrame::Submit {
                 tab_id: self.tab_id.clone(),
@@ -1303,14 +1320,19 @@ impl CliRelayConnection {
                 }
                 frame = self.receiver.next() => {
                     let (_, frame) = frame.map_err(|e| e.to_string())?.ok_or("the daemon disconnected before the command finished")?;
+                    let mut raised = Vec::new();
                     match frame {
                         EngineFrame::CommandOutput {tab_id, stream, level, text} if tab_id == self.tab_id => {let _ = render_tx.send(CliRenderEvent::Output(stream, UserMessage {level, text}));}
                         EngineFrame::CommandBytes {tab_id, stream, bytes} if tab_id == self.tab_id => {let _ = render_tx.send(CliRenderEvent::Bytes(stream, bytes));}
                         EngineFrame::Notice {text, ..} => {let _ = render_tx.send(CliRenderEvent::Notice(text));}
-                        EngineFrame::DialogRequest {dialog_id, tab_id, request} if tab_id == self.tab_id => {
-                            let interrupted = lifetime.child_token();
-                            dialogs.insert(dialog_id.clone(), interrupted.clone());
-                            let _ = render_tx.send(CliRenderEvent::Dialog {id: dialog_id, request: Box::new(request), interrupted});
+                        EngineFrame::DialogRequest {dialog_id, tab_id, request} if tab_id == self.tab_id => raised.push((dialog_id, request)),
+                        // A question too large for one frame arrives in the
+                        // snapshot the daemon sends in its place.
+                        EngineFrame::Snapshot(snapshot) => raised.extend(pending_dialogs(&self.tab_id, snapshot)),
+                        EngineFrame::SnapshotChunk {chunk, of, bytes} => {
+                            if let Some(snapshot) = snapshots.push(chunk, of, &bytes).map_err(|e| e.to_string())? {
+                                raised.extend(pending_dialogs(&self.tab_id, snapshot));
+                            }
                         }
                         EngineFrame::DialogClosed {dialog_id, ..} => {
                             if let Some(token) = dialogs.remove(&dialog_id) {token.cancel();}
@@ -1326,6 +1348,14 @@ impl CliRelayConnection {
                         }
                         EngineFrame::Detach(reason) => return Err(format!("the engine detached the CLI: {}", reason.as_str())),
                         _ => {}
+                    }
+                    for (id, request) in raised {
+                        // Asked once, whichever frame brought it first.
+                        if asked.insert(id.clone()) {
+                            let interrupted = lifetime.child_token();
+                            dialogs.insert(id.clone(), interrupted.clone());
+                            let _ = render_tx.send(CliRenderEvent::Dialog {id, request: Box::new(request), interrupted});
+                        }
                     }
                 }
             }

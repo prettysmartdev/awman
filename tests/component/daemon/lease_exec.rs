@@ -10,6 +10,7 @@
 use super::support::Api;
 use crate::support;
 use awman::command::daemon_api::{keys, worker_pull};
+use awman::data::command_cleanups::CommandCleanupStore;
 use awman::data::fs::data_paths::DataPaths;
 use awman::data::ids::{CommandId, LeaseId};
 use awman::data::worker::wire::LeaseResource;
@@ -304,8 +305,26 @@ impl Host {
         }
     }
 
+    /// Wait until the daemon has confirmed every ended job's containers gone.
+    /// A job that fails or is cancelled is recorded for cleanup before its
+    /// lease ends; the daemon then lists its containers with the fake CLI, and
+    /// a shutdown does not wait for a listing in flight.
+    pub(crate) async fn containers_settled(&self) {
+        let store = self.api().api.worker.as_ref().unwrap().store.clone();
+        let cleanups = CommandCleanupStore::new(store);
+        wait_for_async(
+            "the ended jobs' containers are confirmed gone",
+            Duration::from_secs(20),
+            || async { (cleanups.count().unwrap() == 0).then_some(()) },
+        )
+        .await;
+    }
+
     /// Stop everything; `check` reads the private state before cleanup.
     pub(crate) async fn finish(mut self, check: impl FnOnce(&Path, &Path)) {
+        if self.server.is_some() {
+            self.containers_settled().await;
+        }
         self.stop().await;
         check(self.s.root(), self.docker.dir());
         self.wsp.shutdown().await;

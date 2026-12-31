@@ -381,8 +381,24 @@ pub struct TaskSaveJournal {
     pub prior_config: Option<String>,
 }
 
+/// How a run ended, while that could not be written to the database.
+#[derive(Debug, Clone)]
+struct UnsavedOutcome {
+    run_id: RunId,
+    task_id: TaskId,
+    status: RunStatus,
+    detail: RunDetail,
+    finished_at: DateTime<Utc>,
+}
+
 /// SQLite-backed task store. The squad daemon is its only constructor.
 pub struct TaskStore {
+    /// Outcomes from [`settle_run`](Self::settle_run) that are not in the
+    /// database yet, oldest first. Reads show them in place of the `running`
+    /// rows, which stay until a later write works and keep the task from being
+    /// evaluated again. Lost with the process: a restart then finds the row
+    /// `running` and reconciles it.
+    unsaved: Mutex<Vec<UnsavedOutcome>>,
     definition_lock: std::sync::Arc<Mutex<()>>,
     conn: std::sync::Arc<Mutex<Connection>>,
 }
@@ -409,12 +425,14 @@ impl TaskStore {
         let conn = Connection::open(db_file)?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         Ok(Self {
+            unsaved: Default::default(),
             definition_lock: Default::default(),
             conn: std::sync::Arc::new(Mutex::new(conn)),
         })
     }
     pub(crate) fn from_connection(conn: std::sync::Arc<Mutex<Connection>>) -> Self {
         Self {
+            unsaved: Default::default(),
             conn,
             definition_lock: Default::default(),
         }
@@ -623,11 +641,15 @@ impl TaskStore {
     }
 
     pub fn get(&self, name: &str) -> Result<Option<Task>, DataError> {
-        Self::read_task(&self.lock(), "name", name)
+        let conn = self.lock();
+        let task = Self::read_task(&conn, "name", name)?;
+        Ok(task.map(|task| self.with_unsaved_status(task)))
     }
 
     pub fn get_by_id(&self, id: &TaskId) -> Result<Option<Task>, DataError> {
-        Self::read_task(&self.lock(), "id", id.as_str())
+        let conn = self.lock();
+        let task = Self::read_task(&conn, "id", id.as_str())?;
+        Ok(task.map(|task| self.with_unsaved_status(task)))
     }
 
     pub fn task_by_save_id(&self, save_id: &TaskSaveId) -> Result<Option<Task>, DataError> {
@@ -657,6 +679,45 @@ impl TaskStore {
         raw.map(task_from_raw).transpose()
     }
 
+    fn unsaved(&self) -> std::sync::MutexGuard<'_, Vec<UnsavedOutcome>> {
+        self.unsaved
+            .lock()
+            .expect("unsaved outcomes mutex poisoned")
+    }
+
+    /// A task cannot start a run while its last one is unsaved, so an unsaved
+    /// outcome of the task is always the one of its latest run.
+    fn with_unsaved_status(&self, mut task: Task) -> Task {
+        if task.last_run_status == Some(RunStatus::Running) {
+            if let Some(outcome) = self.unsaved().iter().find(|o| o.task_id == task.id) {
+                task.last_run_status = Some(outcome.status);
+                task.last_run_phase = None;
+                task.building_image = None;
+            }
+        }
+        task
+    }
+
+    fn with_unsaved_outcome(&self, mut run: Run) -> Run {
+        if run.status == RunStatus::Running {
+            if let Some(outcome) = self.unsaved().iter().find(|o| o.run_id == run.id) {
+                run.status = outcome.status;
+                run.finished_at = Some(outcome.finished_at);
+                run.error.clone_from(&outcome.detail.error);
+                run.reason.clone_from(&outcome.detail.reason);
+                run.workflow_path = outcome.detail.workflow_path.clone().or(run.workflow_path);
+                run.workflow_state_path = outcome
+                    .detail
+                    .workflow_state_path
+                    .clone()
+                    .or(run.workflow_state_path);
+                run.phase = None;
+                run.building_image = None;
+            }
+        }
+        run
+    }
+
     pub fn list(&self) -> Result<Vec<Task>, DataError> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -677,7 +738,10 @@ impl TaskStore {
              FROM squad_tasks ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], task_from_row)?;
-        collect_tasks(rows)
+        Ok(collect_tasks(rows)?
+            .into_iter()
+            .map(|task| self.with_unsaved_status(task))
+            .collect())
     }
 
     /// Apply an edit to one task, returning it as it now stands (`None` when
@@ -760,7 +824,7 @@ impl TaskStore {
             [save_id.to_string()],
         )?;
         tx.commit()?;
-        Ok(updated)
+        Ok(updated.map(|task| self.with_unsaved_status(task)))
     }
 
     pub fn begin_definition_save(&self, journal: &TaskSaveJournal) -> Result<(), DataError> {
@@ -997,9 +1061,22 @@ impl TaskStore {
         started_at: DateTime<Utc>,
         unmet_env: &[String],
     ) -> Result<RunId, DataError> {
+        // Only this task's previous row must be closed. Another task's
+        // large result may still need more space than this run does.
+        let prior = self
+            .unsaved()
+            .iter()
+            .find(|o| &o.task_id == task_id)
+            .cloned();
+        if let Some(prior) = prior {
+            self.save_outcome(&prior)?;
+        }
         let id = RunId::new();
-        let conn = self.lock();
-        conn.execute(
+        let mut conn = self.lock();
+        // Both or neither: a `running` row that the caller was told does not
+        // exist would keep the task from ever being evaluated again.
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO squad_runs (id, task_id, status, session_id, started_at, unmet_env)
              VALUES (?1, ?2, 'running', ?3, ?4, ?5)",
             params![
@@ -1015,13 +1092,60 @@ impl TaskStore {
         // exactly one evaluation, and clearing it in the same place the run
         // row is created means no path can start a run and leave the request
         // standing for the next tick to serve a second time.
-        conn.execute(
+        tx.execute(
             "UPDATE squad_tasks
                 SET last_run_at = ?1, updated_at = ?1, trigger_requested_at = NULL
               WHERE id = ?2",
             params![timestamp(started_at), task_id],
         )?;
+        tx.commit()?;
         Ok(id)
+    }
+
+    /// Close a run that has ended, whether or not the database can be written.
+    /// On an error the outcome is kept, shown by every read, and written by
+    /// [`save_unsaved_outcomes`](Self::save_unsaved_outcomes).
+    pub fn settle_run(
+        &self,
+        task_id: &TaskId,
+        run_id: &RunId,
+        status: RunStatus,
+        detail: RunDetail,
+        finished_at: DateTime<Utc>,
+    ) -> Result<(), DataError> {
+        let Err(error) = self.finish_run(run_id, status, &detail, finished_at) else {
+            return Ok(());
+        };
+        self.unsaved().push(UnsavedOutcome {
+            run_id: run_id.clone(),
+            task_id: task_id.clone(),
+            status,
+            detail,
+            finished_at,
+        });
+        Err(error)
+    }
+
+    fn save_outcome(&self, outcome: &UnsavedOutcome) -> Result<(), DataError> {
+        self.finish_run(
+            &outcome.run_id,
+            outcome.status,
+            &outcome.detail,
+            outcome.finished_at,
+        )?;
+        self.unsaved().retain(|o| o.run_id != outcome.run_id);
+        Ok(())
+    }
+
+    /// Try each pending outcome once per tick. A smaller update can still
+    /// fit when SQLite refuses to allocate pages for a larger one.
+    pub fn save_unsaved_outcomes(&self) -> Result<(), DataError> {
+        let pending = self.unsaved().clone();
+        let mut result = Ok(());
+        for outcome in pending {
+            result = result.and(self.save_outcome(&outcome));
+        }
+        result
     }
 
     /// Close a running run. A workflow path already recorded by
@@ -1135,12 +1259,15 @@ impl TaskStore {
         let rows = stmt.query_map(params![name, limit as i64], run_from_row)?;
         let mut runs = Vec::new();
         for row in rows {
-            runs.push(run_from_raw(row?)?);
+            runs.push(self.with_unsaved_outcome(run_from_raw(row?)?));
         }
         Ok(runs)
     }
 
     pub fn run_status(&self, id: &RunId) -> Result<Option<RunStatus>, DataError> {
+        if let Some(outcome) = self.unsaved().iter().find(|o| &o.run_id == id) {
+            return Ok(Some(outcome.status));
+        }
         let value: Option<String> = self
             .lock()
             .query_row("SELECT status FROM squad_runs WHERE id = ?1", [id], |row| {
@@ -1169,10 +1296,16 @@ impl TaskStore {
                 run_from_row,
             )
             .optional()?;
-        raw.map(run_from_raw).transpose()
+        Ok(raw
+            .map(run_from_raw)
+            .transpose()?
+            .map(|run| self.with_unsaved_outcome(run))
+            .filter(|run| run.status == RunStatus::Running))
     }
 
     pub fn reconcile_orphaned_runs(&self, now: DateTime<Utc>) -> Result<usize, DataError> {
+        // A restarted squad feature still knows how these runs ended.
+        self.save_unsaved_outcomes()?;
         let conn = self.lock();
         Ok(conn.execute(
             "UPDATE squad_runs
