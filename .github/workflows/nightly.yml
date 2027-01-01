@@ -38,14 +38,105 @@ jobs:
       actions: read
       pull-requests: read
 
+  flake-archive:
+    name: Archive for independent Linux repetitions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      archive_sha256: ${{ steps.digests.outputs.archive_sha256 }}
+      expected_sha256: ${{ steps.digests.outputs.expected_sha256 }}
+      binary_sha256: ${{ steps.digests.outputs.binary_sha256 }}
+    steps:
+      - name: Check out the commit under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)
+        with:
+          toolchain: "1.94.0"
+      - name: Compute the cache key
+        id: cache-key
+        run: |
+          key=$(cargo xtask ci cache-key --build linux-x64-default)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+      - name: Restore the cargo and build cache (nearest earlier key on a miss)
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ steps.cache-key.outputs.prefix }}
+      - name: Install the pinned test runner
+        run: cargo xtask test install-runner
+      - name: Build the nextest archive and the debug binary
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            # Nextest recompiles xtask; Windows cannot replace a running exe.
+            cp target/debug/xtask.exe target/xtask-archive.exe
+            target/xtask-archive.exe test archive --build linux-x64-default --out archive
+          else
+            cargo xtask test archive --build linux-x64-default --out archive
+          fi
+      - name: Record digests
+        id: digests
+        run: |
+          cp "target/debug/awman$(if [ "$RUNNER_OS" = Windows ]; then echo .exe; fi)" archive/awman-debug-linux-x64-default
+          cargo xtask ci digest record --out archive/digests.json \
+            archive=archive/test-archive-linux-x64-default.tar.zst \
+            expected=archive/expected-tests-linux-x64-default.json \
+            binary=archive/awman-debug-linux-x64-default >> "$GITHUB_OUTPUT"
+      - name: Upload independently compiled suite inventories
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-inventory-nightly-flake-linux-x64-default
+          path: archive/suite-inventories.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Upload the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-archive-nightly-flake-linux-x64-default
+          path: archive
+          if-no-files-found: error
+          retention-days: 7
+      - name: Record cache statistics
+        if: ${{ always() }}
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+          CACHE_KEY: ${{ steps.cache-key.outputs.key }}
+        run: cargo xtask ci cache-stats --build linux-x64-default --key "$CACHE_KEY" --hit "${CACHE_HIT:-false}" --out cache-stats
+      - name: Upload cache statistics
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-nightly-flake-cache-linux-x64-default
+          path: cache-stats
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Save the cache (main pushes only)
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cache-key.outputs.key }}
+
   flake-repeat:
     name: Flake repetition ${{ matrix.run }} (shuffled, under CPU contention)
-    needs: full
+    needs: flake-archive
     if: >-
-      ${{ !cancelled() &&
-          needs.full.outputs.linux_x64_default_archive_sha256 != '' &&
-          needs.full.outputs.linux_x64_default_expected_sha256 != '' &&
-          needs.full.outputs.linux_x64_default_binary_sha256 != '' }}
+      ${{ !cancelled() && needs.flake-archive.result == 'success' &&
+          needs.flake-archive.outputs.archive_sha256 != '' &&
+          needs.flake-archive.outputs.expected_sha256 != '' &&
+          needs.flake-archive.outputs.binary_sha256 != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -74,16 +165,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends stress-ng openssh-server
           cargo xtask fixtures fetch --tier boundary
           cargo xtask ci sweep --init
-      - name: Reuse the full gate's exact test archive for every repetition
+      - name: Reuse the independent exact test archive for every repetition
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-archive-nightly-gate-linux-x64-default
+          name: test-archive-nightly-flake-linux-x64-default
           path: archive
       - name: Verify the downloaded archive
         env:
-          ARCHIVE_SHA256: ${{ needs.full.outputs.linux_x64_default_archive_sha256 }}
-          EXPECTED_SHA256: ${{ needs.full.outputs.linux_x64_default_expected_sha256 }}
-          BINARY_SHA256: ${{ needs.full.outputs.linux_x64_default_binary_sha256 }}
+          ARCHIVE_SHA256: ${{ needs.flake-archive.outputs.archive_sha256 }}
+          EXPECTED_SHA256: ${{ needs.flake-archive.outputs.expected_sha256 }}
+          BINARY_SHA256: ${{ needs.flake-archive.outputs.binary_sha256 }}
         run: |
           cargo xtask ci digest verify --file archive/digests.json \
             --expect "archive=$ARCHIVE_SHA256" \
@@ -216,6 +307,9 @@ jobs:
     name: Plan the complete daily mutation sample
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Check out the commit under test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -231,9 +325,15 @@ jobs:
           cargo xtask ci install-tool cargo-mutants
           echo "$PWD/target/xtask-tools" >> "$GITHUB_PATH"
       - name: Freeze the daily sample once for all partitions
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          created_at="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')"
+          [[ "$created_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
+          printf '%s\n' "$created_at" > mutation-created-at.txt
+          day="$(date -u --date="$created_at" +%j)"
           shards=40
-          shard=$(( $(date -u +%j | sed 's/^0*//') % shards ))
+          shard=$(( 10#$day % shards ))
           cargo mutants --package awman --file 'src/data/**/*.rs' --file 'src/command/**/*.rs' \
             --shard "$shard/$shards" --list --json > daily-mutants.json
           cargo xtask ci mutation plan --inventory daily-mutants.json --daily-shard "$shard" --out mutation-plan.json
@@ -241,7 +341,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutation-plan-${{ github.sha }}
-          path: mutation-plan.json
+          path: |
+            mutation-plan.json
+            mutation-created-at.txt
           if-no-files-found: error
           retention-days: 30
 

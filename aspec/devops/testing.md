@@ -561,7 +561,9 @@ expires = "2026-12-31"
 The manifest runner accepts `--test-threads N` (a positive integer) to limit
 nextest parallelism without changing suite deadlines, retries or selection.
 
-Nightly mutation freezes the existing date-selected 1/40 sample once, bound to
+Nightly mutation selects the UTC day from the immutable workflow invocation's
+creation timestamp, retains that timestamp and freezes the existing 1/40 sample
+once. A queued worker crossing midnight cannot change the selection. It is bound to
 the source, tree, run and attempt. It divides that same sample among 64 hosted
 partitions: residue `d + 40*p` modulo `40*64` is partition `p` of daily residue
 `d` modulo 40. The union is unchanged, with no duplicate mutants. Each partition
@@ -817,7 +819,7 @@ Coverage consumes the Linux shipping job's exact executable from the same workfl
 and source, instead of compiling it twice. Independent job-output digests bind
 both binary bytes and provenance; the consumer verifies the source, tree, run,
 producer attempt and build before making the downloaded file executable. The
-coverage job retains its 45-minute budget and complete workspace selection.
+coverage job retains its declared 90-minute budget and complete workspace selection.
 Guest OCI lookup accepts the manifest's architecture-specific fixture ID and the
 native kit's verified logical projection; fixture bytes and digest checks remain
 unchanged.

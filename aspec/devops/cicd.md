@@ -267,17 +267,21 @@ reports, plus:
 
 - `flake-hunt`: hosted tiers five times with recorded shuffle seeds under CPU
   contention; any intermittent failure opens a `flaky-test` issue with its
-  failure record. An unrelated platform failure in `full` does not suppress
-  the Linux repetitions when its independently exported archive, inventory and
-  binary digests are available. Cancellation or missing digests leaves the hunt
-  incomplete; all five complete repetitions and the full gate remain required.
+  failure record. A separate Linux archive producer has no dependency on
+  `full`; it uses the same complete build renderer and publishes independent
+  archive, inventory and binary digests. All five repetitions reuse that archive
+  and verify all three digests. A native cancellation in `full` cannot suppress
+  them. Workflow cancellation, a failed producer or missing digests leaves the
+  hunt incomplete; all five complete repetitions and the full gate remain required.
 - `seeded-defects`: runs known defects from `ci/seeded-defects/` against an
   isolated clean-HEAD baseline and patched checkout. Fresh JUnit output detects
   product failures; each run retains `seeded-defects.evidence`. Compiler
   failures, stale inputs, surviving defects, pipeline faults and blocked
   infrastructure are non-passing outcomes, never detected defects.
 - `mutation`: `cargo-mutants` on `src/data` and `src/command`, sampled. Freeze
-  the complete daily sample early, then start its 64 partitions after coverage
+  the complete daily sample early, using the immutable workflow invocation's
+  UTC creation date rather than the queued worker's clock. Keep that timestamp
+  with the plan so midnight and retries cannot resample the run. Start its 64 partitions after coverage
   terminates so the fan-out cannot hold coverage behind its worker queue.
   Coverage failure or missing coverage evidence does not skip any mutant:
   partitions run with a successful plan unless the workflow itself is cancelled.

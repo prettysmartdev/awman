@@ -847,7 +847,7 @@ fn hosted_soak_gets_only_its_explicitly_required_network_resources() {
 }
 
 #[test]
-fn stress_archives_get_independent_build_digests_across_the_workflow_call() {
+fn stress_archive_is_independent_of_native_gate_outcomes_and_keeps_all_five_runs() {
     let outputs: BTreeMap<_, _> = render::workflows::outputs(&manifest())
         .unwrap()
         .into_iter()
@@ -856,46 +856,148 @@ fn stress_archives_get_independent_build_digests_across_the_workflow_call() {
     let nightly: serde_yaml::Value =
         serde_yaml::from_str(&outputs[".github/workflows/nightly.yml"]).unwrap();
     let repetition = &nightly["jobs"]["flake-repeat"];
-    let admission = repetition["if"].as_str().expect(
-        "Linux repetitions need explicit archive admission after unrelated platform failures",
+    assert_eq!(
+        repetition["needs"].as_str(),
+        Some("flake-archive"),
+        "a cancelled native job must not be an ancestor of Linux repetitions"
     );
+    let producer = &nightly["jobs"]["flake-archive"];
+    assert!(
+        producer["needs"].is_null(),
+        "archive production must be independent of full"
+    );
+    assert!(
+        producer["if"].is_null(),
+        "normal cancellation must stop the archive job"
+    );
+    let admission = repetition["if"].as_str().unwrap();
     assert!(admission.contains("!cancelled()"));
-    assert!(!admission.contains("success()"));
-    assert!(!admission.contains("needs.full.result"));
+    assert!(admission.contains("needs.flake-archive.result == 'success'"));
+    assert!(!admission.contains("needs.full"));
     assert_eq!(
         repetition["strategy"]["matrix"]["run"],
         serde_yaml::to_value([1, 2, 3, 4, 5]).unwrap()
     );
-    let verifier = nightly["jobs"]["flake-repeat"]["steps"]
-        .as_sequence()
-        .unwrap()
-        .iter()
-        .find(|step| step["name"].as_str() == Some("Verify the downloaded archive"))
-        .unwrap();
+    let step = |job: &serde_yaml::Value, name: &str| -> serde_yaml::Value {
+        job["steps"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|step| step["name"].as_str() == Some(name))
+            .unwrap()
+            .clone()
+    };
+    // The independent producer uses the full build path, not a reduced test archive.
+    for name in [
+        "Build the nextest archive and the debug binary",
+        "Record digests",
+    ] {
+        assert_eq!(
+            step(producer, name)["run"],
+            step(&ci["jobs"]["build-linux-x64-default"], name)["run"]
+        );
+    }
+    assert_eq!(
+        step(producer, "Upload the archive")["with"]["name"].as_str(),
+        Some("test-archive-nightly-flake-linux-x64-default")
+    );
+    let verifier = step(repetition, "Verify the downloaded archive");
     for (name, env) in [
         ("archive", "ARCHIVE_SHA256"),
         ("expected", "EXPECTED_SHA256"),
         ("binary", "BINARY_SHA256"),
     ] {
         let key = format!("{name}_sha256");
-        let exported = format!("linux_x64_default_{key}");
-        assert!(admission.contains(&format!("needs.full.outputs.{exported} != ''")));
+        assert!(admission.contains(&format!("needs.flake-archive.outputs.{key} != ''")));
         assert_eq!(
-            ci["jobs"]["build-linux-x64-default"]["outputs"][&key].as_str(),
+            producer["outputs"][&key].as_str(),
             Some(format!("${{{{ steps.digests.outputs.{key} }}}}").as_str())
         );
         assert_eq!(
-            ci["on"]["workflow_call"]["outputs"][&exported]["value"].as_str(),
-            Some(format!("${{{{ jobs.build-linux-x64-default.outputs.{key} }}}}").as_str())
-        );
-        assert_eq!(
             verifier["env"][env].as_str(),
-            Some(format!("${{{{ needs.full.outputs.{exported} }}}}").as_str())
+            Some(format!("${{{{ needs.flake-archive.outputs.{key} }}}}").as_str())
         );
         assert!(verifier["run"]
             .as_str()
             .unwrap()
             .contains(&format!("--expect \"{name}=${env}\"")));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mutation_day_follows_the_invocation_across_midnight_and_leap_year() {
+    use awman_test_support::{TestCase, TestSandbox};
+    let outputs: BTreeMap<_, _> = render::workflows::outputs(&manifest())
+        .unwrap()
+        .into_iter()
+        .collect();
+    let nightly: serde_yaml::Value =
+        serde_yaml::from_str(&outputs[".github/workflows/nightly.yml"]).unwrap();
+    let plan = &nightly["jobs"]["mutation-plan"];
+    let freeze = plan["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|step| {
+            step["name"].as_str() == Some("Freeze the daily sample once for all partitions")
+        })
+        .unwrap()["run"]
+        .as_str()
+        .unwrap();
+    let doubles = r#"
+gh() {
+  test "$1" = api
+  test "$2" = "repos/test/awman/actions/runs/42"
+  printf '%s\n' "$TEST_CREATED_AT"
+}
+date() {
+  if [ "${2:-}" = "--date=$TEST_CREATED_AT" ]; then
+    printf '%s\n' "$TEST_INVOCATION_DAY"
+  else
+    printf '%s\n' "$TEST_WORKER_DAY"
+  fi
+}
+cargo() {
+  printf '%s\n' "$*" >> calls
+  if [ "$1" = mutants ]; then printf '[]\n'; fi
+}
+"#;
+    let script = format!("{doubles}\n{freeze}");
+    for (created, invocation_day, worker_day, shard) in [
+        ("2027-01-01T23:59:59Z", "001", "002", 1),
+        ("2028-12-31T23:59:59Z", "366", "001", 6),
+        ("2027-01-08T23:59:59Z", "008", "009", 8),
+    ] {
+        let sandbox = TestSandbox::for_test(TestCase::component(
+            "gates::tests::mutation_day_follows_the_invocation_across_midnight_and_leap_year",
+        ));
+        let output = sandbox
+            .command("bash")
+            .args(["-e", "-o", "pipefail", "-c", &script])
+            .env("GITHUB_REPOSITORY", "test/awman")
+            .env("GITHUB_RUN_ID", "42")
+            .env("TEST_CREATED_AT", created)
+            .env("TEST_INVOCATION_DAY", invocation_day)
+            .env("TEST_WORKER_DAY", worker_day)
+            .run();
+        output.assert_success();
+        let calls = std::fs::read_to_string(sandbox.work().join("calls")).unwrap();
+        assert!(
+            calls.contains(&format!("--shard {shard}/40 --list --json")),
+            "{calls}"
+        );
+        assert!(
+            calls.contains(&format!("--daily-shard {shard} --out mutation-plan.json")),
+            "{calls}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sandbox.work().join("mutation-created-at.txt"))
+                .unwrap()
+                .trim(),
+            created
+        );
+        sandbox.finish();
     }
 }
 

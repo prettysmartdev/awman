@@ -52,14 +52,15 @@ const HEAD: &str = r####"  full:
       actions: read
       pull-requests: read
 
+@@FLAKE_ARCHIVE@@
   flake-repeat:
     name: Flake repetition ${{ matrix.run }} (shuffled, under CPU contention)
-    needs: full
+    needs: flake-archive
     if: >-
-      ${{ !cancelled() &&
-          needs.full.outputs.linux_x64_default_archive_sha256 != '' &&
-          needs.full.outputs.linux_x64_default_expected_sha256 != '' &&
-          needs.full.outputs.linux_x64_default_binary_sha256 != '' }}
+      ${{ !cancelled() && needs.flake-archive.result == 'success' &&
+          needs.flake-archive.outputs.archive_sha256 != '' &&
+          needs.flake-archive.outputs.expected_sha256 != '' &&
+          needs.flake-archive.outputs.binary_sha256 != '' }}
     runs-on: @@RUNS_ON@@
     timeout-minutes: 60
     strategy:
@@ -81,16 +82,16 @@ const HEAD: &str = r####"  full:
           sudo apt-get install -y --no-install-recommends stress-ng openssh-server
           cargo xtask fixtures fetch --tier boundary
           cargo xtask ci sweep --init
-      - name: Reuse the full gate's exact test archive for every repetition
+      - name: Reuse the independent exact test archive for every repetition
         uses: @@DOWNLOAD@@
         with:
-          name: test-archive-nightly-gate-linux-x64-default
+          name: test-archive-nightly-flake-linux-x64-default
           path: archive
       - name: Verify the downloaded archive
         env:
-          ARCHIVE_SHA256: ${{ needs.full.outputs.linux_x64_default_archive_sha256 }}
-          EXPECTED_SHA256: ${{ needs.full.outputs.linux_x64_default_expected_sha256 }}
-          BINARY_SHA256: ${{ needs.full.outputs.linux_x64_default_binary_sha256 }}
+          ARCHIVE_SHA256: ${{ needs.flake-archive.outputs.archive_sha256 }}
+          EXPECTED_SHA256: ${{ needs.flake-archive.outputs.expected_sha256 }}
+          BINARY_SHA256: ${{ needs.flake-archive.outputs.binary_sha256 }}
         run: |
           cargo xtask ci digest verify --file archive/digests.json \
             --expect "archive=$ARCHIVE_SHA256" \
@@ -209,6 +210,9 @@ const HEAD: &str = r####"  full:
     name: Plan the complete daily mutation sample
     runs-on: @@RUNS_ON@@
     timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
     steps:
 @@CHECKOUT@@
 @@RUST@@
@@ -217,9 +221,15 @@ const HEAD: &str = r####"  full:
           cargo xtask ci install-tool cargo-mutants
           echo "$PWD/target/xtask-tools" >> "$GITHUB_PATH"
       - name: Freeze the daily sample once for all partitions
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          created_at="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')"
+          [[ "$created_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
+          printf '%s\n' "$created_at" > mutation-created-at.txt
+          day="$(date -u --date="$created_at" +%j)"
           shards=40
-          shard=$(( $(date -u +%j | sed 's/^0*//') % shards ))
+          shard=$(( 10#$day % shards ))
           cargo mutants --package awman --file 'src/data/**/*.rs' --file 'src/command/**/*.rs' \
             --shard "$shard/$shards" --list --json > daily-mutants.json
           cargo xtask ci mutation plan --inventory daily-mutants.json --daily-shard "$shard" --out mutation-plan.json
@@ -227,7 +237,9 @@ const HEAD: &str = r####"  full:
         uses: @@UPLOAD@@
         with:
           name: mutation-plan-${{ github.sha }}
-          path: mutation-plan.json
+          path: |
+            mutation-plan.json
+            mutation-created-at.txt
           if-no-files-found: error
           retention-days: 30
 
@@ -566,6 +578,7 @@ pub fn render(m: &Manifest) -> Result<String> {
         HEAD,
         &[
             ("RUNS_ON", &runs_on(&linux.runs_on)),
+            ("FLAKE_ARCHIVE", &super::ci::flake_archive(m)),
             (
                 "CHECKOUT",
                 &indent(&checkout_ref(false, "${{ github.sha }}"), 6),

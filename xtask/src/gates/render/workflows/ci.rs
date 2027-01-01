@@ -74,15 +74,6 @@ const TRIGGERS: &str = r##"on:
       verdict:
         description: passed, failed or blocked
         value: ${{ jobs.gate.outputs.verdict }}
-      linux_x64_default_archive_sha256:
-        description: Independent Linux x64 default test archive digest
-        value: ${{ jobs.build-linux-x64-default.outputs.archive_sha256 }}
-      linux_x64_default_expected_sha256:
-        description: Independent Linux x64 default test inventory digest
-        value: ${{ jobs.build-linux-x64-default.outputs.expected_sha256 }}
-      linux_x64_default_binary_sha256:
-        description: Independent Linux x64 default debug executable digest
-        value: ${{ jobs.build-linux-x64-default.outputs.binary_sha256 }}
 
 # Read-only by default; no job in this file holds a write scope.
 permissions:
@@ -261,15 +252,45 @@ fn lint(m: &Manifest) -> String {
 }
 
 fn build_job(m: &Manifest, id: &str) -> String {
-    let b = &m.builds[id];
-    let p = &m.platforms[&b.platform];
     let job = graph::build_job_id(m, id);
-    let smoke = b.kind == "build-smoke";
     let cond = format!(
         "!cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.builds), '{id}')"
     );
+    render_build_job(
+        m,
+        id,
+        &job,
+        &format!("Build {id}"),
+        &format!("    needs: plan\n    if: ${{{{ {cond} }}}}\n"),
+        "${{ needs.plan.outputs.gate }}-${{ inputs.mode }}",
+    )
+}
+
+/// The same complete archive build, without a native gate in its ancestry.
+pub(super) fn flake_archive(m: &Manifest) -> String {
+    render_build_job(
+        m,
+        "linux-x64-default",
+        "flake-archive",
+        "Archive for independent Linux repetitions",
+        "",
+        "nightly-flake",
+    )
+}
+
+fn render_build_job(
+    m: &Manifest,
+    id: &str,
+    job: &str,
+    name: &str,
+    admission: &str,
+    scope: &str,
+) -> String {
+    let b = &m.builds[id];
+    let p = &m.platforms[&b.platform];
+    let smoke = b.kind == "build-smoke";
     let mut s = format!(
-        "  {job}:\n    name: Build {id}\n    needs: plan\n    if: ${{{{ {cond} }}}}\n    runs-on: {}\n    timeout-minutes: 60\n",
+        "  {job}:\n    name: {name}\n{admission}    runs-on: {}\n    timeout-minutes: 60\n",
         runs_on(&p.runs_on)
     );
     if !smoke {
@@ -303,11 +324,11 @@ fn build_job(m: &Manifest, id: &str) -> String {
             ));
         }
         s.push_str(&format!(
-            "      - name: Install the pinned test runner\n        run: cargo xtask test install-runner\n      - name: Build the nextest archive and the debug binary\n        run: |\n          if [ \"$RUNNER_OS\" = Windows ]; then\n            # Nextest recompiles xtask; Windows cannot replace a running exe.\n            cp target/debug/xtask.exe target/xtask-archive.exe\n            target/xtask-archive.exe test archive --build {id} --out archive\n          else\n            cargo xtask test archive --build {id} --out archive\n          fi\n      - name: Record digests\n        id: digests\n        run: |\n          cp \"target/debug/awman$(if [ \"$RUNNER_OS\" = Windows ]; then echo .exe; fi)\" archive/awman-debug-{id}\n          cargo xtask ci digest record --out archive/digests.json \\\n            archive=archive/test-archive-{id}.tar.zst \\\n            expected=archive/expected-tests-{id}.json \\\n            binary=archive/awman-debug-{id} >> \"$GITHUB_OUTPUT\"\n      - name: Upload independently compiled suite inventories\n        uses: {UPLOAD}\n        with:\n          name: test-inventory-${{{{ needs.plan.outputs.gate }}}}-${{{{ inputs.mode }}}}-{id}\n          path: archive/suite-inventories.json\n          if-no-files-found: error\n          retention-days: 90\n      - name: Upload the archive\n        uses: {UPLOAD}\n        with:\n          name: test-archive-${{{{ needs.plan.outputs.gate }}}}-${{{{ inputs.mode }}}}-{id}\n          path: archive\n          if-no-files-found: error\n          retention-days: 7\n"
+            "      - name: Install the pinned test runner\n        run: cargo xtask test install-runner\n      - name: Build the nextest archive and the debug binary\n        run: |\n          if [ \"$RUNNER_OS\" = Windows ]; then\n            # Nextest recompiles xtask; Windows cannot replace a running exe.\n            cp target/debug/xtask.exe target/xtask-archive.exe\n            target/xtask-archive.exe test archive --build {id} --out archive\n          else\n            cargo xtask test archive --build {id} --out archive\n          fi\n      - name: Record digests\n        id: digests\n        run: |\n          cp \"target/debug/awman$(if [ \"$RUNNER_OS\" = Windows ]; then echo .exe; fi)\" archive/awman-debug-{id}\n          cargo xtask ci digest record --out archive/digests.json \\\n            archive=archive/test-archive-{id}.tar.zst \\\n            expected=archive/expected-tests-{id}.json \\\n            binary=archive/awman-debug-{id} >> \"$GITHUB_OUTPUT\"\n      - name: Upload independently compiled suite inventories\n        uses: {UPLOAD}\n        with:\n          name: test-inventory-{scope}-{id}\n          path: archive/suite-inventories.json\n          if-no-files-found: error\n          retention-days: 90\n      - name: Upload the archive\n        uses: {UPLOAD}\n        with:\n          name: test-archive-{scope}-{id}\n          path: archive\n          if-no-files-found: error\n          retention-days: 7\n"
         ));
     }
     s.push_str(&format!(
-        "      - name: Record cache statistics\n        if: ${{{{ always() }}}}\n        env:\n          CACHE_HIT: ${{{{ steps.cache.outputs.cache-hit }}}}\n          CACHE_KEY: ${{{{ steps.cache-key.outputs.key }}}}\n        run: cargo xtask ci cache-stats --build {id} --key \"$CACHE_KEY\" --hit \"${{CACHE_HIT:-false}}\" --out cache-stats\n      - name: Upload cache statistics\n        if: ${{{{ always() }}}}\n        uses: {UPLOAD}\n        with:\n          name: evidence-${{{{ needs.plan.outputs.gate }}}}-${{{{ inputs.mode }}}}-cache-{id}\n          path: cache-stats\n          if-no-files-found: warn\n          retention-days: 30\n      - name: Save the cache (main pushes only)\n        if: ${{{{ github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}}}\n        uses: {CACHE_SAVE}\n        with:\n          path: |\n            ~/.cargo/registry\n            ~/.cargo/git\n            target\n          key: ${{{{ steps.cache-key.outputs.key }}}}\n"
+        "      - name: Record cache statistics\n        if: ${{{{ always() }}}}\n        env:\n          CACHE_HIT: ${{{{ steps.cache.outputs.cache-hit }}}}\n          CACHE_KEY: ${{{{ steps.cache-key.outputs.key }}}}\n        run: cargo xtask ci cache-stats --build {id} --key \"$CACHE_KEY\" --hit \"${{CACHE_HIT:-false}}\" --out cache-stats\n      - name: Upload cache statistics\n        if: ${{{{ always() }}}}\n        uses: {UPLOAD}\n        with:\n          name: evidence-{scope}-cache-{id}\n          path: cache-stats\n          if-no-files-found: warn\n          retention-days: 30\n      - name: Save the cache (main pushes only)\n        if: ${{{{ github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}}}\n        uses: {CACHE_SAVE}\n        with:\n          path: |\n            ~/.cargo/registry\n            ~/.cargo/git\n            target\n          key: ${{{{ steps.cache-key.outputs.key }}}}\n"
     ));
     s
 }
