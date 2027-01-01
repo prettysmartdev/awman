@@ -7,9 +7,10 @@
 use super::*;
 use crate::support::no_secrets::assert_absent;
 use awman::command::automation::{controller, results::HeadlessObservation};
+use awman::command::commands::api_server::owned_runtime::command_container_prefix;
 use awman::data::api_lifecycle_store::{CommandLifecycleStore, RunRecord};
 use awman::data::daemon_state::{CommandListener, CommandRequestContext};
-use awman::data::fs::api_labels::Labels;
+use awman::data::fs::{api_db::CommandTerms, api_labels::Labels};
 use awman::data::ids::{CommandId, ExecutionId};
 use awman::data::push_recovery::{PushBaseline, SavedPushBaseline};
 use awman::data::settings_profile::NativeSessionId;
@@ -54,6 +55,11 @@ fn clone_of(w: &World, session: &str) -> PathBuf {
 
 /// A command whose worker is dead, on its first attempt.
 fn claimed(w: &World, session: &str, subcommand: &str) -> CommandId {
+    claimed_under(w, session, subcommand, None)
+}
+
+/// The same for a command that runs under the owner lease of this epoch.
+fn claimed_under(w: &World, session: &str, subcommand: &str, epoch: Option<u64>) -> CommandId {
     let (store, id) = (w.store(), CommandId::new());
     let log = w.paths().command_log_path(session, id.as_str());
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
@@ -73,7 +79,10 @@ fn claimed(w: &World, session: &str, subcommand: &str) -> CommandId {
                 listener: CommandListener::Local,
                 trace_parent: None,
             },
-            Default::default(),
+            CommandTerms {
+                lease_epoch: epoch,
+                ..Default::default()
+            },
         )
         .unwrap();
     let claimed = store.claim_next_command("worker-dead").unwrap().unwrap();
@@ -352,6 +361,87 @@ async fn restart_records_already_landed_push_once() {
         assert_eq!(at_remote(&w, "work"), Some(made));
     }
     assert_eq!(w.remote_calls().0, 0);
+    w.finish().await;
+}
+
+/// The push had landed, and somebody has added a commit on top of it since.
+/// The work is on the branch, and the newer commit stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_records_a_landed_push_that_others_built_on() {
+    let id = "daemon::kill_points::pushes::restart_records_a_landed_push_that_others_built_on";
+    let mut w = World::start(id, None).await;
+    let session = w.session(None, w.pushed()).await;
+    w.crash();
+    let origin = remote(&w).display().to_string();
+    let to_branch = ["push", "-q", &origin, "HEAD:refs/heads/work"];
+    let (command, made) = ended(&w, &session, |clone| {
+        let made = commit(&w, clone, "work");
+        git(&w, clone, &to_branch);
+        made
+    });
+    git(&w, &w.seed, &["fetch", "-q", &origin, "work"]);
+    git(&w, &w.seed, &["checkout", "-q", "FETCH_HEAD"]);
+    let newer = commit(&w, &w.seed, "newer");
+    git(&w, &w.seed, &to_branch);
+    w.boot().await;
+    let value = w.settled(command.as_str()).await;
+    assert_ended(&value, DONE);
+    assert_eq!(pushed_field(&value), Some(&pushed_ref(&made)));
+    assert_told_once(&w, &session, &value);
+    assert_eq!(at_remote(&w, "work"), Some(newer));
+    assert_eq!(w.remote_calls().0, 0);
+    w.finish().await;
+}
+
+/// The push of the killed awman still runs and lands while the next awman
+/// pushes the same commit, which the remote then refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_that_lands_during_the_recovered_one_is_recorded() {
+    let id = "daemon::kill_points::pushes::a_push_that_lands_during_the_recovered_one_is_recorded";
+    let mut w = World::start(id, None).await;
+    let session = w.session(None, w.pushed()).await;
+    w.crash();
+    let (command, made) = ended(&w, &session, |clone| commit(&w, clone, "work"));
+    let first = w.let_the_first_push_land_during_the_second();
+    w.boot().await;
+    awman_test_support::wait_for("the first push has arrived", PATIENCE, || {
+        first.exists().then_some(())
+    });
+    w.crash_and_boot().await;
+    let value = w.settled(command.as_str()).await;
+    assert_ended(&value, DONE);
+    assert_eq!(pushed_field(&value), Some(&pushed_ref(&made)));
+    assert_told_once(&w, &session, &value);
+    assert_eq!(at_remote(&w, "work"), Some(made));
+    assert_eq!(w.remote_calls().0, 2);
+    w.finish().await;
+}
+
+/// While a container of the command may still write to the clone, nothing is
+/// pushed. Then the push goes out under the lease, which has lived on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leased_push_waits_until_the_containers_are_gone() {
+    let id = "daemon::kill_points::pushes::a_leased_push_waits_until_the_containers_are_gone";
+    let mut w = World::start(id, None).await;
+    let session = w.session(Some(1), w.pushed()).await;
+    w.crash();
+    let clone = clone_of(&w, &session);
+    let command = claimed_under(&w, &session, "exec prompt", Some(1));
+    save_baseline(&w, &session, &command, false);
+    agent_ended(&w, &command, Ok(()));
+    let container = format!("{}left", command_container_prefix(command.as_str()));
+    w.keep(&container);
+    w.boot().await;
+    w.removed(&container, 1).await;
+    assert_eq!(w.view(command.as_str()).await["status"], "running");
+    assert_eq!(w.remote_calls().0, 0);
+    // What it wrote until its end is pushed too.
+    let made = commit(&w, &clone, "late");
+    w.unlist(&container);
+    let value = w.settled(command.as_str()).await;
+    assert_ended(&value, DONE);
+    assert_eq!(pushed_field(&value), Some(&pushed_ref(&made)));
+    assert_eq!(at_remote(&w, "work"), Some(made));
     w.finish().await;
 }
 

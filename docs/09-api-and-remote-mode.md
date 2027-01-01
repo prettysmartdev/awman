@@ -2011,7 +2011,7 @@ session's clone is kept, also with `close_on_finish`.
 | Situation | Result |
 |-----------|--------|
 | The work is not on `origin` yet | Pushed, then `done` with `pushed: {"remote": "origin", "branch": "...", "sha": "..."}` |
-| The command's work had already reached `origin` | `done` with the same `pushed` object; nothing is pushed twice |
+| The command's work had already reached `origin`, also if the branch has newer commits on top of it | `done` with the same `pushed` object; nothing is pushed twice |
 | There was nothing to push | `done` with `pushed: null` |
 | The session used `git_auth`, which the restart cleared | `error`, stage `git_auth`, code `credentials_lost`. awman makes no Git request and never uses the daemon user's own credentials instead |
 | `origin` refuses the credential | `error`, stage `git_auth`, code `git_auth_failed` |

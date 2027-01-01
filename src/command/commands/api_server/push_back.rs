@@ -32,7 +32,7 @@ use crate::data::push_recovery::PushBaseline;
 use crate::data::work_item_ref::WorkItemRef;
 use crate::engine::error::EngineError;
 use crate::engine::git::push_publish::{
-    NoGate, PushFailure, PushObserver, PushOutcome, PushPublisher, PushRetry,
+    NoGate, PushFailure, PushFailureKind, PushObserver, PushOutcome, PushPublisher, PushRetry,
 };
 use crate::engine::git::push_retry::PushRetryPolicy;
 use crate::engine::git::transport::HostGitTransport;
@@ -292,7 +292,20 @@ pub(crate) async fn publish_after_success(
         publisher = publisher.noted(id.clone());
     }
     // The engine never force-pushes; rejection leaves the local commit in place.
-    let outcome = publisher.run(&cancel, &mut NoGate, &sink).await?;
+    let outcome = match publisher.run(&cancel, &mut NoGate, &sink).await {
+        // The push of the awman that stopped can have landed after all, also
+        // while this one ran, and others can have gone on from it since.
+        Err(failure)
+            if recovered
+                && failure.kind == PushFailureKind::Rejected
+                && has_landed(&prepared, &cancel, deadline).await =>
+        {
+            PushOutcome::AlreadyPublished {
+                sha: prepared.head.clone(),
+            }
+        }
+        outcome => outcome?,
+    };
     if let Some((note, id)) = noted {
         let sent = matches!(outcome, PushOutcome::Pushed { .. });
         note.finish(prepared.git.clone(), id, sent, deadline).await;
@@ -333,6 +346,23 @@ pub(crate) async fn publish_after_success(
             pushed(sha)
         }
     })
+}
+
+/// Whether the remote branch has the prepared commit. `false` if that can't be
+/// found out: then the refusal of the push stands.
+async fn has_landed(
+    prepared: &Prepared,
+    cancel: &CancellationToken,
+    deadline: Option<DateTime<Utc>>,
+) -> bool {
+    let (git, branch) = (prepared.git.clone(), prepared.branch.clone());
+    let head = prepared.head.clone();
+    let mut guard = crate::engine::git::transport::TransportGuard::new(cancel.clone());
+    guard.deadline = deadline;
+    guard.timeout = crate::engine::git::push_retry::PUSH_FIRST_ATTEMPT_TIMEOUT;
+    tokio::task::spawn_blocking(move || git.remote_contains(&branch, &head, &guard))
+        .await
+        .is_ok_and(|landed| landed.unwrap_or(false))
 }
 
 pub(crate) fn leftover_commit_message(
