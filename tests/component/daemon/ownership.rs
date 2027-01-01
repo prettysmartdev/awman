@@ -123,7 +123,7 @@ async fn a_daemon_killed_during_its_startup_starts_again_at_once() {
     assert!(!killed.success());
     assert!(root.paths.pid_file().exists(), "it could not clean up");
     assert!(matches!(root.ownership(), Ownership::Free));
-    // What 0.15.3 leaves in the same place: fresh, and of a live process.
+    // What 0.16.0 leaves in the same place: fresh, and of a live process.
     let left = format!("{} {}", std::process::id(), uuid::Uuid::new_v4());
     root.seed(&root.paths.root().join("startup.lock"), &left);
     drop(database);
@@ -220,7 +220,7 @@ fn serve_as_an_older_daemon(endpoint: &std::path::Path) -> std::os::unix::net::U
     std::os::unix::net::UnixListener::bind(endpoint).unwrap()
 }
 
-/// A daemon of 0.15.3 holds no lock. While it serves, it is not replaced; the
+/// A daemon of 0.16.0 holds no lock. While it serves, it is not replaced; the
 /// same files without it stop nobody.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -114,6 +114,13 @@ impl DaemonClaim {
     pub fn finish(self) {}
 }
 
+/// Both locks of a start. Fields drop in this order, so the ownership is always
+/// given back first: whoever gets the publication next finds no owner.
+pub(super) struct StartLocks {
+    ownership: OwnershipLock,
+    publication: PublicationLock,
+}
+
 pub struct DaemonGuard {
     paths: DaemonPaths,
     supervisor: DaemonSupervisor,
@@ -141,29 +148,25 @@ impl DaemonGuard {
     /// daemon left there, `pid` itself included, is replaced. It may wait for
     /// a short time, so call it off the async executor.
     pub fn acquire(&self, pid: u32) -> Result<DaemonClaim, AcquireError> {
-        let (publication, ownership) = self.claim()?;
+        let locks = self.claim()?;
         // First, so that no old endpoint is ever paired with the new PID.
         ServerSidecar::remove(&self.paths.server_meta_file())?;
         self.supervisor.process().force_write_pidfile(pid)?;
-        drop(publication);
+        drop(locks.publication);
         Ok(DaemonClaim(Arc::new(ClaimInner {
             pid,
             paths: self.paths.clone(),
-            _ownership: ownership,
+            _ownership: locks.ownership,
         })))
     }
 
     /// Whether a daemon could start on the root now: the same locks, given
     /// back at once and with nothing published. May wait, as [`Self::acquire`].
     pub fn check_available(&self) -> Result<(), AcquireError> {
-        let (publication, ownership) = self.claim()?;
-        // In this order: nobody may take this check for an owner.
-        drop(ownership);
-        drop(publication);
-        Ok(())
+        self.claim().map(drop)
     }
 
-    pub(super) fn claim(&self) -> Result<(PublicationLock, OwnershipLock), AcquireError> {
+    pub(super) fn claim(&self) -> Result<StartLocks, AcquireError> {
         self.paths.ensure_root()?;
         let process = self.supervisor.process();
         let publication = process
@@ -175,7 +178,10 @@ impl DaemonGuard {
         if let Some(owner) = super::legacy::serving_owner(process)? {
             return Err(AcquireError::owned_by(owner.pid));
         }
-        Ok((publication, ownership))
+        Ok(StartLocks {
+            ownership,
+            publication,
+        })
     }
 }
 
@@ -219,13 +225,13 @@ mod tests {
             file.write_all(text.as_bytes()).unwrap();
         };
         let paths = guard.paths().clone();
-        let sidecar = serde_json::json!({"version": "0.15.3", "protocol": {"api": 1}, "pid": pid,
+        let sidecar = serde_json::json!({"version": "0.16.0", "protocol": {"api": 1}, "pid": pid,
             "transport": {"kind": "unix_socket", "address": paths.local_endpoint()},
             "started_at": "2026-01-01T00:00:00Z"});
         for left in [pid.to_string(), "not a pid".into()] {
             put(&paths.pid_file(), left);
             put(&paths.server_meta_file(), sidecar.to_string());
-            // The create-new lock of 0.15.3, still fresh.
+            // The create-new lock of 0.16.0, still fresh.
             put(
                 &paths.root().join("startup.lock"),
                 format!("{pid} {}", uuid::Uuid::new_v4()),

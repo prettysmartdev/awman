@@ -249,7 +249,7 @@ with `is accessible to other users`. Don't set `fsGroup` for this volume; run th
 container as the user that owns it, and make files that were already changed
 owner-only again (`chmod 600`).
 
-When upgrading from awman 0.15.3 or earlier, stop the old daemon first, along
+When upgrading from awman 0.16.0 or earlier, stop the old daemon first, along
 with anything that would restart it, and do the same before going back to an old
 version. Older daemons take no lock. A new one does not replace an old daemon
 that answers on its local listener, but starting both at the same time is not

@@ -1,4 +1,4 @@
-//! Daemons from before the ownership lock (0.15.3 and older). They hold no
+//! Daemons from before the ownership lock (0.16.0 and older). They hold no
 //! lock, so a root that looks free may still have one.
 //!
 //! Only a local endpoint that answers is evidence of such a daemon. A PID file
