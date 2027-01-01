@@ -34,8 +34,22 @@ pub const SECRET_VALUE: &str = "test-secret-conformance-7f3a";
 /// Reads both values back inside the container.
 pub const ENV_COMMAND: &str =
     "printf '%s|%s' \"$AWMAN_CONFORMANCE_VALUE\" \"$AWMAN_CONFORMANCE_SECRET\"";
-/// What [`ENV_COMMAND`] prints when both values arrived.
+/// What [`ENV_COMMAND`] prints inside the container when both values arrived.
 pub const ENV_EXPECTED: &str = "value-by-name|test-secret-conformance-7f3a";
+/// What is left of [`ENV_EXPECTED`] in the output awman returns.
+pub const ENV_MASKED: &str = "***|***";
+
+/// `command` with its output spelled out as hex bytes. Output is masked, so
+/// this is how a check sees exactly which bytes reached the container.
+pub fn in_hex(command: &str) -> String {
+    format!("{command} | od -An -v -tx1")
+}
+
+/// What [`in_hex`] prints for `text`, without the white space.
+pub fn hex_of(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
 /// A line every successful conformance build prints.
 pub const BUILD_MARKER: &str = "awman-conformance-build-step";
 
@@ -270,13 +284,16 @@ fn check_background_env(
         .launch_background(&request)
         .map_err(|e| format!("start: {e}"))?;
     let output = container.exec(ENV_COMMAND, None);
+    let bytes = container.exec(&in_hex(ENV_COMMAND), None);
     container.kill().map_err(|e| format!("kill: {e}"))?;
     let output = output.map_err(|e| format!("exec: {e}"))?;
-    ensure(output.stdout == ENV_EXPECTED, || {
-        format!(
-            "container saw {:?}, expected {ENV_EXPECTED:?}",
-            output.stdout
-        )
+    let bytes = bytes.map_err(|e| format!("exec: {e}"))?;
+    let seen = bytes.stdout.split_whitespace().collect::<String>();
+    ensure(seen == hex_of(ENV_EXPECTED), || {
+        format!("container saw bytes {seen:?}, expected those of {ENV_EXPECTED:?}")
+    })?;
+    ensure(output.stdout == ENV_MASKED, || {
+        format!("output {:?}, expected {ENV_MASKED:?}", output.stdout)
     })?;
     let leaks: Vec<Vec<String>> = world
         .cli_argv_log()
