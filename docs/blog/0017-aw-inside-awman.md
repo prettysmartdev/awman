@@ -17,13 +17,24 @@ awman starts every session in a container or a microVM, with one boundary around
 
 aw divides up the inside. The model client, the tools and the gate that approves tool calls are separate WebAssembly components. Each starts with no files, network, environment variables or programs, and I grant what it needs in a config file, the manifest. If I grant a program or a shell, though, it runs natively, outside Wasm, with the agent's rights.
 
-Here is how the design should handle two cases. They're examples, and I haven't run them as tests.
+Here is aw 0.3.0 on its own, with a dummy key and a scripted model that tells a tool to read the key, call a website and start a shell. Only the model client was given the key, the tool has no grants, and approval prompts are off. The model client sent the key with its requests. The tool got nowhere (output trimmed):
 
-**Example: a tool tries to read a key it wasn't granted.** Say a file tool turns out to be malicious and looks for my Anthropic key. The manifest gives the key to the model client, and aw passes the value only there. The tool has no environment variables, programs or hosts in its grants, so it can't read the key from the environment or make a web request. A container alone wouldn't stop this, because the tool and the key are in the same box.
+```
+env name = "ANTHROPIC_API_KEY": failed
+  environment variable not found
+http_get url = "https://example.com/": failed
+  http request denied
+run program = "sh", args = ["-c", "env"]: failed
+  Error::NotAllowed("`sh` is not on this hook's process allowlist")
+```
 
-**Example: a granted shell command misbehaves.** Say I grant `sh` so the agent can run tests, and a test script starts deleting files outside the project. aw limits which directories a component can open, but not what a program it starts can open. The script is still inside awman's container or microVM, which by default has my repository but not my home directory, SSH keys or Docker daemon.
+With those grants added to its manifest entry, the same tool reads the key and starts the shell, so it's the manifest that stops it. A container alone can't make that distinction, because the tool and the key are in the same box.
 
-There are still gaps. The workspace is writable by default, so a bad command can wreck my checkout or change its Git history. A shell runs in the same box as aw, so I assume it could get at any key I deliver there. And every aw component can read the conversation.
+A granted shell is different. In the same setup, a tool granted `sh` could delete a test file outside the project directory. aw limits which directories a component can open, but not what a program it starts can open.
+
+That's the part awman covers, by limiting what is there to delete. Its container or microVM gets my repository and whatever else I choose to mount. My home directory, SSH keys and Docker daemon aren't in it by default, so an `rm` on the wrong path there can't reach them.
+
+What's left is everything I do put in the box. The workspace is writable by default, so a bad command can wreck my checkout or change its Git history. A shell has the agent's full rights in there, so grant one only if you'd trust it with the keys too. And every aw component can read the conversation.
 
 ## Setting it up
 
