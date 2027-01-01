@@ -103,11 +103,11 @@ fn covers(reported: &str, path: &str) -> bool {
         || path.starts_with(&format!("{reported}."))
 }
 
-/// The production reloader: the daemon found through its live pidfile and
+/// The production reloader: the daemon that owns the data root, found through its
 /// `server.json`, reached over its local listener.
 pub struct LocalDaemons;
 
-/// The running daemon for `env`'s data root, found through its live pidfile
+/// The running daemon for `env`'s data root, found through its ownership lock
 /// and `server.json` alone: nothing is started or asked. The configuration
 /// repair path (no session) uses this directly.
 pub fn running_in(env: &crate::data::config::env::EnvSnapshot) -> Option<RunningDaemon> {

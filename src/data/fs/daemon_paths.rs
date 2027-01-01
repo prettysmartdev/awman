@@ -81,29 +81,19 @@ impl DaemonPaths {
         crate::data::fs::private_files::create_private_dir(&self.root)
     }
 
-    /// Remove only a socket, never a symlink or regular file, during owned teardown.
-    pub fn remove_local_endpoint(&self, path: &Path) -> Result<(), DataError> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileTypeExt;
-            match std::fs::symlink_metadata(path) {
-                Ok(meta) if meta.file_type().is_socket() => {
-                    std::fs::remove_file(path).map_err(|e| DataError::io(path, e))?
-                }
-                Ok(_) => {
-                    return Err(DataError::Other(format!(
-                        "refusing to remove non-socket {}",
-                        path.display()
-                    )));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(DataError::io(path, e)),
-            }
-        }
-        Ok(())
+    /// Ownership lock: `<root>/awman.lock`. The daemon holds it exclusively
+    /// for its whole life; that lock, and nothing else, owns this root. The
+    /// file is never written, replaced or removed: a second inode would allow
+    /// a second owner.
+    pub fn ownership_lock_file(&self) -> PathBuf {
+        self.root.join("awman.lock")
     }
-    pub fn startup_lock_file(&self) -> PathBuf {
-        self.root.join("startup.lock")
+    /// Publication lock: `<root>/awman.start.lock`. Held for moments, by a
+    /// starting daemon exclusively and by observers shared, so a probe never
+    /// looks like an owner and nobody sees a half-published start. Never
+    /// written, replaced or removed either.
+    pub fn publication_lock_file(&self) -> PathBuf {
+        self.root.join("awman.start.lock")
     }
     pub fn api_keys_file(&self) -> PathBuf {
         self.root.join("api_keys.json")

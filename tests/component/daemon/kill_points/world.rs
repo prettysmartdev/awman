@@ -9,7 +9,8 @@ use awman::data::fs::{api_db::SqliteSessionStore, api_paths::ApiPaths};
 use awman_test_support::capability::{LocalGit, Loopback};
 use awman_test_support::fakes::{Call, FakeCli, FakeGitHttp};
 use awman_test_support::fixtures::RepoBuilder;
-use awman_test_support::{leak::Leak, wait_for, wait_for_async, Exit, OwnedChild, TestSandbox};
+use awman_test_support::TestSandbox;
+use awman_test_support::{leak::Leak, wait_for, wait_for_async, Exit, OwnedChild, OwnedCommand};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -158,30 +159,39 @@ impl World {
     /// Start the daemon on whatever the last one left, and wait until it
     /// answers for itself: a killed one leaves its files behind.
     pub(super) async fn boot(&mut self) {
+        let command = support::awman(&self.s).args(["daemon", "start"]);
+        self.launch(command).await;
+    }
+
+    /// The same, with the PID file naming the very process that starts: the
+    /// shell writes its PID there and becomes the daemon.
+    pub(super) async fn boot_on_its_own_pid(&mut self) {
+        let script = "set -eu; umask 077; echo \"$$\" > \"$1\"; exec \"$2\" daemon start";
+        let command = self.s.command("sh").args(["-c", script, "sh"]);
+        let command = command
+            .arg(self.paths().daemon().pid_file())
+            .arg(support::awman_exe());
+        self.launch(command).await;
+    }
+
+    async fn launch(&mut self, command: OwnedCommand) {
         assert!(self.daemon.is_none());
         self.booted_at = self.docker.calls().len();
         let shim = self.s.root().join("shim");
         let mut env = self.s.env().clone();
         env.prepend_path(&shim);
-        let daemon = support::awman(&self.s)
-            .args(["daemon", "start"])
-            .envs(&env)
-            .spawn();
+        let daemon = command.envs(&env).spawn();
         let env = support::env_snapshot(&self.s);
         let pid = u64::from(daemon.pid());
         // It answers a little before it has started: it still holds its startup
         // lock, and a kill then would be one in the middle of a start.
         daemon.wait_for_stderr("awman daemon listening", PATIENCE);
         self.daemon = Some(daemon);
-        // A listener can answer before the daemon releases its startup claim.
-        // Killing it then strands startup.lock across the immediate restart.
-        let startup_lock = self.paths().daemon().startup_lock_file();
         let client = wait_for_async("the daemon answers", PATIENCE, || async {
             let client = DaemonClient::discover(&env).ok().flatten()?;
             let client = client.with_timeout(Duration::from_secs(10));
             let status = client.call(&Request::get("/v1/status")).await.ok()?;
-            (status["pid"].as_u64() == Some(pid) && !startup_lock.try_exists().ok()?)
-                .then_some(client)
+            (status["pid"].as_u64() == Some(pid)).then_some(client)
         })
         .await;
         self.client = Some(client);
@@ -194,6 +204,17 @@ impl World {
         self.client = None;
         assert_eq!(daemon.crash(), Exit::Signal(9));
         self.crashed.push(daemon);
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.daemon.as_ref().expect("a running daemon").pid()
+    }
+
+    /// It was told to stop, and exits by itself.
+    pub(super) fn stopped(&mut self) {
+        let mut daemon = self.daemon.take().expect("a running daemon");
+        self.client = None;
+        assert_eq!(daemon.wait(PATIENCE), Exit::Code(0));
     }
 
     pub(super) async fn crash_and_boot(&mut self) {

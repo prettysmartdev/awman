@@ -38,6 +38,12 @@ pub fn render(m: &Manifest) -> Result<String> {
             .budget_seconds
             .or(m.tiers[&suite.tier].budget_seconds)
             .unwrap_or(600);
+        // Nextest uses the first matching override for each setting. Give the
+        // subset its scheduling rule and inherit the suite's timeout below.
+        if let Some(subset) = &suite.serial_filter {
+            let serial = format!("({filter}) & ({subset})");
+            s.push_str(&format!("# {id} (serial subset)\n[[profile.default.overrides]]\nfilter = {serial:?}\nthreads-required = \"num-test-threads\"\n\n"));
+        }
         s.push_str(&format!("# {id}\n[[profile.default.overrides]]\nfilter = {filter:?}\nslow-timeout = {{ period = \"1s\", terminate-after = {seconds} }}\n"));
         if let Some(group) = &suite.group {
             s.push_str(&format!("test-group = {group:?}\n"));

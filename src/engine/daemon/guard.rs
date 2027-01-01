@@ -1,11 +1,22 @@
 //! Single daemon identity and startup arbitration.
+//!
+//! The daemon that holds the exclusive lock on `awman.lock` owns its root,
+//! from before the database opens until its listeners are gone. The system
+//! gives the lock back when the process dies, however it dies. No PID, file or
+//! age decides anything: in a restarted container the new daemon has the PID
+//! of the one that was killed. `awman.start.lock` is held, first, only while a
+//! start claims and publishes itself.
 use crate::data::config::env::EnvSnapshot;
 use crate::data::error::DataError;
+use crate::data::fs::daemon_process::{DaemonProcess, OwnershipLock, PublicationLock};
+use crate::data::fs::daemon_sidecar::ServerSidecar;
 use crate::data::fs::{daemon_paths::DaemonPaths, data_paths::DataPaths};
-use crate::engine::daemon::supervisor::DaemonSupervisor;
+use crate::engine::daemon::supervisor::{
+    owner_without_pid, publication_busy, DaemonSupervisor, PUBLICATION_WAIT,
+};
 use crate::engine::error::EngineError;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub enum AcquireError {
@@ -13,6 +24,12 @@ pub enum AcquireError {
     Blocked(EngineError),
 }
 impl AcquireError {
+    fn owned_by(pid: Option<u32>) -> Self {
+        pid.map_or_else(
+            || Self::Blocked(owner_without_pid()),
+            |pid| Self::AlreadyRunning { pid },
+        )
+    }
     pub fn into_engine_error(self) -> EngineError {
         match self {
             Self::AlreadyRunning { pid } => {
@@ -43,91 +60,35 @@ impl From<DataError> for AcquireError {
     }
 }
 
-struct StartupLock {
-    path: PathBuf,
-    identity: String,
-}
-impl StartupLock {
-    fn acquire(paths: &DaemonPaths) -> Result<Self, DataError> {
-        use std::io::Write;
-        paths.ensure_root()?;
-        let path = paths.startup_lock_file();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&path) {
-                Ok(mut file) => {
-                    let identity = format!("{} {}", std::process::id(), uuid::Uuid::new_v4());
-                    let lock = Self {
-                        path: path.clone(),
-                        identity,
-                    };
-                    file.write_all(lock.identity.as_bytes())
-                        .map_err(|e| DataError::io(&path, e))?;
-                    return Ok(lock);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let old = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| SystemTime::now().duration_since(t).ok())
-                        .is_some_and(|age| age > Duration::from_secs(30));
-                    // A slow, live startup keeps its claim even past the stale threshold.
-                    let alive = std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|s| s.split_whitespace().next()?.parse().ok())
-                        .is_some_and(DaemonSupervisor::is_process_alive);
-                    if old && !alive {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(DataError::Other(format!(
-                            "another awman daemon is starting (lock held at {}); retry in a moment",
-                            path.display()
-                        )));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => return Err(DataError::io(&path, e)),
-            }
-        }
-    }
-}
-impl Drop for StartupLock {
-    fn drop(&mut self) {
-        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(&self.identity) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
+/// Ownership of a daemon root, shared by the runtime and the host that serves
+/// its listeners. The root is free again when the last handle is gone.
+#[derive(Clone)]
+pub struct DaemonClaim(Arc<ClaimInner>);
 
-pub struct DaemonClaim {
-    _lock: StartupLock,
+struct ClaimInner {
     pid: u32,
     paths: DaemonPaths,
+    _ownership: OwnershipLock,
+}
+impl Drop for ClaimInner {
+    /// What names the owner goes while the lock, a field, is still held: a
+    /// successor's files can't be there yet.
+    fn drop(&mut self) {
+        let _ = ServerSidecar::remove(&self.paths.server_meta_file());
+        let _ = DaemonProcess::unified(self.paths.clone()).release_pidfile_owned_by(self.pid);
+    }
 }
 impl DaemonClaim {
     pub fn pid(&self) -> u32 {
-        self.pid
+        self.0.pid
+    }
+    pub fn paths(&self) -> &DaemonPaths {
+        &self.0.paths
     }
     pub fn remove_stale_endpoint(&self, path: &Path) -> Result<(), EngineError> {
-        if path != self.paths.local_endpoint() {
+        if path != self.0.paths.local_endpoint() {
             return Err(EngineError::Other(
                 "endpoint does not belong to this daemon startup claim".into(),
-            ));
-        }
-        if crate::data::fs::daemon_process::DaemonProcess::unified(self.paths.clone()).read_pid()?
-            != Some(self.pid)
-        {
-            return Err(EngineError::Other(
-                "daemon startup claim is no longer owned".into(),
             ));
         }
         #[cfg(unix)]
@@ -149,7 +110,15 @@ impl DaemonClaim {
         }
         Ok(())
     }
+    /// Give up this handle. Another one, as the runtime's, still owns the root.
     pub fn finish(self) {}
+}
+
+/// Both locks of a start. Fields drop in this order, so the ownership is always
+/// given back first: whoever gets the publication next finds no owner.
+pub(super) struct StartLocks {
+    ownership: OwnershipLock,
+    publication: PublicationLock,
 }
 
 pub struct DaemonGuard {
@@ -175,23 +144,216 @@ impl DaemonGuard {
     pub fn running_pid(&self) -> Result<Option<u32>, EngineError> {
         self.supervisor.running_pid()
     }
+    /// Own the root and publish `pid` as its owner's. Whatever an earlier
+    /// daemon left there, `pid` itself included, is replaced. It may wait for
+    /// a short time, so call it off the async executor.
     pub fn acquire(&self, pid: u32) -> Result<DaemonClaim, AcquireError> {
-        let lock = StartupLock::acquire(&self.paths)?;
-        if let Some(pid) = self.running_pid()? {
-            return Err(AcquireError::AlreadyRunning { pid });
-        }
-        if !self.supervisor.process().claim_pidfile(pid)? {
-            return Err(AcquireError::Blocked(EngineError::Other(
-                "daemon pidfile changed during startup".into(),
-            )));
-        }
-        Ok(DaemonClaim {
-            _lock: lock,
+        let locks = self.claim()?;
+        // First, so that no old endpoint is ever paired with the new PID.
+        ServerSidecar::remove(&self.paths.server_meta_file())?;
+        self.supervisor.process().force_write_pidfile(pid)?;
+        drop(locks.publication);
+        Ok(DaemonClaim(Arc::new(ClaimInner {
             pid,
             paths: self.paths.clone(),
+            _ownership: locks.ownership,
+        })))
+    }
+
+    /// Whether a daemon could start on the root now: the same locks, given
+    /// back at once and with nothing published. May wait, as [`Self::acquire`].
+    pub fn check_available(&self) -> Result<(), AcquireError> {
+        self.claim().map(drop)
+    }
+
+    pub(super) fn claim(&self) -> Result<StartLocks, AcquireError> {
+        self.paths.ensure_root()?;
+        let process = self.supervisor.process();
+        let publication = process
+            .lock_publication(PUBLICATION_WAIT)?
+            .ok_or_else(|| publication_busy(&self.paths))?;
+        let Some(ownership) = process.claim_ownership(&publication)? else {
+            return Err(AcquireError::owned_by(process.published_pid()));
+        };
+        if let Some(owner) = super::legacy::serving_owner(process)? {
+            return Err(AcquireError::owned_by(owner.pid));
+        }
+        Ok(StartLocks {
+            ownership,
+            publication,
         })
     }
-    pub fn release_owned_by(&self, pid: u32) -> Result<bool, EngineError> {
-        Ok(self.supervisor.process().release_pidfile_owned_by(pid)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::fs::daemon_process::Ownership;
+    use crate::data::fs::private_files::{create_private_file_new, open_private_lock};
+    use awman_test_support::{TestCase, TestSandbox};
+    use std::io::Write;
+    use std::time::Duration;
+
+    fn sandbox(id: &'static str) -> (TestSandbox, DaemonGuard) {
+        let s = TestSandbox::for_test(TestCase::component(id));
+        let guard = DaemonGuard::new(DaemonPaths::new(s.work().join("daemon")));
+        guard.paths().ensure_root().unwrap();
+        (s, guard)
+    }
+
+    fn held_by(guard: &DaemonGuard) -> Option<Option<u32>> {
+        match guard.supervisor().try_ownership().unwrap().unwrap() {
+            Ownership::Free => None,
+            Ownership::Held(owner) => {
+                assert!(owner.sidecar.unwrap().is_none(), "an old endpoint");
+                Some(owner.pid)
+            }
+        }
+    }
+
+    /// Everything that a killed daemon can leave names this very process, as
+    /// it does for PID 1 of a restarted container.
+    #[test]
+    fn a_start_ignores_leftovers_that_name_its_own_pid() {
+        let (s, guard) = sandbox(
+            "engine::daemon::guard::tests::a_start_ignores_leftovers_that_name_its_own_pid",
+        );
+        let pid = std::process::id();
+        let put = |path: &Path, text: String| {
+            let _ = std::fs::remove_file(path);
+            let mut file = create_private_file_new(path).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+        };
+        let paths = guard.paths().clone();
+        let sidecar = serde_json::json!({"version": "0.16.0", "protocol": {"api": 1}, "pid": pid,
+            "transport": {"kind": "unix_socket", "address": paths.local_endpoint()},
+            "started_at": "2026-01-01T00:00:00Z"});
+        for left in [pid.to_string(), "not a pid".into()] {
+            put(&paths.pid_file(), left);
+            put(&paths.server_meta_file(), sidecar.to_string());
+            // The create-new lock of 0.16.0, still fresh.
+            put(
+                &paths.root().join("startup.lock"),
+                format!("{pid} {}", uuid::Uuid::new_v4()),
+            );
+            assert_eq!(held_by(&guard), None);
+            assert_eq!(guard.running_pid().unwrap(), None);
+            guard.check_available().unwrap();
+            assert_eq!(held_by(&guard), None, "a check is not an owner");
+            let claim = guard.acquire(pid).unwrap();
+            assert_eq!(held_by(&guard), Some(Some(pid)));
+            claim.finish();
+            assert_eq!(held_by(&guard), None);
+            assert!(!paths.pid_file().exists() && !paths.server_meta_file().exists());
+        }
+        s.finish();
+    }
+
+    #[test]
+    fn a_root_in_use_is_refused_whatever_its_pid_file_says() {
+        let (s, guard) = sandbox(
+            "engine::daemon::guard::tests::a_root_in_use_is_refused_whatever_its_pid_file_says",
+        );
+        let pid_file = guard.paths().pid_file();
+        let claim = guard.acquire(41).unwrap();
+        assert!(guard
+            .supervisor()
+            .spawn_detached(&s.work().join("absent"), &[])
+            .unwrap()
+            .is_none());
+        let shared = claim.clone();
+        claim.finish();
+        for start in [guard.acquire(42).map(drop), guard.check_available()] {
+            assert!(matches!(
+                start,
+                Err(AcquireError::AlreadyRunning { pid: 41 })
+            ));
+        }
+        for unusable in [None, Some(""), Some("0"), Some("x")] {
+            std::fs::remove_file(&pid_file).unwrap();
+            if let Some(text) = unusable {
+                std::fs::write(&pid_file, text).unwrap();
+            }
+            let error = guard.acquire(42).map(drop).unwrap_err().to_string();
+            assert!(error.contains("already running or starting"), "{error}");
+            assert_eq!(held_by(&guard), Some(None));
+            assert!(guard.running_pid().is_err(), "an owner is never `None`");
+            std::fs::write(&pid_file, "7").unwrap();
+        }
+        // Not this owner's any more, so not its to remove.
+        shared.finish();
+        assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), "7");
+        assert_eq!(held_by(&guard), None);
+        guard.acquire(42).unwrap().finish();
+        s.finish();
+    }
+
+    /// Observers share both locks. One that is in the middle of its look is
+    /// waited for, and never taken for a daemon.
+    #[test]
+    fn a_start_waits_for_observers_and_observers_for_a_start() {
+        let (s, guard) = sandbox(
+            "engine::daemon::guard::tests::a_start_waits_for_observers_and_observers_for_a_start",
+        );
+        guard.check_available().unwrap();
+        let open = |path: std::path::PathBuf| open_private_lock(&path, false).unwrap().unwrap();
+        let publication = open(guard.paths().publication_lock_file());
+        let ownership = open(guard.paths().ownership_lock_file());
+        publication.try_lock_shared().unwrap();
+        ownership.try_lock_shared().unwrap();
+        assert_eq!(held_by(&guard), None);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let starter = DaemonGuard::new(guard.paths().clone());
+        let start = std::thread::spawn(move || tx.send(starter.acquire(42)).unwrap());
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        ownership.unlock().unwrap();
+        publication.unlock().unwrap();
+        let claim = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        start.join().unwrap();
+        assert_eq!(held_by(&guard), Some(Some(42)));
+
+        // A start that is publishing itself is neither free nor held.
+        publication.try_lock().unwrap();
+        assert!(guard.supervisor().try_ownership().unwrap().is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observer = DaemonGuard::new(guard.paths().clone());
+        let look = std::thread::spawn(move || tx.send(observer.running_pid()).unwrap());
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        publication.unlock().unwrap();
+        let seen = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        look.join().unwrap();
+        assert_eq!(seen.unwrap(), Some(42));
+        claim.finish();
+        s.finish();
+    }
+
+    /// A lock file that can't be trusted is an error with a way out, never a
+    /// start without a guard.
+    #[cfg(unix)]
+    #[test]
+    fn an_unusable_lock_file_refuses_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let (s, guard) =
+            sandbox("engine::daemon::guard::tests::an_unusable_lock_file_refuses_the_start");
+        guard.check_available().unwrap();
+        for path in [
+            guard.paths().publication_lock_file(),
+            guard.paths().ownership_lock_file(),
+        ] {
+            let mode = |mode| std::fs::set_permissions(&path, PermissionsExt::from_mode(mode));
+            mode(0o644).unwrap();
+            for error in [
+                guard.acquire(42).map(drop).unwrap_err().to_string(),
+                guard.running_pid().unwrap_err().to_string(),
+            ] {
+                assert!(error.contains(path.to_str().unwrap()), "{error}");
+                assert!(error.contains("local filesystem"), "{error}");
+            }
+            assert!(!guard.paths().pid_file().exists());
+            mode(0o600).unwrap();
+        }
+        guard.acquire(42).unwrap().finish();
+        s.finish();
     }
 }

@@ -26,7 +26,7 @@ use crate::data::fs::path_guard::TrustedBase;
 use crate::data::fs::ApiPaths;
 use crate::data::ids::WorkerSessionId;
 use crate::data::workflow_state_store::WorkflowStateStore;
-use crate::engine::cleanup::roots::api_sessions::{running_daemon, terminal_reason};
+use crate::engine::cleanup::roots::api_sessions::terminal_holder;
 use crate::engine::cleanup::roots::sessions::database;
 use crate::engine::cleanup::roots::RootInputs;
 use crate::engine::cleanup::{
@@ -113,11 +113,8 @@ fn owners(
     {
         return Err(reason);
     }
-    if let Some(pid) = running_daemon(inputs).map_err(unknown)? {
-        return Err(Retention::new(
-            RetainKind::UnknownReference,
-            terminal_reason(pid),
-        ));
+    if let Some(reason) = terminal_holder(inputs).map_err(unknown)? {
+        return Err(Retention::new(RetainKind::UnknownReference, reason));
     }
     let tree = TreeSnapshot::read(path, &mut request.control.data_check()).map_err(unknown)?;
     for (entry, meta) in &tree.entries {
@@ -358,11 +355,8 @@ fn remove(
                 "session files changed since review",
             ));
         }
-        if let Some(pid) = running_daemon(inputs).map_err(unknown)? {
-            return Err(Retention::new(
-                RetainKind::UnknownReference,
-                terminal_reason(pid),
-            ));
+        if let Some(reason) = terminal_holder(inputs).map_err(unknown)? {
+            return Err(Retention::new(RetainKind::UnknownReference, reason));
         }
         let removed = remove_directory(
             &root,

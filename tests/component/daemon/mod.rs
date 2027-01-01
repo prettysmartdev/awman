@@ -30,6 +30,7 @@ mod workflow_context;
 
 mod credential_updates;
 
+mod ownership;
 mod process_config;
 
 mod store_unification;
