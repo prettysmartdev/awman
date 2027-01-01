@@ -757,6 +757,7 @@ impl CommandLayerFactory {
                 directory_overlays: run_opts.directory_overlays.clone(),
                 overlay_declarations: run_opts.overlay_declarations.clone(),
                 plan: run_opts.plan,
+                aw_manifest: run_opts.aw_manifest.clone(),
                 ..Default::default()
             },
             identity: None,
@@ -937,8 +938,15 @@ impl AgentExecutionFactory for CommandLayerFactory {
         let profile = self.profiles.lock().unwrap().remove(&handle.id);
         {
             let mut workspaces = self.workspaces.lock().unwrap();
-            workspaces.launches.remove(&handle.id);
+            let ended = workspaces.launches.remove(&handle.id);
             workspaces.steps.retain(|_, id| id != &handle.id);
+            let kept = ended.and_then(|w| w.options.aw_manifest);
+            for text in kept.iter().flat_map(|m| m.keep_forks()) {
+                self.shared.lock().unwrap().write_message(UserMessage {
+                    level: MessageLevel::Info,
+                    text,
+                });
+            }
         }
         Box::pin(async move {
             if let Some(profile) = profile {

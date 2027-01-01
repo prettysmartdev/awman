@@ -82,4 +82,5 @@ pub mod phase_tools_cache;
 pub mod prerequisite_grants;
 pub mod ssh_keys;
 
+pub mod aw_forks;
 pub(crate) mod aw_inputs;

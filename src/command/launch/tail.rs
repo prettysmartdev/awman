@@ -43,6 +43,8 @@ pub(crate) struct LaunchTail {
     /// The exit of a cancelled run that had not come by the cancellation
     /// deadline. It can still come while the run's output drains.
     pub late_exit: Option<tokio::sync::oneshot::Receiver<Exit>>,
+    /// The launch's admitted aw manifest, whose new forks are kept at the end.
+    aw_manifest: Option<std::sync::Arc<crate::engine::agent::aw::AdmittedAwManifest>>,
     /// Named in the retry command when profile cleanup stays unconfirmed.
     profile_name: Option<SettingsProfileName>,
     agent: AgentName,
@@ -61,6 +63,7 @@ impl LaunchTail {
             observe_native: false,
             automation_finished: None,
             late_exit: None,
+            aw_manifest: None,
         }
     }
 
@@ -104,6 +107,7 @@ impl LaunchTail {
         run: &crate::engine::agent::AgentRunOptions,
         definition: &crate::engine::agent::registry::ResolvedAgent,
     ) -> Box<dyn crate::engine::agent_runtime::AgentFrontend> {
+        self.aw_manifest = run.aw_manifest.clone();
         if !self.has_profile() || !run.non_interactive || run.aw_manifest.is_some() {
             return io;
         }
@@ -168,6 +172,12 @@ impl LaunchTail {
         // here before a container owned the checkouts.
         if let Some(prelaunch) = self.prelaunch.take() {
             prelaunch.settle(outcome.is_err(), frontend);
+        }
+        for text in self.aw_manifest.take().iter().flat_map(|m| m.keep_forks()) {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Info,
+                text,
+            });
         }
         let unconfirmed_resume =
             self.observe_native && !self.native_stream.exact_resume_confirmed();

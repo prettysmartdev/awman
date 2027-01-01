@@ -4,14 +4,46 @@ use super::{
     layout, Refusal,
 };
 use crate::data::{
-    aw_manifest::{Inventory, Selector},
+    aw_manifest::{Inventory, Selector, TEXT_LIMIT},
+    fs::{aw_forks, aw_inputs, safe_tree::TreeTrust},
     session::Session,
 };
 use crate::engine::{
-    container::options::{ContainerOption, EnvLiteral, OverlayPermission, OverlaySpec},
+    container::options::{ContainerOption, EnvLiteral, MountGuard, OverlayPermission, OverlaySpec},
     error::EngineError,
 };
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+/// One launch's private copy of the aw home, kept until its forks are.
+pub(super) struct PrivateHome {
+    host: PathBuf,
+    /// The forks the copy started with: the user's own, which stay theirs.
+    before: Vec<String>,
+    _copy: Option<MountGuard>,
+}
+
+/// aw's names of the forks in the aw home at `home`.
+fn forks(home: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(home.join("manifests"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(1024)
+        .filter_map(|entry| {
+            let name = entry
+                .file_name()
+                .to_str()?
+                .strip_suffix(".toml")?
+                .to_owned();
+            name.contains("-fork-").then_some(name)
+        })
+        .collect();
+    names.sort();
+    names
+}
 
 /// All later reads are vetoes only: they can stop a launch whose inputs
 /// changed after review, and never approve anything.
@@ -65,6 +97,46 @@ impl super::AdmittedAwManifest {
         Ok(Selector::parse(flags, None).map_err(|_| differ())?.1)
     }
 
+    /// After a launch ended: keep each fork aw made in it for this worktree,
+    /// as its `.toml` and `.lock` only, and say how to run it. Nothing else of
+    /// the private home is kept, and nothing goes to the host aw home.
+    pub fn keep_forks(&self) -> Vec<String> {
+        let plan = &self.0.plan;
+        let trust = TreeTrust::GuestWritable {
+            staging: plan.store.clone(),
+        };
+        let mut lines = Vec::new();
+        for home in self.1.lock().unwrap().drain(..) {
+            for made in forks(&home.host) {
+                if home.before.contains(&made) {
+                    continue;
+                }
+                let read = |extension: &str| {
+                    let file = Path::new("manifests").join(format!("{made}.{extension}"));
+                    aw_inputs::file(&home.host, &file, &trust, TEXT_LIMIT)
+                        .ok()
+                        .flatten()
+                };
+                let kept = read("toml")
+                    .zip(read("lock"))
+                    .ok_or_else(|| "it has no readable manifest and lock".to_owned())
+                    .and_then(|(manifest, lock)| {
+                        aw_forks::keep(&plan.forks, &made, &manifest, &lock)
+                            .map_err(|e| e.to_string())
+                    });
+                lines.push(match kept {
+                    Ok(name) => format!(
+                        "aw: kept fork {name} for this worktree. Run it with \
+                         --agent-flag=--manifest={}/{name}.toml",
+                        aw_forks::GUEST
+                    ),
+                    Err(why) => format!("aw: fork {made} was not kept: {why}."),
+                });
+            }
+        }
+        lines
+    }
+
     pub(crate) fn deliver(
         &self,
         session: &Session,
@@ -95,6 +167,13 @@ impl super::AdmittedAwManifest {
         });
         if cwd != Some(&plan.cwd) {
             return Err(differs("the working directory"));
+        }
+        if let Some(kept) = plan.maps.iter().find(|m| m.host == plan.forks) {
+            options.push(ContainerOption::Overlay(OverlaySpec {
+                host_path: kept.host.clone(),
+                container_path: kept.guest.clone(),
+                permission: OverlayPermission::ReadOnly,
+            }));
         }
         let mut mounts: Vec<(&Path, &Path)> = Vec::new();
         for opt in options.iter() {
@@ -174,6 +253,25 @@ impl super::AdmittedAwManifest {
             configs: configs.clone(),
         };
         guard.verify()?;
+        // aw writes a fork into its home, which is a private copy. Hold the copy
+        // until `keep_forks` has looked at it.
+        let settings = home.join(plan.home.config);
+        if let Some((_, host)) = mounts.iter().find(|(guest, _)| *guest == settings) {
+            let copy = options.iter().find_map(|option| match option {
+                ContainerOption::TemporaryDirectoryMount { guard, .. }
+                | ContainerOption::RetainMountGuard(guard)
+                    if host.starts_with(guard.host_path()) =>
+                {
+                    Some(guard.clone())
+                }
+                _ => None,
+            });
+            self.1.lock().unwrap().push(PrivateHome {
+                host: host.to_path_buf(),
+                before: forks(host),
+                _copy: copy,
+            });
+        }
         options.extend(configs.into_iter().map(ContainerOption::Overlay));
         // The selector is always explicit, for a new session and for resume:
         // aw starts the admitted path unasked and keeps no record of it.

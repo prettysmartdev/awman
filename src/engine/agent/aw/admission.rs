@@ -14,7 +14,7 @@ use crate::data::{
     },
     fs::{
         agent_trust::{AwManifestTrustStore, TrustKey},
-        aw_inputs,
+        aw_forks, aw_inputs,
         data_paths::data_home,
         overlay_paths::OverlayPathResolver,
         safe_tree::{host_copy_skips, TreeTrust},
@@ -71,6 +71,8 @@ pub(super) struct Plan {
     pub maps: Vec<Mapping>,
     excluded: Vec<PathBuf>,
     pub store: PathBuf,
+    /// Where this worktree's forks are kept.
+    pub(super) forks: PathBuf,
     pub(super) staged: bool,
     policy: Arc<HostCopyPolicy>,
     pub(super) profile: Option<PathBuf>,
@@ -109,7 +111,11 @@ pub struct Review {
     pub(super) plan: Plan,
     pub(super) snapshot: Snapshot,
 }
-pub struct AdmittedAwManifest(pub(super) Review);
+pub struct AdmittedAwManifest(
+    pub(super) Review,
+    /// The private aw homes of this admission's launches, until they end.
+    pub(super) std::sync::Mutex<Vec<super::delivery::PrivateHome>>,
+);
 impl std::fmt::Debug for AdmittedAwManifest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdmittedAwManifest")
@@ -133,7 +139,7 @@ impl Review {
         if self.pending().is_some() {
             return Err(self.untrusted().into());
         }
-        Ok(Arc::new(AdmittedAwManifest(self)))
+        Ok(Arc::new(AdmittedAwManifest(self, Default::default())))
     }
     pub fn untrusted(&self) -> Refusal {
         Refusal::Untrusted(format!(" {:?}", self.snapshot.path))
@@ -382,6 +388,19 @@ impl AgentEngine {
             });
             guest
         };
+        let store = data_home(session.env())?.into_path_buf();
+        // Forks kept for this worktree, read-only outside every add-dir. One is
+        // only ever selected explicitly, and reviewed like a workspace manifest.
+        let worktree = maps.iter().find(|m| cwd.starts_with(&m.guest));
+        let forks = aw_forks::dir(&store, &worktree.unwrap_or(&maps[0]).host);
+        if !aw_forks::list(&forks).is_empty() {
+            maps.push(Mapping {
+                guest: aw_forks::GUEST.into(),
+                host: forks.clone(),
+                identity: workspace.clone(),
+                settings: false,
+            });
+        }
         let resolution = self.agent_workspace_exclusions(session, agent, run)?;
         self.require_workspace_exclusions(&resolution)?;
         let mut directories = run.directory_overlays.clone();
@@ -438,7 +457,6 @@ impl AgentEngine {
                 &*self.resolve_definition(session, agent)?,
             )?,
         };
-        let store = data_home(session.env())?.into_path_buf();
         #[cfg(all(unix, not(target_os = "linux")))]
         if !store.exists() {
             crate::data::fs::private_files::create_private_dir(&store)?;
@@ -458,6 +476,7 @@ impl AgentEngine {
             maps,
             excluded,
             store,
+            forks,
             policy,
             staged: false,
             flags: resolve_agent_flags(self.workspace_exclusion_session(session), agent, run),
@@ -487,6 +506,7 @@ impl AgentEngine {
             if !plan.maps.iter().any(|m| {
                 recorded.starts_with(&m.guest)
                     && (m.settings
+                        || m.guest == Path::new(aw_forks::GUEST)
                         || m.guest
                             .starts_with(crate::data::workspace::WORKSPACE_GUEST_PATH))
             }) || plan.mapping(&recorded).is_err()
@@ -505,9 +525,9 @@ impl AgentEngine {
             plan.selected_by = "validated profile record".into();
         }
         let snapshot = match plan.snapshot() {
-            Err(Refusal::NotFound(..)) if plan.resume.is_some() => return Err(resume_error(
-                "the recorded manifest is missing, possibly a fork discarded with its private copy",
-            )),
+            Err(Refusal::NotFound(..)) if plan.resume.is_some() => {
+                return Err(resume_error("the recorded manifest is missing"))
+            }
             other => other?,
         };
         if plan.profiled && snapshot.relocated {

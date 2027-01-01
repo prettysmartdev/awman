@@ -1539,3 +1539,164 @@ fn host_selectors_that_are_not_passed_are_mentioned_once() {
     assert_eq!(warnings(&run), [""; 0]);
     s.finish();
 }
+
+/// aw writes a fork into its home, which is awman's private copy. The pair is
+/// kept for the worktree under a name awman assigns, mounted read-only at the
+/// next launch, and run only when it is selected and approved like any
+/// manifest an agent could have written.
+#[cfg(unix)]
+#[test]
+fn a_fork_made_in_the_private_home_is_kept_and_runs_only_when_selected_and_approved() {
+    use awman::data::fs::aw_forks;
+    let s = crate::support::sandbox(
+        "command::aw_manifest::a_fork_made_in_the_private_home_is_kept_and_runs_only_when_selected_and_approved",
+    );
+    let e = engine(&s);
+    let session = super::settings_profiles::session(&s);
+    let host = s.home().join(".aw/manifests");
+    fs::create_dir_all(&host).unwrap();
+    fs::write(host.join("default.toml"), MINIMAL).unwrap();
+    // The user's own fork, made by aw on the host, stays theirs.
+    fs::write(host.join("mine-fork-1.toml"), MINIMAL).unwrap();
+    fs::write(host.join("mine-fork-1.lock"), "version = 1\n").unwrap();
+    fs::write(s.work().join("aw.toml"), MINIMAL).unwrap();
+    let resolve = |run: &AgentRunOptions| {
+        e.resolve_agent_options(&session, &agent(), run, &Default::default())
+            .unwrap()
+    };
+    let kept_mount = |opts: &awman::engine::container::options::ResolvedContainerOptions| {
+        opts.overlays
+            .iter()
+            .find(|m| m.container_path == std::path::Path::new(aw_forks::GUEST))
+            .map(|m| (m.permission, m.host_path.clone()))
+    };
+    let store = aw_forks::dir(
+        &awman::data::fs::data_paths::data_home(session.env()).unwrap(),
+        &s.work(),
+    );
+
+    let mut run = AgentRunOptions::default();
+    approve(&e, &session, &mut run);
+    let admitted = run.aw_manifest.clone().unwrap();
+    let opts = resolve(&run);
+    assert_eq!(kept_mount(&opts), None, "nothing is kept yet");
+    let home = opts
+        .overlays
+        .iter()
+        .find(|m| m.container_path.ends_with(".aw"))
+        .unwrap()
+        .host_path
+        .clone();
+    assert_ne!(home, s.home().join(".aw"));
+    // What aw does in fork mode: a pair in its home, numbered from 1.
+    let forked = format!("{MINIMAL}\n# forked\n");
+    fs::write(home.join("manifests/workspace-fork-1.toml"), &forked).unwrap();
+    fs::write(
+        home.join("manifests/workspace-fork-1.lock"),
+        "version = 1\n",
+    )
+    .unwrap();
+    fs::write(home.join("manifests/workspace-fork-2.toml"), &forked).unwrap();
+    fs::create_dir_all(home.join("state/trust")).unwrap();
+    fs::write(home.join("state/trust/record.json"), "{}").unwrap();
+    drop(opts);
+    let lines = admitted.keep_forks();
+    assert_eq!(
+        lines,
+        [
+            "aw: kept fork workspace-fork-1 for this worktree. Run it with \
+             --agent-flag=--manifest=/opt/awman/aw-forks/workspace-fork-1.toml",
+            "aw: fork workspace-fork-2 was not kept: it has no readable manifest and lock.",
+        ]
+    );
+    assert!(admitted.keep_forks().is_empty(), "kept once");
+    assert!(
+        !home.exists(),
+        "the private home is gone with everything else in it"
+    );
+    // Only the pair, and never in the host aw home.
+    let mut names: Vec<_> = fs::read_dir(&store)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["workspace-fork-1.lock", "workspace-fork-1.toml"]);
+    assert!(!host.join("workspace-fork-1.toml").exists());
+
+    // The next launch mounts the store read-only and still runs the original.
+    let mut run = AgentRunOptions::default();
+    approve(&e, &session, &mut run);
+    let opts = resolve(&run);
+    assert_eq!(
+        kept_mount(&opts),
+        Some((OverlayPermission::ReadOnly, store.clone()))
+    );
+    assert_eq!(selected(&opts), "/workspace/aw.toml");
+    drop(opts);
+
+    // Selected explicitly, the fork is reviewed first; unattended it is refused by name.
+    let fork = "/opt/awman/aw-forks/workspace-fork-1.toml";
+    let mut run = AgentRunOptions {
+        agent_flags: Some(vec![format!("--manifest={fork}")]),
+        ..Default::default()
+    };
+    let inspection = e.inspect_aw(&session, &agent(), &run).unwrap();
+    assert!(inspection.pending().is_some());
+    let refused = inspection.admit().unwrap_err();
+    assert_eq!(refused.code(), "aw_manifest_untrusted");
+    assert!(refused.to_string().contains(fork), "{refused}");
+    assert!(approve(&e, &session, &mut run).contains("# forked"));
+    let opts = resolve(&run);
+    assert_eq!(selected(&opts), fork);
+    // A fork of the fork is kept under the next free name.
+    let home = opts
+        .overlays
+        .iter()
+        .find(|m| m.container_path.ends_with(".aw"))
+        .unwrap()
+        .host_path
+        .clone();
+    fs::write(home.join("manifests/workspace-fork-1.toml"), &forked).unwrap();
+    fs::write(
+        home.join("manifests/workspace-fork-1.lock"),
+        "version = 1\n",
+    )
+    .unwrap();
+    drop(opts);
+    assert!(run.aw_manifest.as_ref().unwrap().keep_forks()[0]
+        .starts_with("aw: kept fork workspace-fork-2 for this worktree."));
+    assert_eq!(
+        aw_forks::list(&store),
+        ["workspace-fork-1", "workspace-fork-2"]
+    );
+    s.finish();
+}
+
+/// Forks kept for a worktree go when awman removes the worktree.
+#[cfg(unix)]
+#[test]
+fn removing_a_worktree_removes_its_kept_forks() {
+    use awman::data::fs::aw_forks;
+    let s =
+        crate::support::sandbox("command::aw_manifest::removing_a_worktree_removes_its_kept_forks");
+    let repo = RepoBuilder::new(&s, "main").file("aw.toml", MINIMAL).init();
+    let worktree = repo.worktree("linked", "linked");
+    let env = crate::support::env_snapshot(&s);
+    let home = awman::data::fs::data_paths::data_home(&env).unwrap();
+    let kept = aw_forks::dir(&home, &worktree);
+    let other = aw_forks::dir(&home, repo.path());
+    for store in [&kept, &other] {
+        aw_forks::keep(store, "workspace-fork-1", b"m", b"l").unwrap();
+    }
+    awman::engine::git::GitEngine::with_env(env)
+        .teardown_worktree(
+            repo.path(),
+            &worktree,
+            awman::engine::git::TeardownMode::Discard,
+            None,
+        )
+        .unwrap();
+    assert!(!kept.exists() && !kept.with_extension("store-lock").exists());
+    assert_eq!(aw_forks::list(&other), ["workspace-fork-1"]);
+    s.finish();
+}
