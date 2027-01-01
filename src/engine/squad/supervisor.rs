@@ -1,5 +1,6 @@
 //! Read-only squad health projection over the unified daemon.
 use crate::data::config::env::EnvSnapshot;
+use crate::data::fs::daemon_process::Ownership;
 use crate::data::fs::task_store::{RunStatus, Task, TaskStatus};
 use crate::engine::daemon::DaemonSupervisor;
 use crate::engine::error::EngineError;
@@ -25,10 +26,10 @@ impl SquadSupervisor {
         })
     }
     pub fn health(&self, tasks: Option<&[Task]>) -> SquadHealth {
-        if self.process.running_pid().ok().flatten().is_none() {
-            SquadHealth::NotRunning
-        } else {
-            Self::health_of_running(tasks)
+        match self.process.ownership() {
+            Ok(Ownership::Free) => SquadHealth::NotRunning,
+            Ok(Ownership::Held(_)) => Self::health_of_running(tasks),
+            Err(_) => SquadHealth::Unreachable,
         }
     }
     pub fn health_of_running(tasks: Option<&[Task]>) -> SquadHealth {

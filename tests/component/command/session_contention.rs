@@ -53,3 +53,42 @@ async fn a_command_waits_while_the_one_it_replaced_records_its_outcome() {
     command.await.unwrap();
     s.finish();
 }
+
+/// A submission used to be refused with "session is write-locked" when an
+/// earlier queued command of its session was starting at that moment.
+#[tokio::test]
+async fn an_admission_waits_while_an_earlier_command_of_its_session_starts() {
+    let s = crate::support::sandbox("command::session_contention::an_admission_waits_while_an_earlier_command_of_its_session_starts");
+    ConfigTree::new()
+        .global(serde_json::json!({"runtime":{"kind":"docker"}}))
+        .write(&s, None);
+    let repo = RepoBuilder::new(&s, "repo")
+        .file("README.md", "repo")
+        .init();
+    let env = crate::support::env_snapshot(&s);
+    let session = Session::open_at_git_root(
+        repo.path().into(),
+        repo.path().into(),
+        SessionOpenOptions {
+            env: Some(env.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let session = Arc::new(RwLock::new(session));
+    let bus = EventBus::new(16);
+    let args = ["say hello".to_string()];
+    let frontend =
+        ApiDispatchFrontend::for_frontend("exec prompt", &args, bus.sender(), FrontendKind::Cli);
+    let dispatch = Dispatch::new(frontend, session.clone(), Engines::for_env(env).unwrap());
+
+    let held = session.write().await;
+    let mut admission = Box::pin(dispatch.prerequisite_admission(&["exec", "prompt"]));
+    assert!(
+        poll!(&mut admission).is_pending(),
+        "the admission must wait for the session"
+    );
+    drop(held);
+    admission.await.unwrap();
+    s.finish();
+}

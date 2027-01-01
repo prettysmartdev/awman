@@ -15,12 +15,11 @@ use crate::command::dispatch::BuildContext;
 use crate::command::error::CommandError;
 use crate::data::config::env::EnvSnapshot;
 use crate::data::daemon_state::FeatureName;
+use crate::data::fs::daemon_process::Ownership;
 use crate::data::fs::DataPaths;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::Session;
-use crate::engine::daemon::DaemonSupervisor;
-#[cfg(not(windows))]
-use crate::engine::daemon::Termination;
+use crate::engine::daemon::{DaemonGuard, DaemonSupervisor};
 use async_trait::async_trait;
 use serde::Serialize;
 use std::time::Duration;
@@ -51,11 +50,11 @@ pub struct DaemonStartOutcome {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DaemonStopOutcome {
-    /// The PID that was signalled, `None` when no daemon was running.
+    /// The PID of the daemon that was asked to stop.
     pub stopped_pid: Option<u32>,
     /// `--now`: the job IDs cancelled before stopping.
     pub canceled: Vec<String>,
-    /// Whether the process had exited by the time `stop` returned.
+    /// Whether the daemon had given up its data folder when `stop` returned.
     pub exited: bool,
 }
 
@@ -165,9 +164,7 @@ impl Command for DaemonCommand {
             DaemonVerb::Start { background } => {
                 DaemonOutcome::Start(start(&self.session, background, &mut *frontend).await?)
             }
-            DaemonVerb::Stop { now } => {
-                DaemonOutcome::Stop(stop(self.session.env(), now, &mut *frontend).await?)
-            }
+            DaemonVerb::Stop { now } => DaemonOutcome::Stop(stop(self.session.env(), now).await?),
             DaemonVerb::Status { json } => {
                 DaemonOutcome::Status(Box::new(status(self.session.env(), json).await?))
             }
@@ -201,15 +198,17 @@ pub fn enabled_features(session: &Session) -> Vec<FeatureName> {
 }
 
 /// Checks shared by both start modes, so `--background` reports a bad start
-/// here rather than only in the log.
-fn preflight(
+/// here rather than only in the log. That includes a data folder on a volume
+/// without working file locks.
+async fn preflight(
     session: &Session,
     supervisor: &DaemonSupervisor,
     frontend: &mut dyn DaemonCommandFrontend,
 ) -> Result<(), CommandError> {
-    if let Some(pid) = supervisor.running_pid()? {
-        return Err(CommandError::DaemonAlreadyRunning { pid });
-    }
+    let guard = DaemonGuard::new(supervisor.process().paths().clone());
+    tokio::task::spawn_blocking(move || guard.check_available())
+        .await
+        .map_err(|e| CommandError::Other(format!("checking the daemon root failed: {e}")))??;
     let features = enabled_features(session);
     if features.is_empty() {
         return Err(CommandError::DaemonNoFeatures);
@@ -235,12 +234,7 @@ async fn start(
 ) -> Result<DaemonStartOutcome, CommandError> {
     let env = session.env().clone();
     let supervisor = supervisor(&env)?;
-    supervisor
-        .process()
-        .paths()
-        .ensure_root()
-        .map_err(CommandError::Data)?;
-    preflight(session, &supervisor, frontend)?;
+    preflight(session, &supervisor, frontend).await?;
     let log_file = supervisor
         .process()
         .paths()
@@ -261,20 +255,29 @@ async fn start(
     let binary = std::env::current_exe()
         .map_err(|e| CommandError::Other(format!("cannot determine the awman binary: {e}")))?;
     let args = background_args(&session.effective_config().layers().set.set_args());
-    let pid = supervisor.spawn_detached(&binary, &args)?;
-    let ready = wait_until_ready(&env, &supervisor, BACKGROUND_READY_TIMEOUT).await;
-    let pid = supervisor.running_pid().ok().flatten().unwrap_or(pid);
-    if !ready && supervisor.running_pid().ok().flatten().is_none() {
-        return Err(CommandError::Other(format!(
+    // `None`: another daemon has claimed the root since the preflight.
+    let spawned = supervisor.spawn_detached(&binary, &args)?;
+    let ready = match spawned {
+        Some(_) => wait_until_ready(&env, &supervisor, BACKGROUND_READY_TIMEOUT).await?,
+        None => None,
+    };
+    let owner = match ready {
+        Some(pid) => Some(pid),
+        None => supervisor.running_pid()?,
+    };
+    match (owner, spawned) {
+        (None, _) => Err(CommandError::Other(format!(
             "the daemon exited during startup; see `awman daemon logs` ({log_file})"
-        )));
+        ))),
+        // A service manager does not tell the PID: `0`.
+        (Some(pid), Some(child)) if child == 0 || child == pid => Ok(DaemonStartOutcome {
+            background: true,
+            pid,
+            ready: ready.is_some(),
+            log_file,
+        }),
+        (Some(pid), _) => Err(CommandError::DaemonAlreadyRunning { pid }),
     }
-    Ok(DaemonStartOutcome {
-        background: true,
-        pid,
-        ready,
-        log_file,
-    })
 }
 
 /// The detached child's argv: the originating `--set` overrides, then
@@ -288,122 +291,76 @@ pub fn background_args(set_args: &[String]) -> Vec<String> {
     args
 }
 
+/// The PID of the daemon that answers, or `None` when none did in time.
 async fn wait_until_ready(
     env: &EnvSnapshot,
     supervisor: &DaemonSupervisor,
     timeout: Duration,
-) -> bool {
+) -> Result<Option<u32>, CommandError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if let Ok(Some(client)) = DaemonClient::discover(env) {
+        if let Some(client) = DaemonClient::discover(env)? {
             let client = client.with_timeout(Duration::from_secs(2));
             if client.call(&Request::get("/v1/health")).await.is_ok()
                 || client.call(&Request::get("/v1/status")).await.is_ok()
             {
-                return true;
+                return Ok(Some(client.pid()));
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            return false;
+            return Ok(None);
         }
-        // A child that already failed leaves no live pidfile behind; give it a
-        // moment to claim one before deciding.
+        // A child that already failed owns nothing; give it a moment to claim
+        // the root before deciding.
         tokio::time::sleep(Duration::from_millis(200)).await;
         if tokio::time::Instant::now() + Duration::from_secs(1) >= deadline
-            && supervisor.running_pid().ok().flatten().is_none()
+            && matches!(supervisor.try_ownership()?, Some(Ownership::Free))
         {
-            return false;
+            return Ok(None);
         }
     }
 }
 
-async fn stop(
-    env: &EnvSnapshot,
-    now: bool,
-    frontend: &mut dyn DaemonCommandFrontend,
-) -> Result<DaemonStopOutcome, CommandError> {
+async fn stop(env: &EnvSnapshot, now: bool) -> Result<DaemonStopOutcome, CommandError> {
     let supervisor = supervisor(env)?;
+    let client = DaemonClient::to_stop(env, &supervisor)?.ok_or(CommandError::DaemonNotRunning)?;
     let mut canceled = Vec::new();
     if now {
         // Cancel running work first, so the drain has nothing to wait for.
-        match DaemonClient::discover(env)? {
-            Some(client) => {
-                let status: StatusResponse = client.call_as(&Request::get("/v1/status")).await?;
-                if status
-                    .features
-                    .get("worker")
-                    .is_some_and(|f| f.state != crate::data::daemon_state::FeatureState::Off)
-                {
-                    canceled.extend(super::api::running_jobs(&client, "worker").await?);
-                    super::api::release_held_leases_for_shutdown(&client).await?;
-                }
-                for feature in ["worker", "squad"] {
-                    let on = status
-                        .features
-                        .get(feature)
-                        .is_some_and(|f| f.state != crate::data::daemon_state::FeatureState::Off);
-                    if on {
-                        let result = super::api::run_action(
-                            &client,
-                            "jobs.cancel",
-                            &[("feature".into(), feature.into())],
-                        )
-                        .await?;
-                        canceled.extend(
-                            result["canceled"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|id| id.as_str().map(str::to_string)),
-                        );
-                    }
-                }
-            }
-            None => {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Warning,
-                    text: "the daemon's local listener is not answering; stopping without cancelling jobs"
-                        .into(),
-                });
+        let status: StatusResponse = client.call_as(&Request::get("/v1/status")).await?;
+        let on = |feature: &str| {
+            status
+                .features
+                .get(feature)
+                .is_some_and(|f| f.state != crate::data::daemon_state::FeatureState::Off)
+        };
+        if on("worker") {
+            canceled.extend(super::api::running_jobs(&client, "worker").await?);
+            super::api::release_held_leases_for_shutdown(&client).await?;
+        }
+        for feature in ["worker", "squad"] {
+            if on(feature) {
+                let result = super::api::run_action(
+                    &client,
+                    "jobs.cancel",
+                    &[("feature".into(), feature.into())],
+                )
+                .await?;
+                canceled.extend(
+                    result["canceled"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| id.as_str().map(str::to_string)),
+                );
             }
         }
     }
     canceled.sort();
     canceled.dedup();
-    #[cfg(windows)]
-    let pid = {
-        let client = DaemonClient::discover(env)?.ok_or(CommandError::DaemonNotRunning)?;
-        let result = client
-            .call(&Request::new("POST", "/v1/shutdown", None))
-            .await?;
-        result["pid"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok())
-            .ok_or_else(|| CommandError::Other("invalid daemon shutdown response".into()))?
-    };
-    #[cfg(not(windows))]
-    let pid = match supervisor.terminate_running()? {
-        Termination::Terminated { pid } => pid,
-        Termination::NotRunning => return Err(CommandError::DaemonNotRunning),
-        Termination::StalePidFile { pid } | Termination::NotAwman { pid } => {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: format!("removed a stale daemon pidfile (PID {pid} is not an awman daemon)"),
-            });
-            return Err(CommandError::DaemonNotRunning);
-        }
-    };
-    let deadline = tokio::time::Instant::now() + STOP_WAIT;
-    let mut exited = false;
-    while !now || tokio::time::Instant::now() < deadline {
-        if !DaemonSupervisor::is_process_alive(pid) || supervisor.running_pid()?.is_none() {
-            exited = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    let exited = client.stop(&supervisor, now.then_some(STOP_WAIT)).await?;
     Ok(DaemonStopOutcome {
-        stopped_pid: Some(pid),
+        stopped_pid: Some(client.pid()),
         canceled,
         exited,
     })

@@ -862,7 +862,9 @@ fn check_private_dir(dir: &Path) {
 fn check_private_dir(_dir: &Path) {}
 
 /// The global git configuration of every child: fixed identity, no hooks,
-/// no credential helpers, no signing, no fsmonitor.
+/// no credential helpers, no signing, no fsmonitor, no automatic maintenance.
+/// Git 2.47 and later detach that maintenance on every commit, so a finished
+/// `git` could leave a process behind for the leak check to find.
 fn git_config(root: &Path) -> String {
     let hooks = root.join("no-hooks");
     format!(
@@ -870,6 +872,7 @@ fn git_config(root: &Path) -> String {
          [init]\n\tdefaultBranch = main\n\
          [core]\n\thooksPath = {}\n\tfsmonitor = false\n\tautocrlf = false\n\
          [commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n\
+         [maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n\
          [credential]\n\thelper =\n\
          [protocol \"ext\"]\n\tallow = never\n\
          [advice]\n\tdetachedHead = false\n",
@@ -1004,6 +1007,8 @@ mod tests {
         assert!(text.contains("helper =\n"));
         assert!(text.contains("gpgsign = false"));
         assert!(text.contains("fsmonitor = false"));
+        assert!(text.contains("[maintenance]\n\tauto = false\n"));
+        assert!(text.contains("[gc]\n\tauto = 0\n"));
     }
 
     #[test]

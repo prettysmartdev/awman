@@ -17,6 +17,7 @@ pub const TIPS: &[&str] = &[
     "Press Ctrl+G to toggle the Git sidebar with live staged and unstaged changes.",
     "Press Ctrl+, anywhere in the TUI to open the config editor.",
     "Press Ctrl+P to create your first project or select an existing one.",
+    "Repeated Ctrl+P cycles projects; use the arrow keys to select Squad.",
     "While selecting a project, press Ctrl+E to review its repositories and settings.",
     "In Project settings, press Ctrl+N to add an agent to `agents.flags` or append guidance.",
     "Use Alt+PgUp and Alt+PgDn to read long explanations in Project settings.",
@@ -37,6 +38,8 @@ pub const TIPS: &[&str] = &[
     "Press Ctrl+O to minimize or maximize the workflow overview.",
     "Use Shift+← / Shift+→ to scroll workflow stages that don't fit on screen.",
     "In the Squad group, press Ctrl+T to create a squad task.",
+    "Quitting the TUI leaves squad tasks running; closing a running task's tab stops it for everyone.",
+    "On a squad task card, press Enter for details, `h` for history or `e` to edit it.",
 ];
 
 /// The footer tip for one dashboard run, drawn from the core tips followed by

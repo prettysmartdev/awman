@@ -501,9 +501,9 @@ fn images_are_tagged_after_the_release_branch_is_deleted() {
     assert_eq!(count(&r, TAG_RUN), 2);
 }
 
-/// Each way the tagging run can go missing after the Git tag: the release
-/// stays a draft, and the same command finishes it.
-fn a_missing_tagging_run_is_recovered(code: &str, setup: Setup, repair: Change) {
+/// After the Git tag, a missing image tagging run leaves a draft that the
+/// same command can finish. Each scenario runs a full release and resume.
+fn recover_tagging_run(code: &str, setup: Setup, repair: Change) {
     let r = Release::new(&format!("release::images::tag_{code}"));
     setup(&r);
     let e = r.run().unwrap_err();
@@ -518,7 +518,7 @@ fn a_missing_tagging_run_is_recovered(code: &str, setup: Setup, repair: Change) 
 
 #[test]
 fn a_tagging_run_that_never_shows_is_recovered() {
-    a_missing_tagging_run_is_recovered(
+    recover_tagging_run(
         "dispatch-uncertain",
         |r| r.fault("dispatch:images-tag.yml", 1, "error"),
         |_| {},
@@ -527,7 +527,7 @@ fn a_tagging_run_that_never_shows_is_recovered() {
 
 #[test]
 fn a_tagging_run_that_never_ends_is_recovered() {
-    a_missing_tagging_run_is_recovered(
+    recover_tagging_run(
         "timeout",
         |r| r.dir.with(|s| s.script.images_tag.run_s = 2400),
         |_| {},
@@ -536,7 +536,7 @@ fn a_tagging_run_that_never_ends_is_recovered() {
 
 #[test]
 fn a_refused_tagging_run_is_recovered() {
-    a_missing_tagging_run_is_recovered(
+    recover_tagging_run(
         "image-tag-failed",
         |r| {
             r.dir

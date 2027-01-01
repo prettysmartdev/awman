@@ -44,9 +44,9 @@ pub async fn run(
     serve(runtime, claim, stop).await
 }
 
-/// Serve a bootstrapped runtime. The local listener is bound while `claim`
-/// still holds the startup lock, then `server.json` is written and the claim
-/// released.
+/// Serve a bootstrapped runtime. `claim` owns the daemon root until every
+/// listener is gone, so a successor can neither open the database nor bind the
+/// endpoint before that. As a parameter it also outlives them on each error.
 pub async fn serve(
     runtime: Arc<DaemonRuntime>,
     claim: DaemonClaim,
@@ -84,14 +84,13 @@ pub async fn serve(
         bind.address.clone(),
     );
     let network = network::NetworkListener::start(runtime.clone(), api);
-    if let Err(error) = ServerSidecar::current(claim.pid(), bind.sidecar_transport())
-        .write(&paths.server_meta_file())
-    {
+    let mut sidecar = ServerSidecar::current(claim.pid(), bind.sidecar_transport());
+    sidecar.started_at = runtime.started_at;
+    if let Err(error) = sidecar.write(&paths.server_meta_file()) {
         drop(listener);
         runtime.shutdown(StopMode::Now).await;
         return Err(error.into());
     }
-    claim.finish();
     tracing::info!(address = %bind.address, "awman daemon listening");
 
     let exit = runtime.exit_signal();
@@ -105,6 +104,7 @@ pub async fn serve(
     drop(network);
     listener.shutdown().await;
     drop(listener);
+    claim.finish();
     tracing::info!("awman daemon stopped");
     Ok(())
 }

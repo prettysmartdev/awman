@@ -110,14 +110,18 @@ async fn reload_switches_admission_without_restarting_and_invalid_changes_are_at
 async fn owner_shutdown_flushes_its_response_and_exits_cleanly() {
     let s =
         support::sandbox("daemon::reload::owner_shutdown_flushes_its_response_and_exits_cleanly");
-    let backend = Backend::start(BackendKind::Daemon, &s).await;
-    let response = backend
-        .client()
-        .call(&Request::new("POST", "/v1/shutdown", None))
-        .await
-        .unwrap();
-    assert_eq!(response["pid"].as_u64(), backend.pid().map(u64::from));
-    backend.wait_stopped();
+    let shutdown = |body| Request::new("POST", "/v1/shutdown", body);
+    // A request need not name the daemon, with or without a body.
+    for unnamed in [None, Some(json!({}))] {
+        let backend = Backend::start(BackendKind::Daemon, &s).await;
+        for other in [json!({"pid": 0}), json!({"started_at": "another"})] {
+            let refused = backend.client().send(&shutdown(Some(other))).await.unwrap();
+            assert_eq!(refused.status, 409);
+        }
+        let response = backend.client().call(&shutdown(unnamed)).await.unwrap();
+        assert_eq!(response["pid"].as_u64(), backend.pid().map(u64::from));
+        backend.wait_stopped();
+    }
     s.finish();
 }
 

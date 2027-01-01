@@ -666,7 +666,7 @@ impl<F: CommandFrontend> Dispatch<F> {
 
     /// Validate credential flags before remote admission, using the same
     /// parser and policy ceiling as command construction. Returns names only.
-    pub fn prerequisite_admission(
+    pub async fn prerequisite_admission(
         &self,
         path: &[&str],
     ) -> Result<Option<serde_json::Value>, CommandError> {
@@ -685,11 +685,9 @@ impl<F: CommandFrontend> Dispatch<F> {
         }
         let flags = ResolvedFlags::resolve(&self.frontend, &canonical, spec)?;
         let args = ResolvedArgs::resolve(&self.frontend, &canonical, spec.arguments)?;
-        let session = self
-            .session
-            .try_read()
-            .map_err(|_| CommandError::Other("session is write-locked".into()))?
-            .clone();
+        // Wait for the session instead of refusing: an earlier queued command
+        // of this session may be reading its configuration right now.
+        let session = self.session.read().await.clone();
         let with_check = declares(prerequisites::FLAG_CHECK);
         let project_local_owner = self.project_local_owner(&session);
         let ctx = BuildContext {

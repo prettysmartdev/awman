@@ -55,6 +55,9 @@ impl DaemonRuntime {
 
     /// Construct once from effective startup config. The injected factory is
     /// also used by embedded hosts; it must honor the configured backend.
+    ///
+    /// The runtime owns the daemon root until its `shutdown` ends. The claim
+    /// returned beside it extends that for a host whose listeners end later.
     pub async fn bootstrap_with_engine_factory<F: ApiCommandFrontendFactory + 'static>(
         b: DaemonBootstrap<F>,
         factory: impl FnOnce(&EffectiveConfig) -> Result<Engines, crate::engine::error::EngineError>,
@@ -72,34 +75,24 @@ impl DaemonRuntime {
         }
         let data_paths = DataPaths::from_env(&b.env)?;
         let guard = DaemonGuard::new(data_paths.daemon());
-        let claim = guard.acquire(std::process::id()).map_err(|e| match e {
-            crate::engine::daemon::AcquireError::AlreadyRunning { pid } => {
-                CommandError::DaemonAlreadyRunning { pid }
-            }
-            other => CommandError::from(other.into_engine_error()),
-        })?;
-        let result = Self::build_claimed(b, engines, config, guard).await;
-        match result {
-            Ok(runtime) => Ok((runtime, claim)),
-            Err(error) => {
-                let process =
-                    crate::data::fs::daemon_process::DaemonProcess::unified(data_paths.daemon());
-                let _ = process.release_pidfile_owned_by(std::process::id());
-                Err(error)
-            }
-        }
+        // It may wait for another start, so not on the executor.
+        let claim = tokio::task::spawn_blocking(move || guard.acquire(std::process::id()))
+            .await
+            .map_err(|e| CommandError::Other(format!("claiming the daemon root failed: {e}")))??;
+        let runtime = Self::build_claimed(b, engines, config, claim.clone()).await?;
+        Ok((runtime, claim))
     }
     async fn build_claimed<F: ApiCommandFrontendFactory + 'static>(
         b: DaemonBootstrap<F>,
         built: Engines,
         config: EffectiveConfig,
-        guard: DaemonGuard,
+        claim: DaemonClaim,
     ) -> Result<Arc<Self>, CommandError> {
         let settings = config.daemon();
         let core = Core::open(CoreDeps {
             env: b.env.clone(),
             data_paths: DataPaths::from_env(&b.env)?,
-            daemon_paths: guard.paths().clone(),
+            daemon_paths: claim.paths().clone(),
             runtime: built.runtime.clone(),
             container_runtime: built.container_runtime.clone(),
             auth_engine: built.auth_engine.clone(),
@@ -249,9 +242,10 @@ impl DaemonRuntime {
             keys,
             network: NetworkControl::new(ListenersDesired::new(&settings.network, tls, None)),
             listeners: RwLock::new(ListenerStatus::default()),
-            guard,
+            claim: Mutex::new(Some(claim)),
             exit: tokio_util::sync::CancellationToken::new(),
             pid: std::process::id(),
+            started_at: chrono::Utc::now(),
             engine_host,
             engine_feature,
             squad_feature,

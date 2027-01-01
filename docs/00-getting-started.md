@@ -155,6 +155,8 @@ awman ready --agent pi
 awman chat --agent pi
 ```
 
+The built-in [aw agent](03-agent-sessions.md#aw-agent-wasm) needs a manifest and explicit provider-key overlays first. Follow its setup guide, then use `awman ready --agent aw` to review any repository manifest before `awman chat --agent aw`.
+
 If you see a [skill collision warning](03-agent-sessions.md#skill-collisions-and-warnings), the session can continue. Check the warning to see which copy awman delivers and whether the agent might find another copy in your repository.
 
 ## Give awman a task
@@ -183,6 +185,16 @@ With project-owned setup, type `new skill --project` in the project tab to [crea
 Every repository in the project is mounted in the agent's container, under `/workspace/repos/<slug>`. You can return to the same project from your shell with `awman chat --project <name>`. Named projects work on Docker, Apple Containers and builtin runtimes, and agent support varies. Check [which agents work in a project](03-agent-sessions.md#which-agents-work-in-a-project) before you start. See [Projects in the TUI](02-using-the-tui.md#projects) for the full walkthrough.
 
 You can also run `exec workflow --dynamic --work-item <ref>` in a project tab. The workflow can coordinate changes across the project's repositories; explicit `repo:<slug>:<ref>` work-item references resolve duplicate numbers. See [Workflows in a project](05-workflows.md#workflows-in-a-project). **Ctrl-T** opens another tab directly in the selected named project.
+
+## Give your squad recurring work
+
+Your squad is a group of agents that can watch for a condition and tackle a task on a schedule. Run `awman squad` to open its dashboard, or select **Squad** in the TUI project strip with **Ctrl-P**, the arrow keys and **Enter**. Press **n** on the dashboard to create a task. From the CLI, `awman squad add --interview` walks you through the setup.
+
+Running tasks appear as workflow tabs beside the dashboard. Quitting the TUI leaves them running; closing a running task's tab stops it for every connected TUI. See [Squad](12-squad.md) for task policies, credentials and run history.
+
+## Preview cleanup
+
+Run `awman clean --dry-run` to see what earlier runs left behind across installed runtimes. The preview explains what awman can remove and why it keeps other entries. Run `awman clean` to review and confirm the deletions. See [Cleaning up](13-cleaning-up.md) for retained work and platform limits.
 
 ## Use a work server
 

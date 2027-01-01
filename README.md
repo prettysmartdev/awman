@@ -19,7 +19,7 @@ Give `awman` any task:
 - The workflow is validated and executed in isolated containers or microVMs.
 - Shared context system carries progress and decisions between agent steps.
 - Workflows can open a PR and wait for passing CI.
-- Combine Claude Code, Codex, OpenCode, or any preferred code agent with your own subscriptions.
+- Combine Claude Code, Codex, OpenCode, aw, or any preferred code agent with your own subscriptions.
 - Runs on your laptop, server, cluster, or homelab.
 
 ![Parallel agent workflow in the awman TUI](docs/blog/images/dynamic-workflows.png)
@@ -41,6 +41,7 @@ Use `awman` in whichever way fits the task: the [CLI](docs/14-command-reference.
 - **Continuous checks so everything stays green:** Workflow steps can run tests, commit and push changes, open a PR, and wait for CI results. Failing checks can automatically trigger an `on_failure` agent.
 - **Delegate routine work to your squad:** The built-in [squad](docs/12-squad.md) can watch for any real world condition like new issues or failing PRs, and launch dynamic workflows automatically.
 - **Return to a running task:** Attach to a squad run from the CLI or TUI and catch up with recent terminal output. The squad's run history shows the workflow steps and their outcomes.
+- **Watch your squad alongside your projects:** Select Squad in the TUI project strip to see its dashboard and running workflow tabs. Quitting the TUI leaves those tasks running.
 - **Fan out and get more done:** The [`awman` API](docs/09-api-and-remote-mode.md) supports scripts, webhooks, and remote worker setups on any server or cloud.
 
 ## Take work from a queue
@@ -66,6 +67,8 @@ Or install with Homebrew on Apple Silicon macOS or Linux:
 ```sh
 brew install prettysmartdev/tap/awman
 ```
+
+To try an agent without building its tools locally, choose a [published default agent image](docs/00-getting-started.md#start-from-a-ready-image). Images have immutable release tags and a moving `nightly` tag; pin a digest to share the same environment with your team.
 
 Then start in your repository:
 
@@ -103,6 +106,7 @@ Review the [branch and worktree names](docs/05-workflows.md#branch-and-worktree-
 | [Pull jobs from a work server](docs/17-workers-and-work-servers.md#link-a-work-server) | `awman link https://work.example.com --name team` |
 | [Review and pick queued work](docs/17-workers-and-work-servers.md#queue-and-picking-work) | `awman queue` / `awman queue pick` |
 | [Check the unified daemon](docs/16-daemon.md#start-stop-status-and-logs) | `awman daemon status` |
+| [Preview cleanup across installed runtimes](docs/13-cleaning-up.md) | `awman clean --dry-run` |
 
 ## Documentation
 

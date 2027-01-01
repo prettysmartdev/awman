@@ -122,6 +122,8 @@ pub struct Suite {
     pub budget_seconds: Option<u64>,
     #[serde(default)]
     pub serial: bool,
+    /// Reserve the runner for just these tests within the suite.
+    pub serial_filter: Option<String>,
     #[serde(default)]
     pub applicability: Vec<Applicability>,
 }
