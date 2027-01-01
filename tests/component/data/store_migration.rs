@@ -438,22 +438,26 @@ fn storage_full_while_staging_leaves_the_legacy_store_untouched() {
 #[cfg(unix)]
 #[test]
 fn a_read_only_data_root_fails_before_touching_the_legacy_store() {
-    use std::os::unix::fs::PermissionsExt;
+    use awman_test_support::fixtures::ReadOnlyDir;
     let l = layout(
         "data::store_migration::a_read_only_data_root_fails_before_touching_the_legacy_store",
     );
     database_with_live_wal(&l.tmp.join("a"), &l.legacy, "/legacy");
     let before = snapshot(&l.legacy);
     l.paths.ensure_root().unwrap();
-    std::fs::set_permissions(l.paths.root(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Read-only for root too, who is refused with EPERM where another user
+    // gets EACCES.
+    let held = ReadOnlyDir::new(l.paths.root());
     let result = open(&l.paths, &l.legacy).map(|_| ());
-    std::fs::set_permissions(l.paths.root(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    held.restore();
     let error = result.expect_err("a read-only data root cannot be migrated into");
     // The lock cannot even be created: refused before any decision, as
     // the I/O error it is (not as a symlink the user should remove).
-    assert!(matches!(error, DataError::Io { .. }), "{error}");
+    let DataError::Io { source, .. } = &error else {
+        panic!("expected an I/O error, got {error}");
+    };
+    assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
     assert!(!error.to_string().contains("symlink"), "{error}");
-    assert!(error.to_string().contains("Permission denied"), "{error}");
     assert_eq!(snapshot(&l.legacy), before);
     assert!(snapshot(l.paths.root()).is_empty());
 }

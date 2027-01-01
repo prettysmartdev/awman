@@ -10,6 +10,8 @@ use crate::support;
 use awman::engine::error::{EngineError, MergeFailedDetail};
 use awman::engine::git::{CommitIdentity, MergeRefOutcome, WorktreeUpdate};
 use awman_test_support::capability::LocalGit;
+#[cfg(unix)]
+use awman_test_support::fixtures::ReadOnlyDir;
 use awman_test_support::fixtures::{Repo, RepoBuilder};
 use awman_test_support::process::{Exit, Output};
 use awman_test_support::TestSandbox;
@@ -1925,55 +1927,6 @@ fn a_branch_that_moves_during_a_merge_keeps_its_new_commit() {
     sandbox.finish();
 }
 
-/// Makes a directory read-only, also for root, until it is dropped.
-#[cfg(unix)]
-struct ReadOnly<'a> {
-    sandbox: &'a TestSandbox,
-    directory: PathBuf,
-}
-
-#[cfg(unix)]
-impl<'a> ReadOnly<'a> {
-    /// `None` for root where the file system has no immutable directories.
-    fn new(sandbox: &'a TestSandbox, directory: PathBuf) -> Option<Self> {
-        let this = Self { sandbox, directory };
-        this.set(0o555);
-        let probe = this.directory.join("probe");
-        if std::fs::write(&probe, "").is_ok() {
-            std::fs::remove_file(&probe).unwrap();
-            this.change("+i");
-            if std::fs::write(&probe, "").is_ok() {
-                std::fs::remove_file(&probe).unwrap();
-                return None;
-            }
-        }
-        Some(this)
-    }
-
-    fn set(&self, mode: u32) {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = std::fs::Permissions::from_mode(mode);
-        let _ = std::fs::set_permissions(&self.directory, permissions);
-    }
-
-    /// Only Linux has the program, and only root may use it.
-    fn change(&self, attribute: &str) {
-        self.sandbox
-            .command("sh")
-            .args(["-c", "chattr \"$1\" \"$2\" || true", "sh", attribute])
-            .arg(&self.directory)
-            .run();
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ReadOnly<'_> {
-    fn drop(&mut self) {
-        self.change("-i");
-        self.set(0o755);
-    }
-}
-
 /// The kinds of merges that change files, on a repository in which `side`
 /// changes `a`, `locked/x` and `z` and adds `new/dir/s`.
 #[cfg(unix)]
@@ -2022,11 +1975,8 @@ fn assert_unwritten_file_is_taken_back(sandbox: &TestSandbox, problem: &str) {
         let before = state(sandbox, repo.path());
         let locked = repo.path().join("locked");
         let (engine, _read_only) = match problem {
-            "read-only" => match ReadOnly::new(sandbox, locked) {
-                Some(guard) => (engine(sandbox), Some(guard)),
-                // The other problems have the same effect.
-                None => continue,
-            },
+            // Read-only for root too.
+            "read-only" => (engine(sandbox), Some(ReadOnlyDir::new(&locked))),
             // Git may not write more than 100 blocks to `z`.
             "disk full" => {
                 let case = "*\" read-tree -m -u \"*) trap '' XFSZ; ulimit -f 100;;";

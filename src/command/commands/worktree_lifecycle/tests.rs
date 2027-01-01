@@ -3,7 +3,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 
-use awman_test_support::fixtures::RepoBuilder;
+use awman_test_support::fixtures::{ReadOnlyDir, RepoBuilder};
 use awman_test_support::{TestCase, TestSandbox};
 
 use super::*;
@@ -172,12 +172,12 @@ fn a_discard_that_leaves_the_directory_is_an_error_and_keeps_the_record() {
     let repo = RepoBuilder::new(&s, "app").file("a", "a").init();
     let checkout = Checkout::new(&s, repo.path());
     let path = checkout.allocation.worktree_path.clone();
-    let parent = path.parent().unwrap();
-    set_mode(parent, 0o555);
+    // Nothing can be unlinked from the parent, by root either.
+    let held = ReadOnlyDir::new(path.parent().unwrap());
 
     let mut frontend = Discarding::default();
     let result = checkout.discard(&mut frontend);
-    set_mode(parent, 0o755);
+    held.restore();
 
     let Err(error) = result else {
         panic!("an incomplete teardown was reported as done");
