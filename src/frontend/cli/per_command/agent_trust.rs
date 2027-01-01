@@ -19,7 +19,7 @@ impl AgentTrustFrontend for CliFrontend {
     ) -> Result<TrustDecision, CommandError> {
         if self.non_interactive || self.is_json_mode() {
             return Err(crate::engine::error::EngineError::from(
-                crate::engine::agent::aw::Refusal::Untrusted,
+                crate::engine::agent::aw::Refusal::Untrusted(String::new()),
             )
             .into());
         }

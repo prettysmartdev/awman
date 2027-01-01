@@ -1,9 +1,12 @@
 use super::{
     admission::{Plan, Review, FORBIDDEN},
     home::Home,
-    Refusal,
+    layout, Refusal,
 };
-use crate::data::{aw_manifest::Selector, session::Session};
+use crate::data::{
+    aw_manifest::{Inventory, Selector},
+    session::Session,
+};
 use crate::engine::{
     container::options::{ContainerOption, EnvLiteral, OverlayPermission, OverlaySpec},
     error::EngineError,
@@ -15,7 +18,7 @@ use std::{path::Path, sync::Arc};
 #[derive(Clone)]
 pub struct Verification {
     plan: Arc<Plan>,
-    hash: String,
+    approved: Inventory,
     /// The reviewed files a process hook reads, each mounted read-only.
     configs: Vec<OverlaySpec>,
 }
@@ -32,34 +35,34 @@ impl Verification {
             && (self.configs.contains(a) || self.configs.contains(b))
     }
     pub fn verify(&self) -> Result<(), EngineError> {
-        if self.plan.snapshot().is_ok_and(|s| s.hash == self.hash) {
-            Ok(())
-        } else {
-            Err(Refusal::Changed.into())
-        }
+        self.plan.unchanged(&self.approved)
+    }
+}
+
+impl Plan {
+    /// Read every input again and name the one that is no longer as approved.
+    fn unchanged(&self, approved: &Inventory) -> Result<(), EngineError> {
+        let changed = match self.snapshot() {
+            Ok(now) => approved
+                .changed(&now.inventory)
+                .map(|path| format!("{path:?}")),
+            Err(Refusal::Unsafe(path, _) | Refusal::NotFound(path, _)) => Some(path),
+            Err(_) => Some("\"aw.toml\"".into()),
+        };
+        changed.map_or(Ok(()), |path| Err(Refusal::Changed(path).into()))
     }
 }
 
 impl super::AdmittedAwManifest {
     pub(crate) fn revalidate(&self) -> Result<(), EngineError> {
-        let review = &self.0;
-        if review
-            .plan
-            .snapshot()
-            .is_ok_and(|s| s.hash == review.snapshot.hash)
-        {
-            Ok(())
-        } else {
-            Err(Refusal::Changed.into())
-        }
+        self.0.plan.unchanged(&self.0.snapshot.inventory)
     }
     pub(crate) fn flags(&self, flags: &[String]) -> Result<Vec<String>, EngineError> {
+        let differ = || layout(&self.0.snapshot.path, "the agent flags");
         if self.0.plan.flags != flags {
-            return Err(Refusal::Changed.into());
+            return Err(differ().into());
         }
-        Ok(Selector::parse(flags, None)
-            .map_err(|_| Refusal::Changed)?
-            .1)
+        Ok(Selector::parse(flags, None).map_err(|_| differ())?.1)
     }
 
     pub(crate) fn deliver(
@@ -69,13 +72,15 @@ impl super::AdmittedAwManifest {
         options: &mut Vec<ContainerOption>,
     ) -> Result<(), EngineError> {
         let Review { plan, snapshot } = &self.0;
-        if Home::resolve(session.env()).ok().as_ref() != Some(&plan.home)
-            || self.0.pending().is_some()
-        {
-            return Err(Refusal::Changed.into());
+        let differs = |what: &str| EngineError::from(layout(&snapshot.path, what));
+        if self.0.pending().is_some() {
+            return Err(self.0.untrusted().into());
+        }
+        if Home::resolve(session.env()).ok().as_ref() != Some(&plan.home) {
+            return Err(differs("your aw home"));
         }
         if home != plan.guest_home && self.uses_home() {
-            return Err(Refusal::HomeChanged(home.to_owned()).into());
+            return Err(differs(&format!("the image's home directory {home:?}")));
         }
         let mut actual = plan.clone();
         // Read back the staged files as delivered. Applying exclusions a
@@ -89,7 +94,7 @@ impl super::AdmittedAwManifest {
             }
         });
         if cwd != Some(&plan.cwd) {
-            return Err(Refusal::Changed.into());
+            return Err(differs("the working directory"));
         }
         let mut mounts: Vec<(&Path, &Path)> = Vec::new();
         for opt in options.iter() {
@@ -114,7 +119,7 @@ impl super::AdmittedAwManifest {
                 | ContainerOption::EnvLiteral(EnvLiteral { key, .. })
                     if FORBIDDEN.contains(&key.as_str()) || key == "AW_MANIFEST" =>
                 {
-                    return Err(Refusal::Changed.into())
+                    return Err(differs(&format!("the environment variable {key}")))
                 }
                 _ => {}
             }
@@ -123,10 +128,11 @@ impl super::AdmittedAwManifest {
             if home.starts_with(guest)
                 || (plan.home.config != ".aw" && guest.starts_with(home.join(".aw")))
             {
-                return Err(Refusal::Changed.into());
+                return Err(differs(&format!("the mount {guest:?}")));
             }
         }
         for input in &snapshot.inputs {
+            let differs = || differs(&format!("the mount of {input:?}"));
             let (map, _) = plan.mapping(input)?;
             let mut matches = mounts
                 .iter()
@@ -134,21 +140,21 @@ impl super::AdmittedAwManifest {
                 .collect::<Vec<_>>();
             matches.sort_by_key(|(p, _)| p.components().count());
             let Some((guest, host)) = matches.pop() else {
-                return Err(Refusal::Changed.into());
+                return Err(differs());
             };
             if **guest != map.guest
                 || matches.last().is_some_and(|(g, _)| g == guest)
                 || mounts.iter().any(|(target, _)| target.starts_with(input))
             {
-                return Err(Refusal::Changed.into());
+                return Err(differs());
             }
             if map.settings {
                 if **host == map.host {
-                    return Err(Refusal::Changed.into());
+                    return Err(differs());
                 }
                 actual.maps.iter_mut().find(|m| m.settings).unwrap().host = host.to_path_buf();
             } else if **host != map.host {
-                return Err(Refusal::Changed.into());
+                return Err(differs());
             }
         }
         // aw checks these files only for a manifest with a trust record of its
@@ -164,7 +170,7 @@ impl super::AdmittedAwManifest {
         }
         let guard = Verification {
             plan: Arc::new(actual),
-            hash: snapshot.hash.clone(),
+            approved: snapshot.inventory.clone(),
             configs: configs.clone(),
         };
         guard.verify()?;
@@ -182,6 +188,6 @@ impl super::AdmittedAwManifest {
 
 impl PartialEq for Verification {
     fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash && Arc::ptr_eq(&self.plan, &other.plan)
+        self.approved == other.approved && Arc::ptr_eq(&self.plan, &other.plan)
     }
 }

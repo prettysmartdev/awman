@@ -6,6 +6,7 @@ use serde::Serialize;
 use crate::command::commands::agent_trust::ensure_agent_trusted;
 use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::Command;
+use crate::command::dispatch::catalogue::SessionWorktreeTarget;
 use crate::command::dispatch::{BuildContext, BuiltCommand, Engines};
 use crate::command::error::CommandError;
 use crate::command::headless::HeadlessDefaults;
@@ -36,6 +37,10 @@ pub struct ReadyCommandFlags {
     pub prepare_only: bool,
     /// `--agent`; `None` readies the configured agent.
     pub agent: Option<String>,
+    /// A launch's selectors, for the aw manifest check only.
+    pub agent_flags: Option<Vec<String>>,
+    pub overlay: Vec<String>,
+    pub session_worktree: Option<SessionWorktreeTarget>,
 }
 
 impl ReadyCommandFlags {
@@ -270,12 +275,16 @@ impl ReadyCommand {
                 project.setup_source == crate::data::project::SetupSource::Project
             })
         {
-            if command.flags.no_cache || command.flags.allow_docker || command.flags.json {
+            let selects = command.flags.agent_flags.is_some()
+                || command.flags.session_worktree.is_some()
+                || !command.flags.overlay.is_empty();
+            if command.flags.no_cache || command.flags.allow_docker || command.flags.json || selects
+            {
                 return Err(CommandError::InvalidFlagValue {
                     command: vec!["ready".into()],
                     flag: "refresh".into(),
                     reason:
-                        "in a project, --refresh does not support --no-cache, docker() or --json"
+                        "in a project, --refresh does not support --no-cache, docker(), --json or an aw launch's selectors"
                             .into(),
                 });
             }
@@ -349,15 +358,32 @@ impl ReadyCommand {
             crate::command::commands::launch_policy::LaunchPolicy::parse_overlay_flags(
                 ctx.flags.strs("overlay"),
             )?;
-        if ready_overlays
+        let agent = ctx.flags.string("agent");
+        let agent_flags =
+            crate::command::dispatch::parse_agent_flags(ctx.flags.strs("agent-flag"), &ctx.path())?;
+        let session_worktree = SessionWorktreeTarget::from_context(ctx);
+        let selector = ready_overlays
             .iter()
-            .any(|overlay| !matches!(overlay, crate::data::config::overlays::TypedOverlay::Docker))
-        {
-            return Err(CommandError::InvalidFlagValue {
-                command: vec!["ready".into()],
-                flag: "overlay".into(),
-                reason: "ready accepts only docker() as an overlay".into(),
-            });
+            .any(|o| !matches!(o, crate::data::config::overlays::TypedOverlay::Docker))
+            .then_some("overlay")
+            .or(agent_flags.as_ref().map(|_| "agent-flag"))
+            .or(session_worktree.as_ref().map(SessionWorktreeTarget::flag));
+        if let Some(flag) = selector {
+            let checks_manifest = !ctx.flags.bool("prepare-only")
+                && LaunchPolicy::for_session(&ctx.session)
+                    .resolve_agent(&agent)?
+                    .as_str()
+                    == "aw";
+            if !checks_manifest {
+                return Err(CommandError::InvalidFlagValue {
+                    command: vec!["ready".into()],
+                    flag: flag.into(),
+                    reason: "it selects what the aw manifest check reviews, so it needs --agent \
+                             aw without --prepare-only. Other agents accept only docker() as an \
+                             overlay"
+                        .into(),
+                });
+            }
         }
         let flags = ReadyCommandFlags {
             refresh: ctx.flags.bool("refresh"),
@@ -370,7 +396,10 @@ impl ReadyCommand {
             )?,
             json: ctx.flags.bool("json"),
             prepare_only: ctx.flags.bool("prepare-only"),
-            agent: ctx.flags.string("agent"),
+            agent,
+            agent_flags,
+            overlay: ctx.flags.strs("overlay").to_vec(),
+            session_worktree,
         };
         flags.check_conflicts()?;
         if flags.refresh && Self::headless_for(ctx.caller.frontend()).is_some() {
@@ -458,18 +487,18 @@ impl Command for ReadyCommand {
 
         if !self.flags.prepare_only && agent.as_str() == "aw" {
             use crate::command::commands::aw_manifest_trust;
-            let mut run = aw_manifest_trust::base(&self.engines, &session, &agent)?;
-            run.non_interactive = self.flags.non_interactive
-                || self.flags.json
-                || self.headless.is_some()
-                || !self.local_user;
-            if let Err(error) = aw_manifest_trust::check(
-                &self.engines.agent_engine,
+            let can_ask = self.local_user
+                && self.headless.is_none()
+                && !self.flags.non_interactive
+                && !self.flags.json;
+            if let Err(error) = Box::pin(aw_manifest_trust::ready(
+                &self.engines,
                 &session,
                 &agent,
-                &mut run,
+                &self.flags,
+                can_ask,
                 frontend.as_mut(),
-            )
+            ))
             .await
             {
                 if matches!(

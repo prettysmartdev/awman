@@ -79,6 +79,9 @@ pub(crate) fn seed(engine: &AgentEngine, session: &Session, run: &mut AgentRunOp
 }
 
 const MINIMAL: &str = include_str!("../../fixtures/aw/manifests/init-minimal/aw.toml");
+/// A complete lock for [`MINIMAL`].
+const LOCK: &str = "version = 1\n[[component]]\nhook = 'anthropic'\nsource = 'x'\nsha256 = \
+                    'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n";
 
 /// Inspecting aw's inputs needs no-follow file access, which awman has only
 /// on Unix. Elsewhere aw is refused before anything is reviewed or launched.
@@ -132,7 +135,12 @@ fn delivery_passes_reviewed_path_across_replacements() {
     let resolve = |r: &AgentRunOptions| {
         e.resolve_agent_options(&session, &agent(), r, &AgentCredentials::default())
     };
-    assert_eq!(resolve(&run).unwrap_err().code(), "aw_manifest_changed");
+    let changed = resolve(&run).unwrap_err();
+    assert_eq!(changed.code(), "aw_manifest_changed");
+    assert!(
+        changed.to_string().contains("\"/workspace/other.toml\""),
+        "{changed}"
+    );
     fs::write(&path, MINIMAL).unwrap();
     run.env_passthrough = Some(vec!["AW_MANIFEST".into()]);
     let opts = resolve(&run).unwrap();
@@ -211,15 +219,12 @@ fn sibling_lock_and_process_config_presence_are_bound() {
                 Some(bytes) => fs::write(path, bytes).unwrap(),
                 None => fs::remove_file(path).unwrap(),
             }
-            assert_eq!(
-                opts.aw_verification.unwrap().verify().unwrap_err().code(),
-                "aw_manifest_changed"
-            );
-            assert!(e
-                .inspect_aw(&session, &agent(), &run)
-                .unwrap()
-                .pending()
-                .is_some());
+            let changed = opts.aw_verification.unwrap().verify().unwrap_err();
+            assert_eq!(changed.code(), "aw_manifest_changed");
+            assert!(changed.to_string().contains(input), "{changed}");
+            // Without the file again, the inputs are those approved before.
+            let inspection = e.inspect_aw(&session, &agent(), &run).unwrap();
+            assert_eq!(inspection.pending().is_some(), change.is_some());
             approve(&e, &session, &mut run);
         }
     }
@@ -271,8 +276,16 @@ fn actual_pr_worktree_and_cancellation_never_fall_back() {
     let err = review(inspection, &session, &mut run, &mut frontend).unwrap_err();
     assert_eq!((err.code(), err.exit_code()), ("aw_manifest_declined", 1));
     assert!(frontend.1.contains("# pr") && !frontend.1.contains("# main"));
+    assert!(frontend.1.contains("the first run writes one"));
     assert!(run.aw_manifest.is_none());
     approve(&e, &session, &mut run);
+    // The checkout and its worktree share a key and keep both approvals.
+    approve(&e, &invoker, &mut run);
+    for approved in [&session, &invoker] {
+        let inspection = e.inspect_aw(approved, &agent(), &run).unwrap();
+        assert!(inspection.pending().is_none());
+    }
+    fs::write(repo.path().join("aw.toml"), "# neither").unwrap();
     assert!(e
         .inspect_aw(&invoker, &agent(), &run)
         .unwrap()
@@ -300,13 +313,31 @@ fn host_setup_secrets_and_relocation() {
     run.env_passthrough = Some(vec!["MCP_TOKEN".into()]);
     let warnings = inspection.warnings(&session, &run).join("\n");
     assert!(
-        warnings.contains("selected variable is unset") && warnings.contains("no overlay names it")
+        warnings.contains("aw hook \"mcp\" needs MCP_TOKEN, which is not set on this host.")
+            && warnings.contains(
+                "aw hook \"anthropic\" needs ANTHROPIC_API_KEY, which this launch does not \
+                 pass. Add --overlay \"env(ANTHROPIC_API_KEY)\"."
+            ),
+        "{warnings}"
     );
+    // An empty ~/.aw wins, and only then the message says so.
     fs::create_dir(s.home().join(".aw")).unwrap();
-    assert_eq!(
-        e.inspect_aw(&session, &agent(), &run).err().unwrap().code(),
-        "aw_setup_missing"
-    );
+    let missing = |text: &str| {
+        let error = e.inspect_aw(&session, &agent(), &run).err().unwrap();
+        assert_eq!(error.code(), "aw_setup_missing");
+        let error = error.to_string();
+        assert!(
+            error.contains("aw.toml in the working directory")
+                && error.contains("aw is needed on this host only for that"),
+            "{error}"
+        );
+        error.contains(text)
+    };
+    assert!(missing("takes precedence over ~/.config/aw"));
+    let moved = s.home().join("moved");
+    fs::rename(s.home().join(".config/aw"), &moved).unwrap();
+    assert!(!missing("takes precedence"));
+    fs::rename(&moved, s.home().join(".config/aw")).unwrap();
     fs::create_dir(s.home().join(".aw/manifests")).unwrap();
     fs::write(
         s.home().join(".aw/manifests/default.toml"),
@@ -460,7 +491,7 @@ fn trust_store_isolation_and_newer_records_are_preserved() {
     )
     .unwrap();
     assert!(!AwManifestTrustStore::is_trusted(&root, &key, &sum));
-    AwManifestTrustStore::approve(&root, &key, &sum).unwrap();
+    AwManifestTrustStore::approve(&root, &key, &sum, "").unwrap();
     assert!(AwManifestTrustStore::is_trusted(&root, &key, &sum));
     assert!(!old.is_trusted(&key, &sum));
     let path = AwManifestTrustStore::path_for(&root);
@@ -481,12 +512,12 @@ fn trust_store_isolation_and_newer_records_are_preserved() {
     }
     for bytes in [
         b"corrupt".as_slice(),
-        br#"{"version":2,"entries":[]}"#,
+        br#"{"version":3,"entries":[]}"#,
         &vec![0; 1024 * 1024 + 1],
     ] {
         fs::write(&path, bytes).unwrap();
         assert!(!AwManifestTrustStore::is_trusted(&root, &key, &sum));
-        assert!(AwManifestTrustStore::approve(&root, &key, &sum).is_err());
+        assert!(AwManifestTrustStore::approve(&root, &key, &sum, "").is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
     s.finish();
@@ -603,12 +634,12 @@ fn overlay_masks_workspace_and_fifo_process_file_is_never_opened() {
     let body = approve(&e, &session, &mut run);
     assert!(body.contains("# actual") && !body.contains("# decoy"));
     run.directory_overlays.clear();
-    assert_eq!(
-        e.resolve_agent_options(&session, &agent(), &run, &Default::default())
-            .unwrap_err()
-            .code(),
-        "aw_manifest_changed"
-    );
+    // No file changed: the launch is not the one that was reviewed.
+    let error = e
+        .resolve_agent_options(&session, &agent(), &run, &Default::default())
+        .unwrap_err();
+    assert_eq!(error.code(), "aw_manifest_uninspectable");
+    assert!(error.to_string().contains("reviewed for another launch"));
     fs::write(
         s.work().join("aw.toml"),
         include_str!("../../fixtures/aw/manifests/process-config/aw.toml"),
@@ -653,9 +684,11 @@ fn only_delivered_selectors_and_secret_names_count() {
     let named = e.inspect_aw(&session, &agent(), &run).unwrap();
     assert!(named.body().contains("/root/.aw/manifests/work.toml"));
     assert!(!named.body().contains("synthetic-never-show"));
+    fs::write(root.join("work.lock"), LOCK).unwrap();
+    let named = e.inspect_aw(&session, &agent(), &run).unwrap();
     let warnings = named.warnings(&session, &run);
-    assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("no overlay") && !warnings[0].contains("synthetic-never-show"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("--overlay") && !warnings[0].contains("synthetic-never-show"));
     run.env_passthrough
         .as_mut()
         .unwrap()
@@ -744,7 +777,14 @@ fn settings_and_state_follow_the_image_home() {
         .any(|m| m.container_path == std::path::Path::new("/srv/agent/.config/aw")));
     drop(opts);
     *runtime.home.lock().unwrap() = "/home/other".into();
-    assert_eq!(resolve(&run).unwrap_err().code(), "aw_manifest_changed");
+    let error = resolve(&run).unwrap_err();
+    assert_eq!(error.code(), "aw_manifest_uninspectable");
+    assert!(
+        error
+            .to_string()
+            .contains("the image's home directory \"/home/other\" differs"),
+        "{error}"
+    );
     approve(&e, &session, &mut run);
     assert_eq!(
         selected(&resolve(&run).unwrap()),
@@ -914,13 +954,13 @@ fn option_values_are_never_read_as_subcommands() {
 }
 
 /// A read-only launch keeps the user's settings copy writable, names its XDG
-/// defaults without tripping the relocation refusal, and says beforehand that
-/// aw cannot write a missing lock.
+/// defaults without tripping the relocation refusal. Every launch says when
+/// the lock is incomplete, and this one that aw cannot write it.
 #[cfg(unix)]
 #[test]
-fn read_only_workspace_launches_and_warns_about_a_missing_lock() {
+fn launches_warn_about_an_incomplete_lock_also_in_a_read_only_workspace() {
     let s = crate::support::sandbox(
-        "command::aw_manifest::read_only_workspace_launches_and_warns_about_a_missing_lock",
+        "command::aw_manifest::launches_warn_about_an_incomplete_lock_also_in_a_read_only_workspace",
     );
     let session = super::settings_profiles::session(&s);
     let e = engine(&s).with_read_only_workspace(true);
@@ -937,8 +977,12 @@ fn read_only_workspace_launches_and_warns_about_a_missing_lock() {
             .warnings(&session, &run)
             .join("\n")
     };
-    assert!(warnings(&e).contains("aw update"), "{}", warnings(&e));
-    assert!(!warnings(&engine(&s)).contains("aw update"));
+    let real = format!("aw update -m {:?}", s.work().join("aw.toml"));
+    for (engine, read_only) in [(&e, true), (&engine(&s), false)] {
+        let text = warnings(engine);
+        assert!(text.contains(&real), "{text}");
+        assert_eq!(text.contains("read-only workspace"), read_only, "{text}");
+    }
     let opts = e
         .resolve_agent_options(&session, &agent(), &run, &Default::default())
         .unwrap();
@@ -958,6 +1002,8 @@ fn read_only_workspace_launches_and_warns_about_a_missing_lock() {
     )
     .unwrap();
     assert!(warnings(&e).contains("aw update"), "an incomplete lock");
+    fs::write(s.work().join("aw.lock"), LOCK).unwrap();
+    assert!(!warnings(&e).contains("aw update"), "a complete lock");
     s.finish();
 }
 
@@ -1131,5 +1177,365 @@ fn approval_stores_cannot_be_mounted_into_an_agent() {
     }
     assert!(mount(&home).is_err());
     assert_eq!(mount(&home.join("library")), Ok(()));
+    s.finish();
+}
+
+/// The first review is the whole manifest; the next one of the same manifest
+/// is what changed, and a text that is not stored only makes it whole again.
+#[cfg(unix)]
+#[test]
+fn a_later_review_shows_what_changed_since_the_approval() {
+    let s = crate::support::sandbox(
+        "command::aw_manifest::a_later_review_shows_what_changed_since_the_approval",
+    );
+    let e = engine(&s);
+    let session = super::settings_profiles::session(&s);
+    let path = s.work().join("aw.toml");
+    let mut run = AgentRunOptions::default();
+    fs::write(&path, MINIMAL).unwrap();
+    let first = approve(&e, &session, &mut run);
+    assert!(
+        first.contains("\n  [[hook]]\n") && first.contains("reads ANTHROPIC_API_KEY"),
+        "{first}"
+    );
+    let permissions = first.find("may use { http").unwrap();
+    assert!(permissions < first.find("[[hook]]").unwrap());
+    assert!(first.find("[[hook]]").unwrap() < first.find("all inputs ").unwrap());
+
+    fs::write(&path, format!("{MINIMAL}# a note \u{9b}2J\n")).unwrap();
+    fs::write(s.work().join("aw.lock"), LOCK).unwrap();
+    let next = approve(&e, &session, &mut run);
+    for line in [
+        "Changed since your last approval",
+        "\n+   # a note \\u{9b}2J\n",
+        "\n-   lock \"/workspace/aw.lock\" absent\n",
+        &format!(
+            "\n+   lock \"/workspace/aw.lock\" {}\n",
+            digest(LOCK.as_bytes())
+        ),
+    ] {
+        assert!(next.contains(line), "{line:?} in\n{next}");
+    }
+    assert!(
+        !next.contains("[[hook]]") && !next.contains('\u{9b}'),
+        "{next}"
+    );
+    // What was approved before stays approved.
+    fs::write(&path, MINIMAL).unwrap();
+    fs::remove_file(s.work().join("aw.lock")).unwrap();
+    let inspection = e.inspect_aw(&session, &agent(), &run).unwrap();
+    assert!(inspection.pending().is_none());
+    s.finish();
+}
+
+/// A version 1 store keeps exactly its approvals, a key keeps its newest eight
+/// digests, and a text that does not fit is left out, never an approval.
+#[test]
+fn the_approval_store_migrates_and_stays_within_its_bounds() {
+    let s = crate::support::sandbox(
+        "command::aw_manifest::the_approval_store_migrates_and_stays_within_its_bounds",
+    );
+    let root = s.awman_home();
+    fs::create_dir_all(&root).unwrap();
+    let path = AwManifestTrustStore::path_for(&root);
+    let key = |manifest: &str| TrustKey::AwManifest {
+        workspace: s.work(),
+        manifest: manifest.into(),
+    };
+    let (a, b) = (key("a.toml"), key("b.toml"));
+    let sum = |n: u32| digest(&n.to_le_bytes());
+    let trusted = |key, n| AwManifestTrustStore::is_trusted(&root, key, &sum(n));
+    let write = |text: String| {
+        fs::write(&path, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    };
+    let entry = |fields: String| {
+        format!(
+            r#"{{"workspace":{:?},"manifest":"a.toml",{fields},"approved_at":"2026-01-01T00:00:00Z"}}"#,
+            s.work()
+        )
+    };
+    let one = entry(format!(r#""sha256":"{}""#, sum(1)));
+    let several = entry(format!(r#""approved":["{}"]"#, sum(1)));
+    // Only the fields of the file's own version count.
+    for (version, entry) in [(2, &one), (1, &several), (0, &one), (3, &several)] {
+        write(format!(r#"{{"version":{version},"entries":[{entry}]}}"#));
+        assert!(!trusted(&a, 1), "version {version}");
+    }
+    let v1 = format!(r#"{{"version":1,"entries":[{one}]}}"#);
+    write(v1.clone());
+    assert!(trusted(&a, 1) && !trusted(&a, 2) && !trusted(&b, 1));
+    assert_eq!(AwManifestTrustStore::reviewed(&root, &a), None);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        v1,
+        "reading never writes"
+    );
+
+    AwManifestTrustStore::approve(&root, &b, &sum(2), "b review").unwrap();
+    assert!(trusted(&a, 1) && trusted(&b, 2) && !trusted(&a, 2) && !trusted(&b, 1));
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("\"version\": 2") && !text.contains("sha256"),
+        "{text}"
+    );
+
+    for n in 2..=9 {
+        AwManifestTrustStore::approve(&root, &a, &sum(n), &format!("review {n}")).unwrap();
+    }
+    assert!(!trusted(&a, 1) && (2..=9).all(|n| trusted(&a, n)));
+    assert_eq!(
+        AwManifestTrustStore::reviewed(&root, &a).as_deref(),
+        Some("review 9")
+    );
+    assert!(!fs::read_to_string(&path).unwrap().contains("review 8"));
+
+    AwManifestTrustStore::approve(&root, &a, &sum(10), &"x".repeat(1024 * 1024)).unwrap();
+    assert!(trusted(&a, 10) && trusted(&b, 2));
+    assert_eq!(AwManifestTrustStore::reviewed(&root, &a), None);
+    assert!(AwManifestTrustStore::reviewed(&root, &b).is_some());
+    s.finish();
+}
+
+/// Each reason awman cannot inspect an input has its own text.
+#[cfg(unix)]
+#[test]
+fn uninspectable_inputs_say_why() {
+    use awman::data::config::overlays::DirectorySpec;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let s = crate::support::sandbox("command::aw_manifest::uninspectable_inputs_say_why");
+    let e = engine(&s);
+    let session = super::settings_profiles::session(&s);
+    let root = s.work();
+    let (manifest, lock) = (root.join("aw.toml"), root.join("aw.lock"));
+    let text = |run: &AgentRunOptions| {
+        let error = e.inspect_aw(&session, &agent(), run).err().unwrap();
+        assert_eq!(error.code(), "aw_manifest_uninspectable", "{error}");
+        error.to_string()
+    };
+    let run = AgentRunOptions::default();
+    for (name, json) in [
+        ("one", "{\"name\":\"kit\"}"),
+        ("two", "{\"name\":\"kit\"}"),
+        ("bad", "{"),
+    ] {
+        fs::create_dir(root.join(name)).unwrap();
+        fs::write(root.join(name).join("plugin.json"), json).unwrap();
+    }
+    let many = "[[hook]]\nname='x'\n".repeat(65);
+    let large = format!("#{}", "x".repeat(256 * 1024));
+    for (body, lock_body, input, cause) in [
+        (
+            "key = hidden-value",
+            "",
+            "aw.toml",
+            "a TOML error at line 1, column 7.",
+        ),
+        (
+            "",
+            "\nversion = hidden-value",
+            "aw.lock",
+            "a TOML error at line 2, column 11.",
+        ),
+        (&many, "", "aw.toml", "more than 64 hooks or 32 plugins"),
+        (&large, "", "aw.toml", "is 262145 bytes"),
+        (
+            "[[plugin]]\npath='bad'",
+            "",
+            "bad",
+            "no plugin.json that is JSON with a name",
+        ),
+        (
+            "[[plugin]]\npath='one'\n[[plugin]]\npath='two'",
+            "",
+            "two",
+            "plugin name \"kit\", which another plugin has too",
+        ),
+    ] {
+        fs::write(&manifest, body).unwrap();
+        fs::write(&lock, lock_body).unwrap();
+        let error = text(&run);
+        assert!(
+            error.contains(&format!("\"/workspace/{input}\"")),
+            "{error}"
+        );
+        assert!(error.contains(cause), "{error}");
+        assert!(
+            !error.contains("hidden-value") && !error.contains("link"),
+            "{error}"
+        );
+    }
+    fs::remove_file(&lock).unwrap();
+    fs::remove_file(&manifest).unwrap();
+    symlink(root.join("other"), &manifest).unwrap();
+    assert!(text(&run).contains("symlink"));
+    fs::remove_file(&manifest).unwrap();
+    symlink(root.join("one"), root.join("linked")).unwrap();
+    fs::write(&manifest, "[[plugin]]\npath='linked'").unwrap();
+    assert!(text(&run).contains("is reached through a link"));
+    let flags = AgentRunOptions {
+        agent_flags: Some(vec!["--manifest=/opt/custom.toml".into()]),
+        ..Default::default()
+    };
+    assert!(text(&flags).contains("is outside this launch's mounts"));
+    let mount = AgentRunOptions {
+        directory_overlays: vec![DirectorySpec {
+            host: root.join("one").to_string_lossy().into_owned(),
+            container: "~/.cache/aw".into(),
+            permission: OverlayPermission::ReadOnly,
+        }],
+        ..Default::default()
+    };
+    assert!(text(&mount).contains("is a mount over the container's aw home, state or cache"));
+    fs::remove_file(&manifest).unwrap();
+    let home = s.home().join(".aw/manifests");
+    fs::create_dir_all(&home).unwrap();
+    let default = home.join("default.toml");
+    fs::write(&default, MINIMAL).unwrap();
+    fs::set_permissions(&default, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(text(&run).contains("must belong to you and not be writable by everyone"));
+    s.finish();
+}
+
+/// A refusal names what was selected, by whom, and what to run.
+#[cfg(unix)]
+#[test]
+fn refusals_name_the_manifest_its_selector_and_the_remedy() {
+    let s = crate::support::sandbox(
+        "command::aw_manifest::refusals_name_the_manifest_its_selector_and_the_remedy",
+    );
+    let e = engine(&s);
+    let session = super::settings_profiles::session(&s);
+    let error = |run: &AgentRunOptions| {
+        let error = e.inspect_aw(&session, &agent(), run).err().unwrap();
+        error.to_string()
+    };
+    let mut run = AgentRunOptions {
+        agent_flags: Some(vec!["-m".into(), "none.toml".into()]),
+        ..Default::default()
+    };
+    for (layer, by) in [
+        (None, "--agent-flag"),
+        (
+            Some(awman::data::config::effective::Layer::Repo),
+            "agents.flags.aw (repo)",
+        ),
+    ] {
+        run.agent_flags_origin = layer;
+        assert_eq!(
+            error(&run),
+            format!(
+                "aw manifest \"/workspace/none.toml\", selected by {by}, does not exist. It is a \
+                 path in the container: select an existing mounted path or a named manifest."
+            )
+        );
+    }
+    run.agent_flags = Some(vec!["-xv".into()]);
+    assert!(error(&run).contains("\"-xv\""), "{}", error(&run));
+    run.agent_flags = Some(vec!["update".into()]);
+    let word = error(&run);
+    assert!(word.contains("\"update\" is not an option"), "{word}");
+
+    let path = s.work().join("other.toml");
+    fs::write(
+        &path,
+        include_str!("../../fixtures/aw/manifests/local-component/aw.toml"),
+    )
+    .unwrap();
+    run.agent_flags = Some(vec!["-m".into(), "other.toml".into()]);
+    assert!(error(&run).contains(&format!("aw update -m {path:?}")));
+
+    fs::write(&path, MINIMAL).unwrap();
+    run.non_interactive = true;
+    let inspection = e.inspect_aw(&session, &agent(), &run).unwrap();
+    let mut nobody = Reviewer(TrustDecision::Approve, String::new());
+    let refused = review(inspection, &session, &mut run, &mut nobody).unwrap_err();
+    assert_eq!(refused.code(), "aw_manifest_untrusted");
+    assert_eq!(
+        refused.to_string(),
+        "aw manifest \"/workspace/other.toml\" is not approved. Run awman ready --agent aw with \
+         the same agent flags, overlays and worktree in an interactive terminal to review it."
+    );
+    assert!(
+        nobody.1.contains("needs ANTHROPIC_API_KEY"),
+        "warnings are shown unattended too: {}",
+        nobody.1
+    );
+    s.finish();
+}
+
+/// All of a repository's agent flags are approved with the manifest, and a
+/// host manifest needs approval for any but fork mode and directories.
+#[cfg(unix)]
+#[test]
+fn repository_agent_flags_are_part_of_the_approval() {
+    let s = crate::support::sandbox(
+        "command::aw_manifest::repository_agent_flags_are_part_of_the_approval",
+    );
+    let e = engine(&s);
+    let session = super::settings_profiles::session(&s);
+    let home = s.home().join(".aw/manifests");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("default.toml"), MINIMAL).unwrap();
+    let run = |flags: &[&str]| AgentRunOptions {
+        agent_flags: Some(flags.iter().map(|f| f.to_string()).collect()),
+        agent_flags_origin: Some(awman::data::config::effective::Layer::Repo),
+        ..Default::default()
+    };
+    let pending = |run: &AgentRunOptions| {
+        let inspection = e.inspect_aw(&session, &agent(), run).unwrap();
+        inspection.pending().is_some()
+    };
+    assert!(!pending(&run(&["--fork", "--add-dir", "docs"])));
+    assert!(pending(&run(&["--note", "a"])));
+    fs::write(s.work().join("aw.toml"), MINIMAL).unwrap();
+    let mut approved = run(&["--note", "a"]);
+    let text = approve(&e, &session, &mut approved);
+    assert!(
+        text.contains(r#"configured: repo agents.flags.aw ["--note", "a"]"#),
+        "{text}"
+    );
+    assert!(!pending(&approved));
+    for other in [&["--note", "b"][..], &["--note", "a", "--fork"], &[]] {
+        assert!(pending(&run(other)), "{other:?}");
+    }
+    s.finish();
+}
+
+/// One line for a host selector this launch does not use, and none for an aw
+/// home awman reads anyway.
+#[cfg(unix)]
+#[test]
+fn host_selectors_that_are_not_passed_are_mentioned_once() {
+    let mut s = crate::support::sandbox(
+        "command::aw_manifest::host_selectors_that_are_not_passed_are_mentioned_once",
+    );
+    let home = s.home().join(".aw");
+    s.env_mut().set("AW_HOME", &home);
+    s.env_mut().set("AW_MANIFEST", "never-show");
+    s.env_mut().set("AW_FORK", "true");
+    let e = engine(&s);
+    let session = super::settings_profiles::session(&s);
+    fs::write(s.work().join("aw.toml"), "[aw]\nmanifest=1").unwrap();
+    fs::write(s.work().join("aw.lock"), "version=1").unwrap();
+    let warnings = |run: &AgentRunOptions| {
+        let inspection = e.inspect_aw(&session, &agent(), run).unwrap();
+        inspection.warnings(&session, run)
+    };
+    let mut run = AgentRunOptions::default();
+    assert_eq!(
+        warnings(&run),
+        ["AW_MANIFEST", "AW_FORK"].map(|name| format!(
+            "{name} is set on this host, but this launch does not use it. Add --overlay \
+             \"env({name})\" to pass it."
+        ))
+    );
+    run.agent_flags = Some(vec!["-m".into(), "aw.toml".into()]);
+    run.env_passthrough = Some(vec!["AW_FORK".into()]);
+    assert_eq!(warnings(&run), [""; 0]);
     s.finish();
 }

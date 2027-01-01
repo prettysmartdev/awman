@@ -27,7 +27,7 @@ impl AgentTrustFrontend for InstanceCommandFrontend {
     ) -> Result<TrustDecision, CommandError> {
         if self.preset_answers().is_some() {
             return Err(crate::engine::error::EngineError::from(
-                crate::engine::agent::aw::Refusal::Untrusted,
+                crate::engine::agent::aw::Refusal::Untrusted(String::new()),
             )
             .into());
         }

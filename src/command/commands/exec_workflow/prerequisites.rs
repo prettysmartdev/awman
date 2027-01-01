@@ -520,6 +520,7 @@ impl ExecWorkflowCommand {
                 None => vec![None],
             };
             let mut reviewed = Vec::new();
+            let mut warned = std::collections::BTreeSet::new();
             for step in steps {
                 let access = step.map_or_else(
                     || admission.access().agent(),
@@ -559,12 +560,13 @@ impl ExecWorkflowCommand {
                         .clone()
                         .with_workspace_exclusion_session(self.session.clone()),
                 );
-                crate::command::commands::aw_manifest_trust::check(
+                crate::command::commands::aw_manifest_trust::check_once(
                     &engine,
                     &session,
                     agent,
                     &mut options,
                     frontend,
+                    &mut warned,
                 )
                 .await?;
                 reviewed.extend(options.aw_manifest);

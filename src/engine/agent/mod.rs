@@ -1965,7 +1965,11 @@ impl AgentEngine {
         };
         let mut agent_flags = resolve_agent_flags(flags_session, agent, run);
         let aw_manifest = if needs_manifest {
-            Some(run.aw_manifest.as_ref().ok_or(aw::Refusal::Untrusted)?)
+            Some(
+                run.aw_manifest
+                    .as_ref()
+                    .ok_or_else(|| aw::Refusal::Untrusted(String::new()))?,
+            )
         } else {
             None
         };
@@ -3399,7 +3403,7 @@ mod native_plan_option_tests {
             .inspect_aw(&session, &name, &Default::default())
             .unwrap();
         let (store, key, hash) = inspection.pending().unwrap();
-        crate::data::fs::agent_trust::AwManifestTrustStore::approve(store, key, hash).unwrap();
+        crate::data::fs::agent_trust::AwManifestTrustStore::approve(store, key, hash, "").unwrap();
         let admitted = Some(inspection.admit().unwrap());
         let prefix = "--append-system=";
         let context = crate::engine::context_prompt::ProjectPromptSection::for_default(

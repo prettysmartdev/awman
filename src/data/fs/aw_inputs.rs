@@ -10,6 +10,18 @@ pub(crate) struct PluginInput {
     pub has_servers: bool,
 }
 
+/// Why an input was refused, as what follows "it". The errors made here and
+/// the shared reader's already read that way.
+pub(crate) fn cause(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::NotADirectory => {
+            "is reached through a link or a file. Replace the link with a real directory".into()
+        }
+        _ if error.get_ref().is_some() => error.to_string(),
+        _ => format!("cannot be read: {error}"),
+    }
+}
+
 #[cfg(unix)]
 pub(crate) use unix::{directory, file, plugin};
 
@@ -27,6 +39,12 @@ mod unix {
     };
     use std::os::fd::OwnedFd;
 
+    fn refused(why: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, why)
+    }
+    const OWNER: &str = "must belong to you and not be writable by everyone. Correct it with \
+                         chown or chmod o-w";
+
     /// The user's own settings must be theirs, and not writable by everyone.
     /// Group access alone is accepted: where each user has a group of their
     /// own, as on Ubuntu, that is how `aw init` leaves its files.
@@ -34,7 +52,7 @@ mod unix {
         if matches!(trust, TreeTrust::HostOwned) {
             let stat = fstat(dir)?;
             if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o002 != 0 {
-                return Err(io::ErrorKind::PermissionDenied.into());
+                return Err(refused(OWNER));
             }
         }
         Ok(())
@@ -76,7 +94,7 @@ mod unix {
         };
         match read_stable_at(&dir, name, trust, limit) {
             Ok(f) if matches!(trust, TreeTrust::HostOwned) && f.mode & 0o002 != 0 => {
-                Err(io::ErrorKind::PermissionDenied.into())
+                Err(refused(OWNER))
             }
             Ok(f) => Ok(Some(f.bytes)),
             Err(StableReadError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -93,7 +111,7 @@ mod unix {
     impl Walk<'_> {
         fn visit(&mut self, dir: OwnedFd, prefix: &Path, depth: usize) -> io::Result<()> {
             if depth > 32 {
-                return Err(io::ErrorKind::InvalidData.into());
+                return Err(refused("is nested more than 32 directories deep"));
             }
             check(&dir, self.trust)?;
             let before = fstat(&dir)?;
@@ -113,7 +131,9 @@ mod unix {
                 }
                 self.count += 1;
                 if self.count > 2048 || name.contains('\\') {
-                    return Err(io::ErrorKind::InvalidData.into());
+                    return Err(refused(
+                        "has more than 2048 entries, or a name with a backslash",
+                    ));
                 }
                 let path = prefix.join(name);
                 let stat = fstatat(&dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
@@ -123,7 +143,7 @@ mod unix {
                     let f = read_stable_at(&dir, name.as_ref(), self.trust, self.remaining)
                         .map_err(io::Error::other)?;
                     if matches!(self.trust, TreeTrust::HostOwned) && f.mode & 0o002 != 0 {
-                        return Err(io::ErrorKind::PermissionDenied.into());
+                        return Err(refused(OWNER));
                     }
                     self.remaining -= f.bytes.len() as u64;
                     let kind = if f.mode & 0o111 != 0 { "exec" } else { "file" };
@@ -138,7 +158,7 @@ mod unix {
                     }
                     if path == Path::new("mcp.json") {
                         if f.bytes.len() as u64 > CONFIG_LIMIT {
-                            return Err(io::ErrorKind::InvalidData.into());
+                            return Err(refused("has an mcp.json over 1 MiB"));
                         }
                         self.input.has_servers =
                             serde_json::from_slice::<serde_json::Value>(&f.bytes).is_ok_and(|v| {
@@ -147,7 +167,7 @@ mod unix {
                     }
                     if path == Path::new("plugin.json") {
                         if f.bytes.len() as u64 > CONFIG_LIMIT {
-                            return Err(io::ErrorKind::InvalidData.into());
+                            return Err(refused("has a plugin.json over 1 MiB"));
                         }
                         self.input.metadata = f.bytes;
                     }

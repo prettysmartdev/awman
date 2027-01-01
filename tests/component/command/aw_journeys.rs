@@ -189,6 +189,10 @@ async fn a_step_that_changes_the_reviewed_setup_stops_the_next_step() {
     let out = w.awman(&workflow);
     out.assert_success();
     assert_eq!(w.launches().len(), 2, "{out:?}");
+    // The run's own check warns, once, not each step.
+    let text = format!("{}{}", out.stdout_text(), out.stderr_text());
+    let warning = "aw hook \"anthropic\" needs ANTHROPIC_API_KEY, which this launch does not pass.";
+    assert_eq!(text.matches(warning).count(), 1, "{text}");
 
     w.docker
         .on(&["run"])
@@ -308,6 +312,88 @@ async fn ready_warns_about_a_custom_definition_named_aw_and_uses_the_built_in() 
     assert!(pings
         .iter()
         .all(|c| c.argv.first().is_some_and(|a| a == "-p")));
+    w.backend.shutdown().await;
+    w.s.finish();
+}
+
+/// `ready` checks what a launch with the same selectors refused: its flags,
+/// overlays and worktree. No other agent takes them.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn ready_checks_the_manifest_a_launch_with_the_same_selectors_uses() {
+    let w = World::new(
+        "command::aw_journeys::ready_checks_the_manifest_a_launch_with_the_same_selectors_uses",
+    )
+    .await;
+    host_manifest(&w.s);
+    w.docker.on(&["build"]).exit(0);
+    let worktree = w.s.work().join("side");
+    w.s.command("git")
+        .current_dir(&w.repo)
+        .args(["worktree", "add", "-b", "side", worktree.to_str().unwrap()])
+        .run()
+        .assert_success();
+    std::fs::write(worktree.join("side.toml"), MINIMAL).unwrap();
+    let selectors = [
+        "--agent",
+        "aw",
+        "--agent-flag=-m",
+        "--agent-flag=side.toml",
+        "--overlay",
+        "env(ANTHROPIC_API_KEY)",
+        "--worktree",
+        worktree.to_str().unwrap(),
+    ];
+    let run = |command: &[&str]| {
+        let args: Vec<_> = command.iter().chain(&selectors).copied().collect();
+        let out = w.awman(&args);
+        (format!("{}{}", out.stdout_text(), out.stderr_text()), out)
+    };
+    for command in [&["ready", "-n"][..], &["chat", "-n"]] {
+        let (text, out) = run(command);
+        assert_eq!(out.exit, Exit::Code(2), "{text}");
+        assert!(
+            text.contains("aw manifest \"/workspace/side.toml\" is not approved"),
+            "{text}"
+        );
+        assert!(!text.contains("needs ANTHROPIC_API_KEY"), "{text}");
+    }
+    w.awman(&["ready", "-n", "--agent", "aw"]).assert_success();
+    for (flag, args) in [
+        ("--agent-flag", &["--agent-flag=-v"][..]),
+        ("--worktree", &["--worktree", "side"]),
+        ("--overlay", &["--overlay", "env(X)"]),
+    ] {
+        for before in [
+            &["ready", "-n", "--agent", "claude"][..],
+            &["ready", "--prepare-only", "--agent", "aw"],
+        ] {
+            let args: Vec<_> = before.iter().chain(args).copied().collect();
+            let out = w.awman(&args);
+            assert_eq!(out.exit, Exit::Code(2), "{out:?}");
+            let text = out.stderr_text();
+            assert!(text.contains(flag.trim_start_matches('-')), "{text}");
+        }
+    }
+
+    let options = || SessionOpenOptions {
+        env: Some(support::env_snapshot(&w.s)),
+        ..Default::default()
+    };
+    let invoker = Session::open_at_git_root(w.repo.clone(), w.repo.clone(), options()).unwrap();
+    let session =
+        Session::open_worktree_with_invoker_config(worktree.clone(), worktree.clone(), &invoker)
+            .unwrap();
+    super::aw_manifest::approve(
+        &super::aw_manifest::engine(&w.s),
+        &session,
+        &mut AgentRunOptions {
+            agent_flags: Some(vec!["-m".into(), "side.toml".into()]),
+            ..Default::default()
+        },
+    );
+    let (text, out) = run(&["ready", "-n"]);
+    assert!(out.exit.success(), "{text}");
     w.backend.shutdown().await;
     w.s.finish();
 }

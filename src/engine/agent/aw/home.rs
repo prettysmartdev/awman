@@ -15,7 +15,7 @@ pub(crate) fn active(root: &Path) -> Result<(&'static str, bool), Refusal> {
     let mut exists = false;
     for config in CONFIG_ROOTS {
         exists = aw_inputs::directory(root, Path::new(config))
-            .map_err(|_| super::unsafe_input(&root.join(config)))?;
+            .map_err(|e| super::refused(&root.join(config), aw_inputs::cause(&e)))?;
         if exists {
             return Ok((config, true));
         }
@@ -27,7 +27,8 @@ pub(crate) fn active(root: &Path) -> Result<(&'static str, bool), Refusal> {
 /// follow them; the notice names the variable, never its value.
 pub(crate) fn relocation(env: &EnvSnapshot) -> Option<String> {
     let home = env.home_dir()?;
-    let var = if env.get("AW_HOME").is_some_and(|v| !v.is_empty()) {
+    let moved = |v: &str| !v.is_empty() && Path::new(v) != home.join(".aw");
+    let var = if env.get("AW_HOME").is_some_and(moved) {
         "AW_HOME"
     } else {
         let moved = env

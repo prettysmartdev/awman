@@ -248,6 +248,7 @@ fn flags(prepare_only: bool, build: bool) -> ReadyCommandFlags {
         json: true,
         prepare_only,
         agent: Some("claude".into()),
+        ..Default::default()
     }
 }
 
