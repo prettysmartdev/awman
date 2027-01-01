@@ -61,7 +61,11 @@ Version observations are diagnostics, not a launch gate:
 an unreadable, unknown or newer version only warns, and only a confirmed wrong
 OpenCode major refuses. No exact-version pin or tested-build approval exists.
 Resolved env grants and secret overrides are registered before runtime output is
-published. So are the values of every login file that awman copies or writes into an
+published. An env grant whose value is exactly `0`, `1`, `true` or `false` is a setting,
+not a secret, and is not registered; a secret override with that value is. When masking
+hides a bare number in an agent's structured output, the translator reads it as `null`;
+a masked `is_error` is never guessed and leaves the frame unreadable.
+Also registered are the values of every login file that awman copies or writes into an
 agent's private settings: each string of at least 20 characters in the file, by one
 rule for all agents, email addresses excepted. A native reattach reads them from the
 same files. On a terminal that a person types into, held-back output that is exactly

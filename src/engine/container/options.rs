@@ -593,6 +593,13 @@ pub(crate) const OUTPUT_SECRET_ENV_LABEL: &str = "awman.output-secret-env";
 /// purpose: reattach reads the values from the files.
 pub(crate) const OUTPUT_SECRET_FILES_LABEL: &str = "awman.output-secret-files";
 
+/// An `env()` value that only switches something on or off. It is no secret,
+/// and masking every `1` would damage the agent's output. A value delivered as
+/// a secret is masked whatever it is.
+fn is_on_off_setting(value: &str) -> bool {
+    matches!(value, "0" | "1" | "true" | "false")
+}
+
 /// Resolved option bag — all options merged into a single struct that the
 /// backend consumes. Conflicting options are detected here.
 #[derive(Debug, Clone, Default)]
@@ -1638,20 +1645,20 @@ impl ResolvedContainerOptions {
                     .collect(),
             );
         }
-        for (_, value) in self
+        // Neither masked nor named in the label, so a reattach agrees.
+        let secrets: Vec<_> = self
             .resolved_env_grants
             .iter()
             .flatten()
+            .filter(|(_, value)| !is_on_off_setting(value.expose()))
             .chain(self.env_overrides.iter())
-        {
+            .collect();
+        for (_, value) in &secrets {
             self.output_redaction.add(value.clone());
         }
-        let mut names: Vec<_> = self
-            .resolved_env_grants
+        let mut names: Vec<_> = secrets
             .iter()
-            .flatten()
             .map(|(key, _)| key.clone())
-            .chain(self.env_overrides.iter().map(|(key, _)| key.clone()))
             .chain(self.agent_credentials.iter().map(|(key, _)| key.clone()))
             .collect();
         names.sort();

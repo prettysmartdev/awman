@@ -975,7 +975,7 @@ overlays = ["skill(review)"]
 - All overlay mounts are printed in the full Docker command before each session — you always see exactly what is mounted.
 - `:ro` (read-only) prevents the agent from modifying the overlaid directory. Skills are always read-only.
 - Only use `:rw` when the task genuinely requires write access to that directory.
-- Environment variable overlays are masked in displayed commands (values shown as `***`) to avoid leaking secrets in logs.
+- Environment variable overlays are masked in displayed commands (values shown as `***`) to avoid leaking secrets in logs. They are masked in agent output too, except a value that is exactly `0`, `1`, `true` or `false`: that is an on/off setting, and masking it would damage ordinary output. A value sent as a command secret is always masked.
 - SSH keys are always mounted read-only — the agent cannot modify or replace your keys, only use them for authentication.
 - **Context overlays (`rw` default):** Because `context(global)`, `context(project)` and `context(repo)` default to read-write, agents can persist files to your host that will be automatically injected into future agent runs. This is intentional — it allows agents to accumulate and refine knowledge. Use `:ro` (e.g. `context(repo:ro)`) if you want read-only context in CI/CD or shared environments. See [Context overlays in depth](#context-overlays-in-depth) for more details on managing context.
 
