@@ -66,7 +66,7 @@ The resulting rules are in `aspec/architecture/security.md` ("aw manifests", "Ke
 | `-m`, no record, headless; the manifest tool asks for a new `http` grant: refused, `AW0230`, manifest unchanged | Tested |
 | `-m`, no record, headless; the file tool overwrites `aw.toml` with a wider one: file written, no reload in that run, the next launch sees a changed manifest | Tested |
 | Resume with `-m` naming the recorded manifest and `chosen: false` in `session.json`: starts unasked | Tested |
-| Resume with no selector: `AW0152` | Tested |
+| Resume with no selector of a session whose manifest has no trust record and that was not started with `-m`: `AW0152`. A session started with `-m` resumes without one, unasked | Tested |
 | `--fork` with a writable trust directory: `forked default.toml as default-fork-1`; the `.toml` and `.lock` pair exists and no trust record is written | Tested |
 | For a manifest with a record only, aw compares referenced files (`reload.rs:627`, `trust.rs:362`) | Read |
 | A fork is `manifests/<base>-fork-<n>.toml` plus `.lock`, with `n` counted per directory; fork mode on a fork kept elsewhere starts at 1 again | Tested (the numbering) |

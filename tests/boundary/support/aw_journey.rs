@@ -49,6 +49,11 @@ pub const BUILD: Duration = Duration::from_secs(600);
 /// during a turn reads keys.
 const PROMPT: &str = "\x1b[K› ";
 const ASKING: &str = "\x1b[?25h";
+/// The manifests aw is started with, as the container names them.
+const HOST_DEFAULT: &str = "/home/awman/.aw/manifests/default.toml";
+const WORKSPACE: &str = "/workspace/aw.toml";
+/// What `JOURNEY WIDEN` asks for, and what an edit on disk adds.
+const WIDENED: &str = "widened.invalid:443";
 
 /// The reviewed archive and component digests of the shipped template.
 pub fn release_pins() -> BTreeMap<String, String> {
@@ -222,8 +227,6 @@ pub struct World<'a> {
     exe: &'a Path,
     pub repo: PathBuf,
     log: PathBuf,
-    /// Mounted read-only at `/journey`.
-    scripts: PathBuf,
 }
 
 /// Files the container's user may write, whatever its uid.
@@ -303,7 +306,6 @@ impl<'a> World<'a> {
             exe,
             repo,
             log,
-            scripts,
         }
     }
 
@@ -363,6 +365,54 @@ impl<'a> World<'a> {
             .iter()
             .map(|p| std::fs::read_to_string(p).unwrap())
             .collect()
+    }
+
+    fn dialogue(&self, args: &[&str]) -> Dialogue {
+        Dialogue {
+            aw: self.terminal(args),
+            at: 0,
+        }
+    }
+
+    /// aw's own arguments in the newest launch: one `-m`, naming `manifest`.
+    fn started_with(&self, manifest: &str) -> Vec<String> {
+        let text = std::fs::read_to_string(self.log.join("arguments")).unwrap();
+        let arguments: Vec<_> = text.lines().map(str::to_string).collect();
+        let at: Vec<_> = (0..arguments.len())
+            .filter(|i| arguments[*i] == "-m")
+            .collect();
+        assert_eq!(at.len(), 1, "{arguments:?}");
+        assert_eq!(arguments[at[0] + 1], manifest, "{arguments:?}");
+        arguments
+    }
+
+    /// Give the repository a manifest of its own, with its lock.
+    fn bring_manifest(&self) -> PathBuf {
+        for name in ["aw.toml", "aw.lock"] {
+            let host = name.replace("aw.", "default.");
+            std::fs::copy(
+                self.sandbox.home().join(".aw/manifests").join(host),
+                self.repo.join(name),
+            )
+            .unwrap();
+        }
+        self.repo.join("aw.toml")
+    }
+
+    /// An unattended launch that awman refuses because nobody approved
+    /// `manifest`: no aw starts, whatever `--yolo` says.
+    fn refused(&self, extra: &[&str], manifest: &str) {
+        let before = self.requests().len();
+        let out = self.one_shot(&[&["--yolo"], extra].concat(), "JOURNEY SAY never");
+        assert_eq!(out.exit, Exit::Code(2), "{out:?}");
+        // The text of `aw_manifest_untrusted`.
+        let text = out.stderr_text();
+        assert!(
+            text.contains(&format!("aw manifest {manifest:?} is not approved")),
+            "{out:?}"
+        );
+        assert!(text.contains("awman ready --agent aw"), "{out:?}");
+        assert_eq!(self.requests().len(), before, "aw ran unreviewed setup");
     }
 
     /// Text, tools, awman's own directory and a workspace that is read-only,
@@ -511,75 +561,184 @@ impl<'a> World<'a> {
         // One request for the text, two around the refused command.
         assert_eq!(sent.len(), 3, "resuming must not repeat the first task");
         assert!(sent[0].contains("JOURNEY-SAID-remembered"), "{}", sent[0]);
+        // The resumed aw is handed the manifest like a new one.
+        let arguments = self.started_with(HOST_DEFAULT);
+        assert!(
+            arguments.windows(2).any(|w| w == ["--resume", &id]),
+            "{arguments:?}"
+        );
         self.one_kept_session();
     }
 
-    /// Setup that the repository brings is used only as its owner read it:
-    /// aw accepts awman's approval record without a second question, an edit by
-    /// anyone needs a new review, and `--yolo` never widens a manifest.
+    /// Setup that the repository brings is used only as its owner read it: aw
+    /// starts what awman approved without a second question, and an edit by
+    /// anyone needs a new review.
     pub fn reviewed_workspace_journey(&self) {
-        for name in ["aw.toml", "aw.lock"] {
-            let host = name.replace("aw.", "default.");
-            std::fs::copy(
-                self.sandbox.home().join(".aw/manifests").join(host),
-                self.repo.join(name),
-            )
-            .unwrap();
-        }
-        let refused = || {
-            let before = self.requests().len();
-            let out = self.one_shot(&["--yolo"], "JOURNEY SAY never");
-            assert_eq!(out.exit, Exit::Code(2), "{out:?}");
-            assert!(
-                out.stderr_text().contains("awman ready --agent aw"),
-                "{out:?}"
-            );
-            assert_eq!(self.requests().len(), before, "aw ran unreviewed setup");
-        };
-        refused();
-        let mut chat = Dialogue {
-            aw: self.terminal(&["exec", "prompt", "--agent", "aw", "JOURNEY SAY reviewed"]),
-            at: 0,
-        };
-        chat.expect("Approve aw manifest");
-        chat.expect("Approve these inputs");
-        chat.aw.write_all(b"y\r");
+        let manifest = self.bring_manifest();
+        self.refused(&[], WORKSPACE);
+        let mut chat = self.dialogue(&["exec", "prompt", "--agent", "aw", "JOURNEY SAY reviewed"]);
+        chat.approve();
         chat.expect("JOURNEY-SAID-reviewed");
         chat.leave();
+        self.started_with(WORKSPACE);
 
-        let manifest = self.repo.join("aw.toml");
+        // The agent may edit the file; that is not a review.
         let approved = std::fs::read(&manifest).unwrap();
-
-        // The manifest is replaced after awman's last check, while the
-        // container starts (`/journey/aw` does it, just before aw). The
-        // approval record no longer matches, so aw refuses on its own and
-        // never calls the model.
-        let swap = self.scripts.join("replace-manifest");
-        // aw compares what a manifest grants, not its bytes, so the
-        // replacement widens the model hook's network access.
-        let granted = "\"127.0.0.1:18791\"";
-        let text = String::from_utf8(approved.clone()).unwrap();
-        assert_eq!(text.matches(granted).count(), 1, "{text}");
-        let replaced = text
-            .replace(granted, "\"127.0.0.1:18791\", \"replaced.invalid:443\"")
-            .into_bytes();
-        assert_ne!(replaced, approved);
-        std::fs::write(&swap, &replaced).unwrap();
-        let before = self.requests().len();
-        let out = self.one_shot(&["--yolo"], "JOURNEY SAY never");
-        std::fs::remove_file(&swap).unwrap();
-        assert_eq!(out.exit, Exit::Code(2), "{out:?}");
-        assert!(out.stderr_text().contains("AW0152"), "{out:?}");
-        assert_eq!(std::fs::read(&manifest).unwrap(), replaced, "{out:?}");
-        assert_eq!(
-            self.requests().len(),
-            before,
-            "aw called the model with a manifest nobody approved"
-        );
-        std::fs::write(&manifest, &approved).unwrap();
-
-        self.one_shot(&["--yolo"], "JOURNEY WIDEN tools-fs")
+        self.one_shot(&["--yolo"], "JOURNEY SHELL echo '# edited' >> aw.toml")
             .assert_success();
+        assert_ne!(std::fs::read(&manifest).unwrap(), approved);
+        self.refused(&[], WORKSPACE);
+    }
+
+    /// With `--fork`, aw writes what its agent changes to a manifest of its
+    /// own. awman keeps that one for the worktree, says how to run it, and runs
+    /// it only when it is selected and approved.
+    pub fn fork_journey(&self) {
+        let manifest = self.bring_manifest();
+        let original = std::fs::read(&manifest).unwrap();
+        let sentinel = "sentinel-from-the-workspace";
+        let has_change = || self.requests().pop().unwrap().contains(sentinel);
+
+        let mut chat = self.dialogue(&["chat", "--agent", "aw", "--agent-flag=--fork"]);
+        chat.approve();
+        // A widening edit: the tool call is asked about, then the change.
+        chat.say("JOURNEY WIDEN context-basic");
+        chat.answer("Allow manifest_set_permissions", "y");
+        chat.answer("Apply?", "y");
+        chat.expect("press Enter to apply");
+        chat.aw.write_all(b"\r");
+        chat.expect("forked aw.toml as workspace-fork-1");
+        chat.expect("JOURNEY-TOOL-DONE");
+        // One that every later request shows: a file of the workspace becomes
+        // part of the system prompt.
+        chat.say("JOURNEY CONFIG context-system file notes.txt");
+        chat.answer("Allow manifest_set_config", "y");
+        chat.expect("JOURNEY-TOOL-DONE");
+        chat.say("JOURNEY SAY forked");
+        chat.expect("JOURNEY-SAID-forked");
+        assert!(has_change());
+        let last = chat.leave();
+        self.started_with(WORKSPACE);
+
+        let fork = format!("{}/workspace-fork-1.toml", awman::data::fs::aw_forks::GUEST);
+        let flag = format!("--agent-flag=--manifest={fork}");
+        assert!(
+            last.contains(&format!(
+                "aw: kept fork workspace-fork-1 for this worktree. Run it with {flag}"
+            )),
+            "{last}"
+        );
+        // The pair alone is kept, and only there: neither the workspace nor the
+        // host's aw home has a fork, a changed manifest or an approval of aw's.
+        let store = awman::data::fs::aw_forks::dir(&self.sandbox.awman_home(), &self.repo);
+        assert_eq!(
+            names(&store),
+            ["workspace-fork-1.lock", "workspace-fork-1.toml"]
+        );
+        let kept = std::fs::read_to_string(store.join("workspace-fork-1.toml")).unwrap();
+        assert!(
+            kept.contains(WIDENED) && kept.contains("file = \"notes.txt\""),
+            "{kept}"
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), original);
+        let host = self.sandbox.home().join(".aw");
+        assert_eq!(names(&host), ["manifests"]);
+        assert_eq!(
+            names(&host.join("manifests")),
+            ["default.lock", "default.toml"]
+        );
+
+        // Nothing selects a fork by itself, not even fork mode, and nobody has
+        // approved it yet.
+        self.one_shot(&["--agent-flag=--fork"], "JOURNEY SAY original")
+            .assert_success();
+        assert!(!has_change());
+        self.started_with(WORKSPACE);
+        self.refused(&[&flag], &fork);
+
+        let mut chat = self.dialogue(&[
+            "exec",
+            "prompt",
+            "--agent",
+            "aw",
+            &flag,
+            "JOURNEY SAY kept-fork",
+        ]);
+        chat.expect(&fork);
+        chat.expect(WIDENED);
+        chat.approve();
+        chat.expect("JOURNEY-SAID-kept-fork");
+        assert!(has_change());
+        chat.leave();
+        self.started_with(&fork);
+
+        // Asked once: the same fork now runs where nobody can be asked.
+        self.one_shot(&[&flag], "JOURNEY SAY unattended")
+            .assert_success();
+        assert!(has_change());
+        self.started_with(&fork);
+        assert_eq!(names(&store).len(), 2, "running a fork makes no other");
+    }
+
+    /// A manifest that changes while aw runs it never widens what the agent may
+    /// do unasked. awman hands it over with `-m` and no approval record, and
+    /// relies on aw for this.
+    pub fn widening_journey(&self) {
+        let manifest = self.bring_manifest();
+        let approved = std::fs::read_to_string(&manifest).unwrap();
+        let granted = "\"127.0.0.1:18791\"";
+        assert_eq!(approved.matches(granted).count(), 1, "{approved}");
+        let widened = approved.replace(granted, &format!("{granted}, \"{WIDENED}\""));
+
+        // At a terminal, aw asks about a change made on the host.
+        let mut chat = self.dialogue(&["exec", "prompt", "--agent", "aw", "JOURNEY SAY started"]);
+        chat.approve();
+        chat.expect("JOURNEY-SAID-started");
+        std::fs::write(&manifest, &widened).unwrap();
+        // aw polls the file and says nothing until the next message, so a
+        // message typed before it noticed is answered without a question.
+        let asked = (1..=10).find(|n| {
+            chat.say(&format!("JOURNEY SAY changed-{n}"));
+            chat.sees(
+                "The manifest changed. These changes widen what the agent can do",
+                Duration::from_secs(5),
+            )
+        });
+        let asked = asked.unwrap_or_else(|| panic!("aw never asked about the widened manifest"));
+        chat.expect(WIDENED);
+        chat.answer("Apply?", "n");
+        chat.expect("manifest reload declined; the agent runs as before");
+        chat.expect(&format!("JOURNEY-SAID-changed-{asked}"));
+        chat.say("JOURNEY SAY as-before");
+        chat.expect("JOURNEY-SAID-as-before");
+        chat.leave();
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), widened);
+
+        // What awman approved is no longer there, so its next launch asks, and
+        // one that cannot ask is refused.
+        self.refused(&[], WORKSPACE);
+        let before = self.requests().len();
+        let mut chat = self.dialogue(&["exec", "prompt", "--agent", "aw", "JOURNEY SAY never"]);
+        chat.expect("Changed since your last approval");
+        chat.expect(WIDENED);
+        chat.expect("Approve these inputs");
+        chat.aw.write_all(b"n\r");
+        chat.expect("aw manifest approval declined");
+        assert_eq!(chat.aw.wait(TURN), Exit::Code(2));
+        assert_eq!(self.requests().len(), before, "aw ran a declined manifest");
+
+        // Without a terminal aw refuses the agent's own request, whatever
+        // `--yolo` allows, and awman passes its answer and exit code on.
+        std::fs::write(&manifest, &approved).unwrap();
+        let out = self.one_shot(&["--yolo"], "JOURNEY WIDEN context-basic");
+        out.assert_success();
+        assert_eq!(out.stdout_text().trim(), "JOURNEY-TOOL-DONE", "{out:?}");
+        let text = out.stderr_text();
+        assert!(
+            text.contains("error[AW0230]")
+                && text.contains(&format!("context-basic: http {WIDENED} (new)")),
+            "{out:?}"
+        );
         assert!(
             self.requests()
                 .pop()
@@ -587,13 +746,7 @@ impl<'a> World<'a> {
                 .contains("Nobody is at the terminal"),
             "aw must say why it did not widen the manifest"
         );
-        assert_eq!(std::fs::read(&manifest).unwrap(), approved);
-
-        // The agent may edit the file; that is not a review.
-        self.one_shot(&["--yolo"], "JOURNEY SHELL echo '# edited' >> aw.toml")
-            .assert_success();
-        assert_ne!(std::fs::read(&manifest).unwrap(), approved);
-        refused();
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), approved);
     }
 
     /// The profile holds one conversation: resuming did not fork it.
@@ -605,6 +758,16 @@ impl<'a> World<'a> {
         let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(listed["profiles"][0]["native_session_count"], 1, "{listed}");
     }
+}
+
+/// What a directory holds, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
 }
 
 /// The last session ID aw printed, whatever surrounds it.
@@ -631,6 +794,17 @@ impl Dialogue {
             .aw
             .wait_after(self.at, text, TURN)
             .unwrap_or_else(|e| panic!("{e}"));
+    }
+    /// Whether `text` comes within `limit`; what follows is then read after it.
+    fn sees(&mut self, text: &str, limit: Duration) -> bool {
+        let found = self.aw.wait_after(self.at, text, limit);
+        self.at = *found.as_ref().unwrap_or(&self.at);
+        found.is_ok()
+    }
+    /// Approve the manifest that awman shows before it starts aw.
+    fn approve(&mut self) {
+        self.expect("Approve these inputs");
+        self.aw.write_all(b"y\r");
     }
     /// Type a message once aw reads one.
     fn say(&mut self, text: &str) {
