@@ -13,7 +13,7 @@ curl -s https://prettysmart.dev/install/awman.sh | sh
 
 ## Two kinds of sandbox
 
-awman starts every session in a container or a microVM, with one boundary around the agent and every program it runs. How strong that is depends on the [runtime](../11-runtimes.md#choosing-a-runtime): Docker containers share the host kernel, while Apple Containers and the experimental builtin runtime use lightweight VMs. With any of them, everything inside shares the workspace, the keys and the network that the box was given.
+awman starts every session in a container or a microVM, with one boundary around the agent and every program it runs. How strong that is depends on the [runtime](../11-runtimes.md#choosing-a-runtime): Docker containers share the host kernel, while Apple Containers and the experimental builtin runtime use lightweight VMs. Everything inside shares the workspace, the keys and the network that the box was given.
 
 aw divides up the inside. The model client, the tools and the gate that approves tool calls are separate WebAssembly components. Each starts with no files, network, environment variables or programs, and I grant what it needs in a config file, the manifest. If I grant a program or a shell, though, it runs natively, outside Wasm, with the agent's rights.
 
@@ -28,13 +28,17 @@ run program = "sh", args = ["-c", "env"]: failed
   Error::NotAllowed("`sh` is not on this hook's process allowlist")
 ```
 
-With those grants added to its manifest entry, the same tool reads the key and starts the shell, so it's the manifest that stops it. A container alone can't make that distinction, because the tool and the key are in the same box.
+With those grants added to its manifest entry, the same tool reads the key and starts the shell, so it's the manifest that stops it. A container alone can't do that, because the tool and the key are in the same box.
 
-A granted shell is different. In the same setup, a tool granted `sh` could delete a test file outside the project directory. aw limits which directories a component can open, but not what a program it starts can open.
+Granting by component is worth doing whatever harness you use. Simon Willison's [lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/) is an agent with access to private data, exposure to untrusted content and a way to send data out. An agent in a single container often has all of them. For each component, ask what it can read, who could steer it and where it can send things. A file tool needs the repository but no network. A web tool needs a few hosts but not the repository.
 
-That's the part awman covers, by limiting what is there to delete. Its container or microVM gets my repository and whatever else I choose to mount. My home directory, SSH keys and Docker daemon aren't in it by default, so an `rm` on the wrong path there can't reach them.
+Splitting the grants doesn't break the trifecta by itself. Every aw component can read the conversation, so a web tool could still send out a file that the file tool had put there. Granting it fewer hosts leaves fewer places to send it, and with none it can't make the request.
 
-What's left is everything I do put in the box. The workspace is writable by default, so a bad command can wreck my checkout or change its Git history. A shell has the agent's full rights in there, so grant one only if you'd trust it with the keys too. And every aw component can read the conversation.
+A granted shell isn't held to any of this. In the same setup, a tool granted `sh` could delete a test file outside the project directory.
+
+awman covers that part by limiting what is there to delete. Its container or microVM gets my repository and whatever else I choose to mount. My home directory, SSH keys and Docker daemon aren't in it by default, so an `rm` on the wrong path there can't reach them.
+
+What's left is everything I do put in the box. The workspace is writable by default, so a bad command can wreck my checkout or change its Git history. A shell has the agent's full rights in there, so grant one only if you'd trust it with the keys too.
 
 ## Setting it up
 
@@ -59,7 +63,7 @@ A manifest decides which code runs with my keys. If it, or anything it loads, is
 
 ## Squad beside your projects
 
-Squad tasks can't use aw in this release, so this part is about the other agents. My squad is a group of agents handling recurring tasks, and it now sits [beside my projects in the TUI](../12-squad.md#squad-in-the-tui), with a dashboard and a workflow tab for each running task. I can quit the TUI while they work, and the tabs come back with their terminal history when I reconnect.
+Squad tasks can't use aw in this release. My squad is a group of agents handling recurring tasks, and it now sits [beside my projects in the TUI](../12-squad.md#squad-in-the-tui), with a dashboard and a workflow tab for each running task. I can quit the TUI while they work, and the tabs come back with their terminal history when I reconnect.
 
 ## Docker Sandboxes support is removed
 
