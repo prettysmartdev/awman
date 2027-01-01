@@ -29,7 +29,7 @@ Generated from `ci/gates.toml` (schema 2).
 | main | 20 | gate |
 | native-diagnostic | 120 | operator diagnostic |
 | nightly | 60 | gate |
-| nightly-artifacts | 45 | gate |
+| nightly-artifacts | 90 | gate |
 | nightly-kit | 10 | gate |
 | pr | 10 | gate |
 | release | 15 | gate |
@@ -252,6 +252,15 @@ per package at a time. GitHub refuses to delete a public version with more than
 
 ### `nightly.yml`
 
+The scheduled artifact jobs take their 90-minute cold-job budget from the
+`nightly-artifacts` gate. They compile both the optimized shipping executable
+and separate debug test drivers: the same candidate's Mac builds took about
+34 and 23 minutes respectively, before fixture setup and validation. This
+budget includes both profiles; it changes no test deadline or selected suite.
+The Mac job retains source/run/attempt-bound compiler and validation resource
+observations even when enumeration has not yet produced test evidence. Missing
+or incomplete inventories still fail the strict verdict.
+
 `full` (the `nightly` gate through `ci.yml`), the `nightly-artifacts` jobs (one
 per shipping asset), and `kit-relocation`
 reports, plus:
@@ -264,7 +273,12 @@ reports, plus:
   product failures; each run retains `seeded-defects.evidence`. Compiler
   failures, stale inputs, surviving defects, pipeline faults and blocked
   infrastructure are non-passing outcomes, never detected defects.
-- `mutation`: `cargo-mutants` on `src/data` and `src/command`, sampled.
+- `mutation`: `cargo-mutants` on `src/data` and `src/command`, sampled. Freeze
+  the complete daily sample early, then start its 64 partitions after coverage
+  terminates so the fan-out cannot hold coverage behind its worker queue.
+  Coverage failure or missing coverage evidence does not skip any mutant:
+  partitions run with a successful plan unless the workflow itself is cancelled.
+  Both diagnostics still require their full inventories for completion.
 - `coverage`: `cargo-llvm-cov` per layer; diagnostic.
   Coverage and mutation stream Linux memory, cgroup pressure and disk observations
   to their job logs and retain them with their evidence. A runner shutdown without

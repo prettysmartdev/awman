@@ -4,7 +4,7 @@
 
 use super::pieces::*;
 use crate::manifest::Manifest;
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 fn tpl(text: &str, pairs: &[(&str, &str)]) -> String {
     let mut out = text.to_owned();
@@ -228,7 +228,8 @@ const HEAD: &str = r####"  full:
 
   mutation-partition:
     name: Mutation partition ${{ matrix.partition }}
-    needs: mutation-plan
+    if: ${{ always() && !cancelled() && needs.mutation-plan.result == 'success' }}
+    needs: [mutation-plan, coverage]
     runs-on: @@RUNS_ON@@
     timeout-minutes: 60
     strategy:
@@ -603,6 +604,9 @@ fn artifacts(m: &Manifest) -> Result<(Vec<String>, String)> {
     let mut text = String::new();
     let plan = crate::gates::release_plan::create(m)?;
     let suites = &m.gates["nightly-artifacts"].cells[0].suites.join(",");
+    let budget = m.gates["nightly-artifacts"]
+        .budget_minutes
+        .context("nightly-artifacts must declare a cold-job budget")?;
     for a in plan["assets"].as_array().expect("asset array") {
         let build = a["build"].as_str().expect("build");
         let b = &m.builds[build];
@@ -614,7 +618,19 @@ fn artifacts(m: &Manifest) -> Result<(Vec<String>, String)> {
         } else {
             ""
         };
-        text.push_str(&format!("\n  {job}:\n    name: Scheduled artifact {build}\n    runs-on: {}\n    timeout-minutes: 45\n{coverage_outputs}    steps:\n{}\n{}\n", runs_on(&p.runs_on), indent(&checkout_ref(false, "${{ github.sha }}"), 6), indent(&rust(&p.toolchain, &[]), 6)));
+        text.push_str(&format!("\n  {job}:\n    name: Scheduled artifact {build}\n    runs-on: {}\n    timeout-minutes: {budget}\n{coverage_outputs}    steps:\n{}\n{}\n", runs_on(&p.runs_on), indent(&checkout_ref(false, "${{ github.sha }}"), 6), indent(&rust(&p.toolchain, &[]), 6)));
+        let mac = p.triple == "aarch64-apple-darwin";
+        if mac {
+            text.push_str(r####"      - name: Bind cold-build diagnostics to this source and attempt
+        run: |
+          diagnostics=target/scheduled-artifact-diagnostics
+          test ! -e "$diagnostics"
+          mkdir -p "$diagnostics"
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C "$GITHUB_WORKSPACE" diff --quiet HEAD --
+          printf 'source=%s\ntree=%s\nrun_id=%s\nattempt=%s\n' "$GITHUB_SHA" "$(git -C "$GITHUB_WORKSPACE" rev-parse 'HEAD^{tree}')" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$diagnostics/source.txt"
+"####);
+        }
         if b.features == "builtin" {
             text.push_str(&format!("      - name: Verified payload\n        run: bash tools/msb-payloads/fetch.sh {}\n", p.triple));
         }
@@ -628,8 +644,13 @@ fn artifacts(m: &Manifest) -> Result<(Vec<String>, String)> {
             .map(|s| s.as_str().expect("arg"))
             .collect::<Vec<_>>()
             .join(" ");
+        let compiler = if mac {
+            "bash ci/diagnostic-run.sh target/scheduled-artifact-diagnostics/shipping-build.log "
+        } else {
+            ""
+        };
         text.push_str(&format!(
-            "      - name: Build shipping executable\n        run: cargo {cargo}\n"
+            "      - name: Build shipping executable\n        run: {compiler}cargo {cargo}\n"
         ));
         let binary = a["binary"].as_str().expect("binary");
         if build == "linux-x64-release" {
@@ -654,9 +675,17 @@ fn artifacts(m: &Manifest) -> Result<(Vec<String>, String)> {
         if p.triple.contains("windows") {
             text.push_str(&format!("      - name: Exact executable contracts with verified firewall\n        shell: pwsh\n        run: |\n          cargo xtask test install-runner\n          if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n          $digest = (Get-FileHash -Algorithm SHA256 {binary}).Hash.ToLowerInvariant()\n          ./ci/artifact-offline.ps1 -Artifact {binary} -Sha256 $digest -Build {build} -Suites '{suites}' -Evidence evidence\n"));
         } else {
-            text.push_str(&format!("      - name: Exact executable contracts\n        run: |\n          cargo xtask test install-runner\n          digest=\"$(shasum -a 256 {binary} | cut -d' ' -f1)\"\n          AWMAN_TEST_HOST_RESOURCES=offline cargo xtask test run --suite {suites} --build {build} --artifact \"$PWD/{binary}\" --artifact-sha256 \"$digest\" --evidence-dir evidence\n"));
+            let monitor = if mac {
+                "bash ci/diagnostic-run.sh target/scheduled-artifact-diagnostics/artifact-contracts.log "
+            } else {
+                ""
+            };
+            text.push_str(&format!("      - name: Exact executable contracts\n        run: |\n          cargo xtask test install-runner\n          digest=\"$(shasum -a 256 {binary} | cut -d' ' -f1)\"\n          AWMAN_TEST_HOST_RESOURCES=offline {monitor}cargo xtask test run --suite {suites} --build {build} --artifact \"$PWD/{binary}\" --artifact-sha256 \"$digest\" --evidence-dir evidence\n"));
         }
         text.push_str(&format!("      - name: Retain complete inventory, command exits and JUnit\n        if: ${{{{ always() }}}}\n        uses: {UPLOAD}\n        with:\n          name: nightly-{job}\n          path: evidence\n          if-no-files-found: error\n          retention-days: 30\n"));
+        if mac {
+            text.push_str(&format!("      - name: Retain cold compiler and validation observations\n        if: ${{{{ always() }}}}\n        uses: {UPLOAD}\n        with:\n          name: nightly-{job}-diagnostics\n          path: target/scheduled-artifact-diagnostics\n          if-no-files-found: error\n          retention-days: 30\n"));
+        }
     }
     Ok((jobs, text))
 }

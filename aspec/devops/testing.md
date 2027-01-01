@@ -14,7 +14,7 @@ Generated from `ci/gates.toml` (schema 2).
 | main | 20 | gate |
 | native-diagnostic | 120 | operator diagnostic |
 | nightly | 60 | gate |
-| nightly-artifacts | 45 | gate |
+| nightly-artifacts | 90 | gate |
 | nightly-kit | 10 | gate |
 | pr | 10 | gate |
 | release | 15 | gate |

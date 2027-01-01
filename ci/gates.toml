@@ -1455,7 +1455,7 @@ suites = ["unit-awman-builtin", "guest-boot", "guest-exec", "guest-import", "gue
 builds = ["linux-arm64-native-builtin"]
 
 [gates.nightly-artifacts]
-budget_minutes = 45
+budget_minutes = 90
 
 [[gates.nightly-artifacts.cells]]
 suites = ["artifact-smoke", "artifact-entrypoints", "artifact-switches", "artifact-deps-scan", "artifact-upgrade-policy", "artifact-measure"]

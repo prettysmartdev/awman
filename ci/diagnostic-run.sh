@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stream Linux runner resource observations while an unchanged diagnostic runs.
+# Stream runner resource observations while an unchanged diagnostic runs.
 # Command names only: argv and environment can contain credentials.
 set -euo pipefail
 log=${1:?usage: diagnostic-run.sh LOG COMMAND [ARGS...]}
@@ -17,6 +17,12 @@ observe() {
             cat "$file"
         fi
     done
+    if [ "$(uname -s)" = Darwin ]; then
+        /usr/sbin/sysctl hw.memsize hw.ncpu || true
+        if [ -x /usr/bin/vm_stat ]; then
+            /usr/bin/vm_stat || true
+        fi
+    fi
     df -Pk . "${RUNNER_TEMP:-.}" /tmp || true
     # Only this job's generated inputs and coverage output; no argv, secrets,
     # host home scan, Docker requests or cleanup of evidence.

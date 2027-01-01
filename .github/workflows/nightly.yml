@@ -242,7 +242,8 @@ jobs:
 
   mutation-partition:
     name: Mutation partition ${{ matrix.partition }}
-    needs: mutation-plan
+    if: ${{ always() && !cancelled() && needs.mutation-plan.result == 'success' }}
+    needs: [mutation-plan, coverage]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -609,7 +610,7 @@ jobs:
   artifact-linux-x64-release:
     name: Scheduled artifact linux-x64-release
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     outputs:
       coverage_artifact: ${{ steps.coverage-input.outputs.artifact_name }}
       coverage_binary_sha256: ${{ steps.coverage-input.outputs.binary_sha256 }}
@@ -664,7 +665,7 @@ jobs:
   artifact-linux-arm64-release:
     name: Scheduled artifact linux-arm64-release
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Check out the commit under test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -694,7 +695,7 @@ jobs:
   artifact-macos-arm64-release:
     name: Scheduled artifact macos-arm64-release
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Check out the commit under test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -705,19 +706,27 @@ jobs:
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)
         with:
           toolchain: "1.94.0"
+      - name: Bind cold-build diagnostics to this source and attempt
+        run: |
+          diagnostics=target/scheduled-artifact-diagnostics
+          test ! -e "$diagnostics"
+          mkdir -p "$diagnostics"
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C "$GITHUB_WORKSPACE" diff --quiet HEAD --
+          printf 'source=%s\ntree=%s\nrun_id=%s\nattempt=%s\n' "$GITHUB_SHA" "$(git -C "$GITHUB_WORKSPACE" rev-parse 'HEAD^{tree}')" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$diagnostics/source.txt"
       - name: Verified payload
         run: bash tools/msb-payloads/fetch.sh aarch64-apple-darwin
       - name: Prepare digest-verified predecessor fixtures before going offline
         run: cargo xtask fixtures fetch --tier artifact
       - name: Build shipping executable
-        run: cargo build --locked --release -p awman-cli --bin awman --features builtin-runtime
+        run: bash ci/diagnostic-run.sh target/scheduled-artifact-diagnostics/shipping-build.log cargo build --locked --release -p awman-cli --bin awman --features builtin-runtime
       - name: Sign once before validation
         run: bash tools/macos-sign.sh target/release/awman
       - name: Exact executable contracts
         run: |
           cargo xtask test install-runner
           digest="$(shasum -a 256 target/release/awman | cut -d' ' -f1)"
-          AWMAN_TEST_HOST_RESOURCES=offline cargo xtask test run --suite artifact-smoke,artifact-entrypoints,artifact-switches,artifact-deps-scan,artifact-upgrade-policy,artifact-measure --build macos-arm64-release --artifact "$PWD/target/release/awman" --artifact-sha256 "$digest" --evidence-dir evidence
+          AWMAN_TEST_HOST_RESOURCES=offline bash ci/diagnostic-run.sh target/scheduled-artifact-diagnostics/artifact-contracts.log cargo xtask test run --suite artifact-smoke,artifact-entrypoints,artifact-switches,artifact-deps-scan,artifact-upgrade-policy,artifact-measure --build macos-arm64-release --artifact "$PWD/target/release/awman" --artifact-sha256 "$digest" --evidence-dir evidence
       - name: Retain complete inventory, command exits and JUnit
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -726,11 +735,19 @@ jobs:
           path: evidence
           if-no-files-found: error
           retention-days: 30
+      - name: Retain cold compiler and validation observations
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-artifact-macos-arm64-release-diagnostics
+          path: target/scheduled-artifact-diagnostics
+          if-no-files-found: error
+          retention-days: 30
 
   artifact-windows-x64-release:
     name: Scheduled artifact windows-x64-release
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Check out the commit under test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
