@@ -1,0 +1,122 @@
+{
+  "schema": 1,
+  "version": "v0.16.0",
+  "repository_id": 1180183833,
+  "commit": "2738c1ca596fe7632cd403b80b1320dd5a0de824",
+  "tree": "6afbd8e018fdd0cec7c3b332d0915cd4937df013",
+  "plan_sha256": "b57fd24b5b1c1e286c9d9da73458d5a4413c21a4e241207d769b22e229654c1d",
+  "policy_sha256": "8b1b98473c6769ac79a4cc8990f85966fe2aaa36f22e5366a5ae87cb21546791",
+  "release_id": 506092749,
+  "assets": [
+    {
+      "name": "SHA256SUMS",
+      "asset_id": 981663371,
+      "sha256": "8c826989950dbb9143a59538c6b17abdf8657062f4a46a0e6c3e90bbb69431bc",
+      "size": 342
+    },
+    {
+      "name": "awman-linux-amd64",
+      "asset_id": 981638197,
+      "sha256": "4230cd3c55a7b50fa64221501f1fb074ce4348158dfbef4086985c8b7299a72e",
+      "size": 149173184
+    },
+    {
+      "name": "awman-linux-arm64",
+      "asset_id": 981646275,
+      "sha256": "b6be6aea029b99a640472152660fe4f92eb0160ce6229a0f55b2f209831100c7",
+      "size": 63025144
+    },
+    {
+      "name": "awman-macos-arm64",
+      "asset_id": 981650741,
+      "sha256": "8042c9e0a584b7c356143b06f57c6f947fadbe5f43346268e54576effbed1a45",
+      "size": 135935152
+    },
+    {
+      "name": "awman-windows-amd64.exe",
+      "asset_id": 981658744,
+      "sha256": "76d02067d8bcabcc500e9caf091de25ef37e219b01a1a6b2aff95ac46a5aaef1",
+      "size": 82838528
+    },
+    {
+      "name": "release-evidence.json",
+      "asset_id": 981663411,
+      "sha256": "b1b1f28190f23cd4a51d0ec5d15bbb3fe20c357294c860cba446f64657347325",
+      "size": 16468
+    }
+  ],
+  "images": [
+    {
+      "name": "awman-base",
+      "repository": "ghcr.io/prettysmartdev/awman-base",
+      "index": "sha256:785a758c5dd9a1e29369ba7e4dd365c07cfd247d9683c8398c6981c2e7e0417a",
+      "platforms": {
+        "linux/amd64": "sha256:3a8dac6c7867892fb9775802eec83b8bac5d553c028a0576179c4c041547eb0e",
+        "linux/arm64": "sha256:7f306b8fb7be83a70935303a864d77b9ed99b17bc68c0dd15713dafbbb41035c"
+      },
+      "agent": null,
+      "agent_version": null,
+      "pushed": true
+    },
+    {
+      "name": "awman-codex",
+      "repository": "ghcr.io/prettysmartdev/awman-codex",
+      "index": "sha256:dfba5738db2740237dbfe0c85ec0461ba209118c516d0d60e3eb8f8c2ff9cb23",
+      "platforms": {
+        "linux/amd64": "sha256:10e76a2e1b4dbb23c1d91ba8999e1c42fdb8d59c371f80f10b2fb446ed379c2c",
+        "linux/arm64": "sha256:d030ee4e76c429743f835d02bfac2b31d8826225319f2fed14bd0f080fe50dd3"
+      },
+      "agent": "codex",
+      "agent_version": "0.180.0",
+      "pushed": true
+    },
+    {
+      "name": "awman-opencode",
+      "repository": "ghcr.io/prettysmartdev/awman-opencode",
+      "index": "sha256:21b364c3aea0a3600c538c0534e958012d4ed5f294ea9566e8b99cf02d0ae60a",
+      "platforms": {
+        "linux/amd64": "sha256:be22513bc18c36998176c82fad173d21e4788d9e4b2c3555b5b8c021b2fd0d7c",
+        "linux/arm64": "sha256:7dda0f6963bd4149d85935576692120b49ff37bf1209ad9a7ccdd00371918ed2"
+      },
+      "agent": "opencode",
+      "agent_version": "1.19.6",
+      "pushed": true
+    },
+    {
+      "name": "awman-opencode-v2",
+      "repository": "ghcr.io/prettysmartdev/awman-opencode-v2",
+      "index": "sha256:14ac19ed806b46983f7479f21aad9678cdf7a1ce79960c15f5c5a48c81acd202",
+      "platforms": {
+        "linux/amd64": "sha256:3796ffe22d22f87f0f7b2414ddf185587eaea19b3dac01c3f6a0281d6e6b1b6f",
+        "linux/arm64": "sha256:3e064854bb034924ea233ff129205f5364f2515a3cc368caa696c3122d05602b"
+      },
+      "agent": "opencode-v2",
+      "agent_version": "2.3.2",
+      "pushed": true
+    },
+    {
+      "name": "awman-aw",
+      "repository": "ghcr.io/prettysmartdev/awman-aw",
+      "index": "sha256:58bfa0aef726f5f8df1f266519c304c15455d81e9a4667ba5331dcabd3814e10",
+      "platforms": {
+        "linux/amd64": "sha256:ee1d298845fbdfd22d9b8e47ec4d7cd6759b83d2881a6ac5b7016ad6b6f172fd",
+        "linux/arm64": "sha256:04969a3c5805fbdc7b5c713afc062de9ed7b91928bba75c8b3b4979e1b293f54"
+      },
+      "agent": "aw",
+      "agent_version": "0.3.0",
+      "pushed": true
+    },
+    {
+      "name": "awman-claude",
+      "repository": "ghcr.io/prettysmartdev/awman-claude",
+      "index": "sha256:e0da72539fe5b89b62716031fb0fb2141b29bb8e482eb204b7d43ba7c36bdaec",
+      "platforms": {
+        "linux/amd64": "sha256:c249acebdd57ba59dc9561058b94ec4524de3114932dba96a9ecb01ffb3593b3",
+        "linux/arm64": "sha256:4eadf98493887c7a8d555ecb8cd42f598502ee2795a4db14968ae7019319420a"
+      },
+      "agent": "claude",
+      "agent_version": "2.1.358",
+      "pushed": true
+    }
+  ]
+}
