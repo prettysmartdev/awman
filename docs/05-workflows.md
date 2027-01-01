@@ -457,9 +457,10 @@ Any setup or teardown step can include an optional `on_failure` block that autom
 2. If the step has an `on_failure` block, awman launches a container with the configured agent and model
 3. The agent runs the remediation prompt and has full access to the same workdir as the failed step
 4. After the agent completes (regardless of success), the original step is retried
-   - Under `--yolo` (and `--dynamic`, which implies it), and in any run nobody attends (`--headless`, the API, a worker or Squad), a remediation agent that stays open gets the same countdowns as any other agent in the workflow:
+   - Under `--yolo` (and `--dynamic`, which implies it), and in any run nobody attends (`--headless`, the API, a worker or Squad), a remediation agent that stays open after its work gets the same countdowns as any other agent in the workflow:
      - **10 seconds** after it reports `done` or `idle`, once it has been seen working.
-     - **60 seconds** after it goes quiet, for an agent that does not report its status.
+     - **60 seconds** after it reports `blocked`, when nobody attends the run.
+     - **60 seconds** once it has been silent for 30 seconds, for an agent that does not report its status. This one needs `--yolo`: without it, an agent that works quietly is left to finish.
    - When a countdown expires, the agent is stopped and the step is retried. The retry decides whether the step passed, never the agent's report. awman waits for the agent to stop before it retries the step, so the step never runs alongside the agent.
    - Esc or Ctrl-W on a countdown cancels it and leaves the agent running, as does fresh output during a silence countdown or a `working` report during a completion countdown. Setup and teardown have no Workflow Control Board, so Ctrl-W at any other moment there does nothing: it neither opens a board nor cancels a countdown that starts later.
    - An attended run without `--yolo` starts no countdown: the agent stays open until you close it.

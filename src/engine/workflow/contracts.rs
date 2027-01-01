@@ -2705,9 +2705,10 @@ async fn teardown_on_failure_countdown_survives_a_board_request_nobody_answered(
     s.finish();
 }
 
-/// #145: with nobody attending, a teardown `on_failure` agent is bounded by
-/// the step countdowns without `--yolo` too, for a `done` report and for
-/// silence, so an unattended run never waits for a person. An attended run
+/// #145: with nobody attending, a teardown `on_failure` agent that reports
+/// `done` counts down without `--yolo` too, so an unattended run never waits
+/// for a person. Silence alone does not stop it: without yolo an agent that
+/// never reports may be busy with a long, quiet command. An attended run
 /// without yolo still leaves the agent to its user: nothing counts down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unattended_teardown_on_failure_counts_down_without_yolo() {
@@ -2793,19 +2794,141 @@ async fn unattended_teardown_on_failure_counts_down_without_yolo() {
         next_event(&mut events, &format!("finished:{label}")).await;
 
         remediation_agent_watched(&mut launches, &trace).await;
+        // Attempt two never reports: a long, quiet command is not cut short,
+        // and the agent's own exit ends the attempt.
         report(StuckEvent::Stuck);
-        next_event(&mut events, &format!("started:{label}")).await;
-        advance.lock().unwrap().insert(label.clone());
+        let seen = events_within(&mut events, quiet).await;
+        assert!(
+            !seen.iter().any(|e| e.starts_with("started:")),
+            "silence alone counted down without yolo: {seen:?}"
+        );
+        for held in trace.lock().unwrap().held.drain(..) {
+            let _ = held.send(0);
+        }
 
         let (_engine, outcome) = tokio::time::timeout(Duration::from_secs(10), phase)
             .await
             .expect("teardown went on with nobody attending")
             .unwrap();
         assert!(!outcome.any_failed, "the second retry passed");
-        assert_eq!(
-            trace.lock().unwrap().stopped,
-            ["__on_failure__", "__on_failure__"]
+        assert_eq!(trace.lock().unwrap().stopped, ["__on_failure__"]);
+    }
+    s.finish();
+}
+
+/// #145: a `done` that arrives while the user is typing holds its countdown
+/// back. Ctrl-W pressed then answers no countdown and, in teardown, opens no
+/// board, so the countdown still starts once the user is quiet.
+///
+/// A Ctrl-W made during a setup command is dropped with the phase: it opens
+/// no board over the first workflow step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_board_request_in_setup_or_teardown_neither_ends_a_held_back_countdown_nor_outlives_the_phase(
+) {
+    use ProgramState::{Done, Working};
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::a_board_request_in_setup_or_teardown_neither_ends_a_held_back_countdown_nor_outlives_the_phase",
+    ));
+    let quiet = Duration::from_millis(400);
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(environment(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for kind in [PhaseKind::Teardown, PhaseKind::Setup] {
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let interacting = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let requests: SharedRequests = Arc::new(Mutex::new(None));
+        let advance = Arc::new(Mutex::new(HashSet::new()));
+        let (started, mut launches) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = WorkflowEngine::new(
+            &session,
+            WorkflowSpec::new(definition(false)).with_work_item_context(None),
+            WorkflowEngineDeps {
+                frontend: Box::new(CountdownFrontend {
+                    events: events_tx,
+                    interacting: interacting.clone(),
+                    cancel: Arc::new(Mutex::new(HashSet::new())),
+                    requests: requests.clone(),
+                    action: Arc::new(Mutex::new(NextAction::Abort)),
+                    advance: advance.clone(),
+                }),
+                agent_factory: Box::new(Runtime {
+                    trace: trace.clone(),
+                    hold: true,
+                    started,
+                }),
+            },
+        )
+        .unwrap();
+        engine.set_yolo(true);
+        let sender = requests.lock().unwrap().clone().expect("engine attached");
+        let ctrl_w = || {
+            sender
+                .send(EngineRequest::OpenControlBoard {
+                    step_name: String::new(),
+                    launch_id: None,
+                })
+                .unwrap();
+        };
+
+        if kind == PhaseKind::Setup {
+            ctrl_w();
+            engine
+                .run_phase(
+                    PhaseKind::Setup,
+                    &[] as &[crate::data::workflow_definition::SetupStep],
+                    &[],
+                    &[],
+                    |_| unreachable!("no setup step to run"),
+                )
+                .unwrap();
+            let run = tokio::spawn(async move { engine.run_to_completion().await });
+            next_event(&mut events, "launch:build").await;
+            let seen = events_within(&mut events, quiet).await;
+            assert!(
+                !seen.iter().any(|e| e.starts_with("board:")),
+                "a Ctrl-W from setup opened a board over the first step: {seen:?}"
+            );
+            // Ctrl-W on the step itself still opens one (answered Abort).
+            ctrl_w();
+            next_event(&mut events, "board:build").await;
+            tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .expect("the run ended")
+                .unwrap()
+                .unwrap();
+            continue;
+        }
+
+        let phase = spawn_failing_teardown(engine, &[3, 0], 1);
+        remediation_agent_watched(&mut launches, &trace).await;
+        let report = |event: StuckEvent| {
+            let sender = trace.lock().unwrap().reports["__on_failure__"].clone();
+            sender.send(event).unwrap();
+        };
+        report(reported(Working, None));
+        report(reported(Done, Some("fixed")));
+        let seen = events_within(&mut events, quiet).await;
+        assert!(
+            !seen.iter().any(|e| e.starts_with("started:")),
+            "the countdown started while the user was typing: {seen:?}"
         );
+        ctrl_w();
+        assert!(events_within(&mut events, quiet).await.is_empty());
+        interacting.store(false, std::sync::atomic::Ordering::SeqCst);
+        let label = next_event_after(&mut events, "started:").await;
+        advance.lock().unwrap().insert(label);
+        let (_engine, outcome) = tokio::time::timeout(Duration::from_secs(10), phase)
+            .await
+            .expect("teardown went on after the countdown expired")
+            .unwrap();
+        assert!(!outcome.any_failed, "the retry passed");
+        assert_eq!(trace.lock().unwrap().stopped, ["__on_failure__"]);
     }
     s.finish();
 }
