@@ -12,7 +12,7 @@ Dynamic workflows are useful when:
 - You want a custom workflow per work item rather than reusing a generic template
 - You're running in fully autonomous mode and want end-to-end execution from a single command
 
-When selecting `cursor`, `opencode-v2` or [`aw`](03-agent-sessions.md#aw-agent-wasm) for the leader or steps, pass `--yolo` explicitly: implied automation defaults do not authorize their broad approval modes, and such launches are refused. A `cursor`, `opencode-v2` or `aw` leader without an explicit `--yolo` is refused before the worktree is created.
+Every built-in agent can be the leader or run steps; the `--yolo` that dynamic mode implies is enough for all of them. [`aw`](03-agent-sessions.md#aw-agent-wasm) also needs a manifest. If that is in your repository, awman asks you to approve it in the run's worktree before it builds images. An unattended run cannot ask and fails, so approve it first with `awman ready --agent aw`.
 
 Dynamic mode always implies `--yolo`, `--worktree`, and a `context(workflow)` overlay. Local runs use an isolated Git worktree; remote sessions reuse their isolated clone. The leader and workflow steps share a context directory for coordination. The leader can read the repository's Git history in its worktree, but its Git directory is mounted read-only: the leader designs the workflow and never commits. Generated steps work in the live worktree with the shared Git directory laid out so that worktree linkage is read-only; see [Git in agent containers](04-security-and-isolation.md#git-in-agent-containers) for what that means for `git worktree` commands inside a step. A generated workflow or step that lists `docker()` only requests it: host Docker access is granted only by `--overlay 'docker()'` or your global config, and a request without a grant runs without it and warns.
 
@@ -337,7 +337,7 @@ Other WCB actions work identically to a regular step:
 
 ## Repair loop
 
-If the leader exits with a nonzero code before writing `workflow.toml`, awman reports a leader failure with that exit code and does not start a repair agent. Otherwise, if the leader's `workflow.toml` is missing, fails to parse, references agents the project does not have, or would be refused before it starts (for example a `cursor` step without an explicit `--yolo`, a mode a step's agent cannot deliver, a settings profile a step's agent cannot use, parallel steps sharing a settings profile, or, in a named project, a `repo` selector, context scope or overlay the project does not allow), awman does not abort immediately. Instead, it launches a **repair agent**, using the leader's agent and model, with a prompt that includes the exact validation error and the workflow format documentation.
+If the leader exits with a nonzero code before writing `workflow.toml`, awman reports a leader failure with that exit code and does not start a repair agent. Otherwise, if the leader's `workflow.toml` is missing, fails to parse, references agents the project does not have, or would be refused before it starts (for example a mode a step's agent cannot deliver, a settings profile a step's agent cannot use, parallel steps sharing a settings profile, or, in a named project, a `repo` selector, context scope or overlay the project does not allow), awman does not abort immediately. Instead, it launches a **repair agent**, using the leader's agent and model, with a prompt that includes the exact validation error and the workflow format documentation.
 
 The repair loop runs up to **3 times** before giving up:
 
@@ -477,7 +477,7 @@ Dynamic mode always enforces `--yolo`, `--worktree`, and `--overlay context(work
 | Repair agent deletes the file instead of fixing it | Treated as missing-file error on next validation pass; repair loop continues |
 | Leader references a valid agent with no built image | Image is built automatically before the workflow starts (not a repair-loop error) |
 | Agent image build fails | Hard error with build output; workflow does not start; repair loop is not entered |
-| `cursor`, `opencode-v2` or `aw` leader without an explicit `--yolo` | Refused before the worktree is created |
+| `aw` is the leader or an offered agent, and it has no manifest or an unapproved one that nobody can review | Refused before any image is built |
 | `agents.launchMode` is `acp` and the leader or an offered agent supports ACP | Refused before the leader runs; see [Workflows and unsupported agents](03-agent-sessions.md#workflows-and-unsupported-agents) |
 | Runtime cannot build the protected Git layout | Refused before the worktree is created |
 | Leader modifies source files outside the context directory | Dynamic run aborts before executing the generated workflow; changed paths are reported |

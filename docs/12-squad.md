@@ -343,7 +343,9 @@ runtimes, images are acquired from the configured source. With builtin's
 builder enabled and a local `apple-local` or `docker-local` source, squad
 builds missing or stale images in that store before importing them.
 
-Squad cannot use [aw](03-agent-sessions.md#aw-agent-wasm), as leader or in the pool: aw needs an explicit `--yolo`, which Squad's automatic approval does not provide. A pool that includes `aw` (including a pool made from every agent with a Dockerfile) is refused, so set an agent pool without it if the repository has `.awman/Dockerfile.aw`.
+Squad can use every built-in agent as leader or in the pool, including Cursor, OpenCode 2 and [aw](03-agent-sessions.md#aw-agent-wasm). For aw, the machine that runs the daemon needs a [manifest](03-agent-sessions.md#set-up-aw), and the daemon needs the variables it reads. A run never asks for approval, so approve a manifest that is in the task's workspace beforehand: run `awman ready --agent aw` in a terminal, in that workspace.
+
+Squad checks aw before it builds any image, also when aw is only in the pool. Without a manifest the run fails with `aw_setup_missing`, and with an unapproved one with `aw_manifest_untrusted`. A pool made from every agent with a Dockerfile includes aw if there is a `.awman/Dockerfile.aw`, so set an agent pool without it if you do not use aw there. If an agent changes the manifest during a run, later steps and runs need your approval again.
 
 ### Task workspaces
 

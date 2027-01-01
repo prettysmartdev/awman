@@ -963,12 +963,12 @@ notice. `--plan` is not allowed to mix with a step's own provider selector in
 
 Every agent a workflow can launch — each step and each `on_failure` agent — is
 checked against these rules before any setup, worktree or step runs, the same way
-`chat` checks one agent. That includes the permission modes: `cursor` and
-`opencode-v2` and `aw` steps need an explicit `--yolo` (a defaulted one never authorizes them),
-`aw` steps refuse `--plan` and `--auto`,
+`chat` checks one agent. That includes the permission modes: `aw` steps refuse `--plan`,
 and an `--auto` or `--yolo` you pass yourself is refused when a step's agent has no
 equivalent (see [Permission modes](03-agent-sessions.md#permission-modes)). A step
-whose agent cannot honour a *defaulted* mode runs without it, with a warning.
+whose agent cannot honour a *defaulted* mode runs without it, with a warning. If a step uses
+`aw` with a [manifest that needs approval](03-agent-sessions.md#approving-a-manifest), an
+interactive run shows the review before it builds images, and an unattended one fails.
 
 Antigravity steps need its first-run setup (theme and data use) completed before they
 run unattended. awman copies the setup you finished on your host, or the saved state of

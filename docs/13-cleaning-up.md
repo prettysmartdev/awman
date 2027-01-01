@@ -67,6 +67,8 @@ Removing an **ended API session** deletes its whole directory on the server, inc
 
 It handles leftover directories under the worktree root. Clean can finish a recorded removal. For other leftovers it checks the allocation record, requires the files to match the branch, and checks that a configured remote’s tracking branch contains the tip. Ignored files are kept too, since they can contain private work. Nothing is fetched to check.
 
+Clean does not remove [kept aw forks](03-agent-sessions.md#read-only-workspaces-edits-and-forks). They go when awman removes their worktree; after a `git worktree remove`, delete their directory under `~/.awman/aw-forks` yourself.
+
 ### Images
 
 Most images are kept on purpose, in Docker and in the builtin runtime. In particular:

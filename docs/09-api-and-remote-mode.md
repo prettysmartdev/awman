@@ -3200,7 +3200,7 @@ task delivery. `flags_applied.automation` is `"auto"`, `"require_full"` or `null
 workspace access are reported alongside. An unknown or conflicting value is
 `400 invalid_request`.
 
-[aw](03-agent-sessions.md#aw-agent-wasm) offers best-effort terminal automation only: use `interaction: "interactive"`. `require_full` and headless automation are refused for it. API runs default to `--yolo`, which does not authorize aw, so include `--yolo` in `args` for aw commands. A manifest in the session's repository must already have been approved on the server with `awman ready --agent aw`.
+[aw](03-agent-sessions.md#aw-agent-wasm) offers best-effort terminal automation only: use `interaction: "interactive"`. `require_full` and headless automation are refused for it. The API's default `--yolo` applies to aw as to every agent. A manifest in the session's repository must already have been approved on the server with `awman ready --agent aw` and the same agent flags and overlays; otherwise the command fails with `aw_manifest_untrusted`.
 
 **Discovering support.** `GET /v1/status` lists the capabilities `settings_profiles`,
 `native_session_resume`, `agent_capabilities`, `agent_automation`, `terminal_turns`,
