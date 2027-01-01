@@ -1,0 +1,29 @@
+{
+  "schema": 2,
+  "repository_id": 1180183833,
+  "version": "v0.16.0",
+  "mode": "production",
+  "commit": "2738c1ca596fe7632cd403b80b1320dd5a0de824",
+  "tree": "6afbd8e018fdd0cec7c3b332d0915cd4937df013",
+  "base_main": "5b351288c8fda0435e4647056b2c5fc00dfc6be6",
+  "plan_sha256": "b57fd24b5b1c1e286c9d9da73458d5a4413c21a4e241207d769b22e229654c1d",
+  "policy_sha256": "8b1b98473c6769ac79a4cc8990f85966fe2aaa36f22e5366a5ae87cb21546791",
+  "generation": 1,
+  "operation": "3ba3fffeff9cfdc9d00d94909829a7608c9768d6a06fc6ee1f35900625a563b4",
+  "nonce": "9313371a",
+  "push_ref": "heads/release/v0.16.0",
+  "owner": {
+    "id": "782de7cdc74eff5a7d140cd3c6f5897c",
+    "host": "cohix-studio.local",
+    "pid": 9988
+  },
+  "linux_host": "debian@148.113.136.44",
+  "previous_owners": [],
+  "ci_run": null,
+  "build_runs": {},
+  "draft_id": null,
+  "seal_sha256": null,
+  "started": "2027-01-01T02:34:04.388279Z",
+  "decided_at": "2026-12-31T13:15:28Z",
+  "decided_at_raw": "2026-12-31T13:15:28Z"
+}
