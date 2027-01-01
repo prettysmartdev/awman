@@ -2517,6 +2517,299 @@ async fn teardown_remediation_hands_the_window_over_in_event_order() {
     s.finish();
 }
 
+/// Wait for the first event starting with `prefix` and return the rest of it.
+async fn next_event_after(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    prefix: &str,
+) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            if let Some(rest) = event.strip_prefix(prefix) {
+                return rest.to_string();
+            }
+        }
+        panic!("frontend dropped");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no `{prefix}…` in time"))
+}
+
+/// A teardown `RunShell` whose command exits with `exits` in turn, its
+/// `on_failure` agents held open, run through `run_phase` on `engine`.
+/// Returns the phase outcome and the engine once the phase ends.
+fn spawn_failing_teardown(
+    mut engine: WorkflowEngine,
+    exits: &[i32],
+    max_attempts: u32,
+) -> tokio::task::JoinHandle<(WorkflowEngine, PhaseOutcome)> {
+    use crate::data::workflow_definition::TeardownStep;
+    use crate::engine::agent_runtime::background::ExecOutput;
+    struct Shell(Arc<Mutex<VecDeque<i32>>>);
+    impl AgentExec for Shell {
+        fn exec(
+            &self,
+            _: &str,
+            _: Option<&HashMap<String, String>>,
+        ) -> Result<ExecOutput, EngineError> {
+            let exit_code = self.0.lock().unwrap().pop_front().unwrap_or(0);
+            Ok(ExecOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code,
+            })
+        }
+    }
+    let exits = Arc::new(Mutex::new(VecDeque::from(exits.to_vec())));
+    tokio::spawn(async move {
+        let teardown = [TeardownStep::RunShell {
+            command: "npm test".into(),
+            env: None,
+        }];
+        let config = crate::data::workflow_definition::RemediationConfig {
+            prompt: "fix it".into(),
+            agent: Some("claude".into()),
+            model: None,
+            max_attempts,
+        };
+        engine.declare_phase_steps(&[], &teardown).unwrap();
+        let outcome = tokio::task::block_in_place(|| {
+            engine.run_phase(PhaseKind::Teardown, &teardown, &[], &[Some(config)], |_| {
+                Ok(Box::new(Shell(exits.clone())) as Box<dyn AgentExec>)
+            })
+        })
+        .unwrap();
+        (engine, outcome)
+    })
+}
+
+/// Wait for the next `on_failure` agent to be launched.
+async fn remediation_agent_launched(launches: &mut tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let name = tokio::time::timeout(Duration::from_secs(5), launches.recv())
+        .await
+        .expect("the on_failure agent launched");
+    assert_eq!(name.as_deref(), Some("__on_failure__"));
+}
+
+/// Wait for the next `on_failure` agent to be launched and watched.
+async fn remediation_agent_watched(
+    launches: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    trace: &Arc<Mutex<Trace>>,
+) {
+    remediation_agent_launched(launches).await;
+    subscribed(trace).await;
+}
+
+/// #145: under yolo a teardown `on_failure` agent counts down like a step,
+/// for a `done` report and for silence, even when a Ctrl-W was pressed while
+/// nothing could answer it. Setup and teardown have no control board, so a
+/// request made there is dropped; it must not wait in the queue and dismiss
+/// the agent's countdown the moment it starts, after which nothing restarts
+/// it and teardown never goes on. Expiry stops the agent and the failed
+/// command is retried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn teardown_on_failure_countdown_survives_a_board_request_nobody_answered() {
+    use ProgramState::{Done, Working};
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::teardown_on_failure_countdown_survives_a_board_request_nobody_answered",
+    ));
+    let quiet = Duration::from_millis(400);
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let advance = Arc::new(Mutex::new(HashSet::new()));
+    let requests = Arc::new(Mutex::new(None));
+    let (started, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(environment(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut engine = WorkflowEngine::new(
+        &session,
+        WorkflowSpec::new(definition(false)).with_work_item_context(None),
+        WorkflowEngineDeps {
+            frontend: Box::new(CountdownFrontend {
+                events: events_tx,
+                interacting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                cancel: Arc::new(Mutex::new(HashSet::new())),
+                requests: requests.clone(),
+                action: Arc::new(Mutex::new(NextAction::Dismiss)),
+                advance: advance.clone(),
+            }),
+            agent_factory: Box::new(Runtime {
+                trace: trace.clone(),
+                hold: true,
+                started,
+            }),
+        },
+    )
+    .unwrap();
+    engine.set_yolo(true);
+    let ctrl_w = || {
+        let sender = requests.lock().unwrap().clone().expect("engine attached");
+        sender
+            .send(EngineRequest::OpenControlBoard {
+                step_name: String::new(),
+                launch_id: None,
+            })
+            .unwrap();
+    };
+    let report = |event: StuckEvent| {
+        let sender = trace.lock().unwrap().reports["__on_failure__"].clone();
+        sender.send(event).unwrap();
+    };
+    // Pressed before teardown, e.g. while the final step's board was opening.
+    ctrl_w();
+    // The command fails, fails again after the first repair, then passes.
+    let phase = spawn_failing_teardown(engine, &[3, 4, 0], 2);
+
+    // Attempt one: the agent works, then reports `done` and stays alive.
+    remediation_agent_watched(&mut launches, &trace).await;
+    ctrl_w();
+    report(reported(Working, None));
+    report(reported(Done, Some("fixed")));
+    let label = next_event_after(&mut events, "started:").await;
+    assert!(label.starts_with("on_failure: "), "{label}");
+    let seen = events_within(&mut events, quiet).await;
+    assert!(
+        !seen.iter().any(|e| e.starts_with("finished:")),
+        "an unanswered Ctrl-W dismissed the `done` countdown: {seen:?}"
+    );
+    assert!(seen.contains(&format!("tick:{label}")), "{seen:?}");
+    advance.lock().unwrap().insert(label.clone());
+    next_event(&mut events, &format!("finished:{label}")).await;
+
+    // Attempt two: the agent never reports and goes silent.
+    remediation_agent_watched(&mut launches, &trace).await;
+    ctrl_w();
+    report(StuckEvent::Stuck);
+    next_event(&mut events, &format!("started:{label}")).await;
+    let seen = events_within(&mut events, quiet).await;
+    assert!(
+        !seen.iter().any(|e| e.starts_with("finished:")),
+        "an unanswered Ctrl-W dismissed the silence countdown: {seen:?}"
+    );
+    advance.lock().unwrap().insert(label.clone());
+
+    let (_engine, outcome) = tokio::time::timeout(Duration::from_secs(10), phase)
+        .await
+        .expect("teardown went on after the countdowns expired")
+        .unwrap();
+    assert!(!outcome.any_failed, "the second retry passed");
+    let t = trace.lock().unwrap();
+    assert_eq!(t.launched, ["__on_failure__", "__on_failure__"]);
+    assert_eq!(t.stopped, ["__on_failure__", "__on_failure__"]);
+    drop(t);
+    s.finish();
+}
+
+/// #145: with nobody attending, a teardown `on_failure` agent is bounded by
+/// the step countdowns without `--yolo` too, for a `done` report and for
+/// silence, so an unattended run never waits for a person. An attended run
+/// without yolo still leaves the agent to its user: nothing counts down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unattended_teardown_on_failure_counts_down_without_yolo() {
+    use ProgramState::{Done, Working};
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::unattended_teardown_on_failure_counts_down_without_yolo",
+    ));
+    let quiet = Duration::from_millis(400);
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(environment(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for unattended in [true, false] {
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let advance = Arc::new(Mutex::new(HashSet::new()));
+        let (started, mut launches) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = WorkflowEngine::new(
+            &session,
+            WorkflowSpec::new(definition(false)).with_work_item_context(None),
+            WorkflowEngineDeps {
+                frontend: Box::new(CountdownFrontend {
+                    events: events_tx,
+                    interacting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    cancel: Arc::new(Mutex::new(HashSet::new())),
+                    requests: Arc::new(Mutex::new(None)),
+                    action: Arc::new(Mutex::new(NextAction::Dismiss)),
+                    advance: advance.clone(),
+                }),
+                agent_factory: Box::new(Runtime {
+                    trace: trace.clone(),
+                    hold: true,
+                    started,
+                }),
+            },
+        )
+        .unwrap();
+        engine.set_non_interactive(unattended);
+        // An attended run without yolo does not listen: a send may find no
+        // receiver.
+        let report = |event: StuckEvent| {
+            let sender = trace.lock().unwrap().reports["__on_failure__"].clone();
+            let _ = sender.send(event);
+        };
+        let phase = spawn_failing_teardown(engine, &[3, 4, 0], 2);
+
+        if !unattended {
+            remediation_agent_launched(&mut launches).await;
+            next_event(&mut events, "launch:__on_failure__").await;
+            report(reported(Working, None));
+            report(reported(Done, Some("fixed")));
+            report(StuckEvent::Stuck);
+            let seen = events_within(&mut events, quiet).await;
+            assert!(
+                !seen.iter().any(|e| e.starts_with("started:")),
+                "an attended run without yolo counted down: {seen:?}"
+            );
+            // Its user closes each agent.
+            for held in trace.lock().unwrap().held.drain(..) {
+                let _ = held.send(0);
+            }
+            remediation_agent_launched(&mut launches).await;
+            for held in trace.lock().unwrap().held.drain(..) {
+                let _ = held.send(0);
+            }
+            let (_engine, outcome) = tokio::time::timeout(Duration::from_secs(10), phase)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!outcome.any_failed);
+            assert!(trace.lock().unwrap().stopped.is_empty());
+            continue;
+        }
+        remediation_agent_watched(&mut launches, &trace).await;
+        report(reported(Working, None));
+        report(reported(Done, Some("fixed")));
+        let label = next_event_after(&mut events, "started:").await;
+        advance.lock().unwrap().insert(label.clone());
+        next_event(&mut events, &format!("finished:{label}")).await;
+
+        remediation_agent_watched(&mut launches, &trace).await;
+        report(StuckEvent::Stuck);
+        next_event(&mut events, &format!("started:{label}")).await;
+        advance.lock().unwrap().insert(label.clone());
+
+        let (_engine, outcome) = tokio::time::timeout(Duration::from_secs(10), phase)
+            .await
+            .expect("teardown went on with nobody attending")
+            .unwrap();
+        assert!(!outcome.any_failed, "the second retry passed");
+        assert_eq!(
+            trace.lock().unwrap().stopped,
+            ["__on_failure__", "__on_failure__"]
+        );
+    }
+    s.finish();
+}
+
 /// #126, poll_ci remediation: republishing the agent's CI fix runs each commit
 /// and push command as its own titled run of the step window, closed before
 /// the next one (and before the retry) — never an untitled window that the

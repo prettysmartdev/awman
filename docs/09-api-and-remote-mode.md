@@ -554,6 +554,8 @@ Force non-interactive mode even when a TTY is available. Useful for:
 
 `--yolo` works without a terminal, and its stuck detection keeps unattended runs from stalling: when a step produces no output for the stuck timeout (`agents.stuckTimeout`, default `30s`), a 60-second countdown starts, reported on stderr every 10 seconds, and the step advances when it expires.
 
+A setup or teardown [`on_failure` agent](05-workflows.md#step-remediation-with-on_failure) is bounded the same way in every headless run, with or without `--yolo`: it is stopped 10 seconds after it reports `done`, or 60 seconds after it goes quiet, and the failed step is then retried.
+
 ```sh
 # CI: no explicit --headless needed; awman detects the headless context
 awman exec workflow aspec/workflows/feature-impl.toml --work-item 0042 --yolo
