@@ -44,8 +44,7 @@ pub fn build(
         output_dir: Some(output),
         session: crate::command::launch::SessionLaunchFlags {
             non_interactive: true,
-            // The frontend's default, as ordinary dispatch applies it. A default
-            // never authorizes a strict-mode agent.
+            // The frontend's default, as ordinary dispatch applies it.
             yolo: ModeRequest {
                 value: crate::command::dispatch::projections::raw_args::frontend_bool_default(
                     frontend, "yolo",

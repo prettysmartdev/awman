@@ -38,7 +38,7 @@ fn forks(home: &Path) -> Vec<String> {
                 .to_str()?
                 .strip_suffix(".toml")?
                 .to_owned();
-            name.contains("-fork-").then_some(name)
+            aw_forks::parts(&name).is_some().then_some(name)
         })
         .collect();
     names.sort();
@@ -63,8 +63,11 @@ impl Verification {
     // No path-based exception to the project overlap rule. Only this
     // launch's exact read-only files, each inside the mount it was read from.
     pub(crate) fn allows(&self, a: &OverlaySpec, b: &OverlaySpec) -> bool {
-        a.container_path != b.container_path
-            && (self.configs.contains(a) || self.configs.contains(b))
+        a.container_path != b.container_path && (self.reads(a) || self.reads(b))
+    }
+    /// Whether `mount` is one of this launch's read-only reviewed files.
+    pub(crate) fn reads(&self, mount: &OverlaySpec) -> bool {
+        self.configs.contains(mount)
     }
     pub fn verify(&self) -> Result<(), EngineError> {
         self.plan.unchanged(&self.approved)
@@ -107,10 +110,11 @@ impl super::AdmittedAwManifest {
         };
         let mut lines = Vec::new();
         for home in self.1.lock().unwrap().drain(..) {
-            for made in forks(&home.host) {
-                if home.before.contains(&made) {
-                    continue;
-                }
+            let made = forks(&home.host)
+                .into_iter()
+                .filter(|made| !home.before.contains(made));
+            // One launch cannot push out everything kept before it.
+            for made in made.take(aw_forks::CAP / 4) {
                 let read = |extension: &str| {
                     let file = Path::new("manifests").join(format!("{made}.{extension}"));
                     aw_inputs::file(&home.host, &file, &trust, TEXT_LIMIT)
@@ -237,7 +241,7 @@ impl super::AdmittedAwManifest {
             }
         }
         // aw checks these files only for a manifest with a trust record of its
-        // own. Mounted read-only, the reviewed bytes are what every hook reads.
+        // own. Mounted read-only, the reviewed file cannot be rewritten in place.
         let mut configs = Vec::new();
         for guest in &snapshot.files {
             let (map, rel) = actual.mapping(guest)?;

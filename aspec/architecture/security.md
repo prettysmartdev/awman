@@ -111,7 +111,8 @@ manifest selector (`-m`, `AW_MANIFEST`) `..` may appear anywhere, because aw get
 the resolved path. In a manifest's own hook and plugin paths, which aw resolves
 itself, `..` may only lead the path (`../shared/x.wasm`): after a directory name
 it is refused, since a link there could make aw read another file than the
-reviewed one. Upstream following a symlinked explicit manifest does not relax any
+reviewed one. For the same reason a process hook's configuration file reached
+through an `fs` grant whose host is written with `..` is refused. Upstream following a symlinked explicit manifest does not relax any
 of this. A selection that awman cannot inspect (for
 example a manifest that exists only in the image) is refused, not assumed
 approved.
@@ -156,7 +157,8 @@ the load source and does not mount them read-only. Instead:
 
 The resulting guarantee: when the container is created, the manifest, its lock
 and every input it names are byte-identical to what was approved, and the
-referenced process configuration stays so for the whole run. From then on aw
+referenced process configuration files cannot be rewritten in place during the
+run (a replacement made beside one is seen by the next launch's check). From then on aw
 applies its own rules for a manifest that changes while it runs. A change that
 aw's classifier treats as widening what the agent can do is asked about in a
 terminal chat (automation sees a blocked question and never advances) and refused

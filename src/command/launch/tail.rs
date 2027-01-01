@@ -173,12 +173,10 @@ impl LaunchTail {
         if let Some(prelaunch) = self.prelaunch.take() {
             prelaunch.settle(outcome.is_err(), frontend);
         }
-        for text in self.aw_manifest.take().iter().flat_map(|m| m.keep_forks()) {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Info,
-                text,
-            });
-        }
+        crate::command::commands::aw_manifest_trust::keep_forks(
+            self.aw_manifest.take().as_deref(),
+            frontend,
+        );
         let unconfirmed_resume =
             self.observe_native && !self.native_stream.exact_resume_confirmed();
         if unconfirmed_resume {

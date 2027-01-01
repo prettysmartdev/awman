@@ -941,12 +941,10 @@ impl AgentExecutionFactory for CommandLayerFactory {
             let ended = workspaces.launches.remove(&handle.id);
             workspaces.steps.retain(|_, id| id != &handle.id);
             let kept = ended.and_then(|w| w.options.aw_manifest);
-            for text in kept.iter().flat_map(|m| m.keep_forks()) {
-                self.shared.lock().unwrap().write_message(UserMessage {
-                    level: MessageLevel::Info,
-                    text,
-                });
-            }
+            crate::command::commands::aw_manifest_trust::keep_forks(
+                kept.as_deref(),
+                &mut self.shared.clone(),
+            );
         }
         Box::pin(async move {
             if let Some(profile) = profile {

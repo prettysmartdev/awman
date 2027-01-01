@@ -24,10 +24,13 @@ pub fn dir(data_home: &Path, worktree: &Path) -> PathBuf {
         .join(super::hash::sha256_hex(path.to_string_lossy().as_bytes()))
 }
 
-/// `name` as `(base, n)` when it is `<base>-fork-<n>`.
-fn parts(name: &str) -> Option<(&str, u32)> {
+/// `name` as `(base, n)` when it is `<base>-fork-<n>`. An agent chose the
+/// base and awman prints it, so only plain file-name characters count.
+pub fn parts(name: &str) -> Option<(&str, u32)> {
     let (base, n) = name.rsplit_once("-fork-")?;
-    (!base.is_empty()).then_some(())?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    (name.len() <= 64 && base.starts_with(|c: char| c.is_ascii_alphanumeric())).then_some(())?;
+    (base.chars().all(plain) && n.chars().all(|c| c.is_ascii_digit())).then_some(())?;
     Some((base, n.parse().ok()?))
 }
 
@@ -67,6 +70,8 @@ pub fn keep(store: &Path, made: &str, manifest: &[u8], lock: &[u8]) -> Result<St
         .map_or(1, |n| n + 1);
     let name = format!("{base}-fork-{next}");
     // The lock first: a manifest is only ever listed with its lock in place.
+    // One left without its manifest by an interrupted keep is replaced.
+    let _ = std::fs::remove_file(store.join(format!("{name}.lock")));
     for (extension, bytes) in [("lock", lock), ("toml", manifest)] {
         let path = store.join(format!("{name}.{extension}"));
         create_private_file_new(&path)?
@@ -109,7 +114,15 @@ mod tests {
             keep(&store, "team-fork-7", b"m", b"l").unwrap(),
             "team-fork-1"
         );
-        assert!(keep(&store, "default", b"m", b"l").is_err());
+        for not_a_fork in ["default", "x;$(id);-fork-1", "-fork-1", "a-fork-+1"] {
+            assert!(keep(&store, not_a_fork, b"m", b"l").is_err());
+        }
+        std::fs::write(store.join("team-fork-2.lock"), b"interrupted").unwrap();
+        assert_eq!(
+            keep(&store, "team-fork-1", b"m", b"l").unwrap(),
+            "team-fork-2"
+        );
+        std::fs::remove_file(store.join("team-fork-2.toml")).unwrap();
         assert_eq!(
             std::fs::read(store.join("workspace-fork-2.lock")).unwrap(),
             b"l"

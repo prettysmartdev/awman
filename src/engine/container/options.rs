@@ -1255,6 +1255,7 @@ impl ResolvedContainerOptions {
             if a.container_path.starts_with("/workspace/repos")
                 && !expected.contains(a)
                 && !expected.iter().any(|owner| self.exclusion_pair(owner, a))
+                && !self.aw_verification.as_ref().is_some_and(|g| g.reads(a))
             {
                 return Err(bad(
                     "only the project's repositories may be mounted under /workspace/repos",
@@ -1284,6 +1285,10 @@ impl ResolvedContainerOptions {
                     std::fs::canonicalize(&b.host_path).unwrap_or_else(|_| b.host_path.clone());
                 if a.permission != b.permission
                     && !git_pair
+                    && !self
+                        .aw_verification
+                        .as_ref()
+                        .is_some_and(|guard| guard.allows(a, b))
                     && (ah.starts_with(&bh) || bh.starts_with(&ah))
                 {
                     return Err(bad(

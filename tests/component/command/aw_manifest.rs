@@ -880,6 +880,18 @@ fn parent_directories_resolve_inside_the_mounts() {
         hook("sub/../../shared/x.wasm"),
     )
     .unwrap();
+    // A process file reached through a grant written with `..`: aw follows
+    // links in the grant before it applies the `..`.
+    fs::write(s.work().join("shared/.mcp.json"), "{}").unwrap();
+    fs::write(
+        s.work().join("team/grant.toml"),
+        format!(
+            "{MINIMAL}\n[[hook]]\nname = \"mcp\"\nsource = \"aw:mcp@0.3\"\nconfig = {{ file = \
+             \".mcp.json\" }}\npermissions = {{ process = [\"npx\"], fs = [{{ host = \
+             \"{{cwd}}/team/../shared\", mode = \"ro\" }}] }}\n"
+        ),
+    )
+    .unwrap();
     let inspect = |manifest: &str| {
         let run = AgentRunOptions {
             agent_flags: Some(vec!["-m".into(), manifest.into()]),
@@ -900,6 +912,7 @@ fn parent_directories_resolve_inside_the_mounts() {
         "team/../../x.toml",
         "team/bad.toml",
         "team/named.toml",
+        "team/grant.toml",
     ] {
         let error = inspect(outside).err().unwrap();
         assert_eq!(error.code(), "aw_manifest_uninspectable", "{outside}");
@@ -1668,6 +1681,47 @@ fn a_fork_made_in_the_private_home_is_kept_and_runs_only_when_selected_and_appro
     assert_eq!(
         aw_forks::list(&store),
         ["workspace-fork-1", "workspace-fork-2"]
+    );
+    s.finish();
+}
+
+/// Without an aw home on the host aw uses a private empty one, so a fork made
+/// there is kept like any other. A name awman would not print is not a fork.
+#[cfg(unix)]
+#[test]
+fn a_fork_is_kept_when_the_host_has_no_aw_home() {
+    let s = crate::support::sandbox(
+        "command::aw_manifest::a_fork_is_kept_when_the_host_has_no_aw_home",
+    );
+    let e = engine(&s);
+    let session = super::settings_profiles::session(&s);
+    fs::write(s.work().join("aw.toml"), MINIMAL).unwrap();
+    let mut run = AgentRunOptions::default();
+    approve(&e, &session, &mut run);
+    let opts = e
+        .resolve_agent_options(&session, &agent(), &run, &Default::default())
+        .unwrap();
+    let home = opts
+        .overlays
+        .iter()
+        .find(|m| m.container_path.ends_with(".config/aw"))
+        .expect("a private aw home")
+        .host_path
+        .clone();
+    assert!(!s.home().join(".config/aw").exists() && !s.home().join(".aw").exists());
+    fs::create_dir_all(home.join("manifests")).unwrap();
+    for name in ["workspace-fork-1", "x;$(id);-fork-1"] {
+        for extension in ["toml", "lock"] {
+            fs::write(home.join(format!("manifests/{name}.{extension}")), MINIMAL).unwrap();
+        }
+    }
+    drop(opts);
+    assert_eq!(
+        run.aw_manifest.unwrap().keep_forks(),
+        [
+            "aw: kept fork workspace-fork-1 for this worktree. Run it with \
+          --agent-flag=--manifest=/opt/awman/aw-forks/workspace-fork-1.toml"
+        ]
     );
     s.finish();
 }

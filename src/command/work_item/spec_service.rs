@@ -646,6 +646,7 @@ pub async fn run_remote_spec_edit_with_overlays(
         &mut *frontend,
     )
     .map_err(|e| report(frontend, label, e))?;
+    let aw_manifest = run_opts.aw_manifest.clone();
     let host_path = prepared.draft.paths().host_path.clone();
     let container_path = prepared.draft.paths().container_path.display().to_string();
 
@@ -754,6 +755,7 @@ pub async fn run_remote_spec_edit_with_overlays(
     .await;
     frontend.wait_output_drained().await;
     frontend.finish_agent_session(outcome.exit_code());
+    crate::command::commands::aw_manifest_trust::keep_forks(aw_manifest.as_deref(), frontend);
 
     Ok(RemoteSpecEditEnd {
         execution: outcome.execution,

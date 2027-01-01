@@ -777,10 +777,14 @@ impl Plan {
                     ));
                 }
                 if let Some(p) = hook.referenced_host(file, dir, &self.cwd, &self.guest_home) {
+                    // aw follows links in a grant's host before it applies a `..`.
+                    if p.components().any(|c| c == std::path::Component::ParentDir) {
+                        return Err(refused(&p, "is reached through a grant written with .."));
+                    }
                     let p = normalized(&p)?;
                     let hash = self.read(&p, CONFIG_LIMIT)?.map(|b| digest(&b));
                     inventory.add("process-config", &p.to_string_lossy(), "", hash.as_deref());
-                    if hash.is_some() {
+                    if hash.is_some() && !files.contains(&p) {
                         files.push(p.clone());
                     }
                     inputs.push(p);

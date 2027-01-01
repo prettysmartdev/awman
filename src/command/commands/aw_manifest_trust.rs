@@ -83,6 +83,20 @@ fn review_with_access<F: AgentTrustFrontend + UserMessageSink + ?Sized>(
     Ok(())
 }
 
+/// After a launch ended, on every route: keep the forks aw made in it for
+/// the worktree and say how to run each.
+pub(crate) fn keep_forks<F: UserMessageSink + ?Sized>(
+    admitted: Option<&crate::engine::agent::aw::AdmittedAwManifest>,
+    frontend: &mut F,
+) {
+    for text in admitted.into_iter().flat_map(|m| m.keep_forks()) {
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Info,
+            text,
+        });
+    }
+}
+
 /// A future on the heap. Every agent's launch passes these checks, so they
 /// must not enlarge the shared launch futures, which are close to the default
 /// thread stack in unoptimized builds.

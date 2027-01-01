@@ -1937,6 +1937,7 @@ impl ExecWorkflowCommand {
             can_ask,
         )
         .await?;
+        let aw_manifest = run_opts.aw_manifest.clone();
         // The credentials step every launch shares (never a host refresh:
         // only a workflow step runs the pre-step guard).
         let credentials = crate::command::launch::credentials::resolve(
@@ -2220,6 +2221,11 @@ impl ExecWorkflowCommand {
         let mut g = shared.lock().unwrap();
         g.set_pty_active(false);
         g.replay_queued();
+        drop(g);
+        crate::command::commands::aw_manifest_trust::keep_forks(
+            aw_manifest.as_deref(),
+            &mut shared.clone(),
+        );
         waited.map_err(|error| CommandError::Other(format!("leader wait task failed: {error}")))?;
         if matches!(outcome, Ok(LeaderDriveOutcome::Exited(code)) if code != 0) {
             if let (Some(credential), Some(tail), Some(spec)) = (
