@@ -457,7 +457,12 @@ Any setup or teardown step can include an optional `on_failure` block that autom
 2. If the step has an `on_failure` block, awman launches a container with the configured agent and model
 3. The agent runs the remediation prompt and has full access to the same workdir as the failed step
 4. After the agent completes (regardless of success), the original step is retried
-   - Under `--yolo` (and `--dynamic`, which implies it), a remediation agent that goes quiet gets the same 60-second yolo countdown as any other agent in the workflow. When the countdown expires, the agent is stopped and the step is retried. Esc, Ctrl-W, or fresh output from the agent cancels the countdown and leaves the agent running. awman waits for the agent to stop before it retries the step, so the step never runs alongside the agent.
+   - Under `--yolo` (and `--dynamic`, which implies it), and in any run nobody attends (`--headless`, the API, a worker or Squad), a remediation agent that stays open gets the same countdowns as any other agent in the workflow:
+     - **10 seconds** after it reports `done` or `idle`, once it has been seen working.
+     - **60 seconds** after it goes quiet, for an agent that does not report its status.
+   - When a countdown expires, the agent is stopped and the step is retried. The retry decides whether the step passed, never the agent's report. awman waits for the agent to stop before it retries the step, so the step never runs alongside the agent.
+   - Esc or Ctrl-W on a countdown cancels it and leaves the agent running, as does fresh output during a silence countdown or a `working` report during a completion countdown. Setup and teardown have no Workflow Control Board, so Ctrl-W at any other moment there does nothing: it neither opens a board nor cancels a countdown that starts later.
+   - An attended run without `--yolo` starts no countdown: the agent stays open until you close it.
 5. If the retry succeeds, the workflow continues; if the retry still fails and `max_attempts` is exhausted, the step is marked failed and the phase continues (or stops, if the step sets `abort_on_failure`)
 
 **What you see in the TUI.** The terminal window follows the work: the failed setup or teardown shell's output stays visible until the step fails, its window then closes, and the remediation agent opens its own window. When the agent exits, the retry opens a fresh, titled window for the shell. A countdown dismissed during one attempt does not carry into the next; each attempt starts with its own state.
