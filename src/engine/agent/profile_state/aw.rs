@@ -71,13 +71,10 @@ const PAYLOAD_LIMIT: u64 = 512 * 1024 * 1024;
 /// Most hook-state and blob entries inspected in one session.
 #[cfg(unix)]
 const ENTRY_LIMIT: usize = 16 * 1024;
-/// A manifest's `env()` values all join the run's redaction set, and most are
-/// ordinary settings such as `1` or `default`. Only a value long enough to be
-/// a credential refuses a session whose record holds it.
+/// A manifest's `env()` values all join the run's redaction set, and many are
+/// ordinary settings such as `anthropic`. Only a value long enough to be a
+/// credential refuses a session whose record holds it.
 const RECORD_SECRET_MIN: usize = 16;
-/// Shorter values are left alone in the conversation and blobs: masking `1`
-/// or `true` there corrupts the history without protecting anything.
-const PAYLOAD_SECRET_MIN: usize = 8;
 
 fn invalid(field: &str) -> EngineError {
     EngineError::NativeResumeUnsupported {
@@ -648,7 +645,6 @@ pub(super) fn export(
 ) -> Result<BTreeMap<String, String>, EngineError> {
     let verdict = judge(run, redaction, hooks)?;
     let record_set = redaction.map(|r| r.at_least(RECORD_SECRET_MIN));
-    let payload_set = redaction.map(|r| r.at_least(PAYLOAD_SECRET_MIN));
     super::super::session_seed::copy_run_tree(
         run,
         tree,
@@ -661,7 +657,7 @@ pub(super) fn export(
             _ => selected(p),
         },
         &|p, b| {
-            let (Some(record), Some(payload)) = (&record_set, &payload_set) else {
+            let (Some(record), Some(payload)) = (&record_set, redaction) else {
                 return sanitize(p, b);
             };
             if p.ends_with("session.json") {
@@ -673,7 +669,7 @@ pub(super) fn export(
             sanitize(p, payload.redact_bytes(&b))
         },
     )?;
-    check_payloads(tree, payload_set.as_ref())?;
+    check_payloads(tree, redaction)?;
     if redaction.is_some_and(|r| r.is_retired()) {
         return Err(EngineError::Config("output_incomplete".into()));
     }

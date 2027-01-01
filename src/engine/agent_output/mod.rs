@@ -155,48 +155,6 @@ pub fn translator_for(format: AgentOutputFormat) -> Box<dyn AgentOutputTranslato
     }
 }
 
-/// Masking also hides bare numbers, and `{"n":***}` is no JSON: the agent's
-/// final result would be lost. Read such a masked number as `null`. A masked
-/// `is_error` is never guessed: that frame stays unreadable, so a failure
-/// cannot pass for a success. `None` when `line` needs no repair or has none.
-fn with_masked_numbers_as_null(line: &str) -> Option<String> {
-    use crate::engine::auth::redaction::RedactionSet;
-    let parses = |text: &str| serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok();
-    if !line.contains(RedactionSet::MARK) || parses(line) {
-        return None;
-    }
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(first) = rest.chars().next() {
-        let end = if first == '"' {
-            let mut escaped = false;
-            let close = rest[1..].find(|c| {
-                let closes = c == '"' && !escaped;
-                escaped = c == '\\' && !escaped;
-                closes
-            })?;
-            close + 2
-        } else if "{}[],:".contains(first) || first.is_whitespace() {
-            first.len_utf8()
-        } else {
-            rest.find(|c: char| "{}[],:\"".contains(c) || c.is_whitespace())
-                .unwrap_or(rest.len())
-        };
-        let (token, after) = rest.split_at(end);
-        if first != '"' && token.contains(RedactionSet::MARK) {
-            let key = out.trim_end().strip_suffix(':').map(str::trim_end);
-            if key.is_some_and(|key| key.ends_with("\"is_error\"")) {
-                return None;
-            }
-            out.push_str("null");
-        } else {
-            out.push_str(token);
-        }
-        rest = after;
-    }
-    parses(&out).then_some(out)
-}
-
 /// Redact complete input before the translator trims, removes controls or
 /// bounds an activity summary. The shared set includes JSON escaped forms.
 pub fn translator_for_redacted(
@@ -204,7 +162,6 @@ pub fn translator_for_redacted(
     redaction: crate::engine::auth::redaction::RedactionSet,
 ) -> Box<dyn AgentOutputTranslator> {
     struct Redacted {
-        structured: bool,
         inner: Box<dyn AgentOutputTranslator>,
         redaction: crate::engine::auth::redaction::RedactionSet,
     }
@@ -213,18 +170,13 @@ pub fn translator_for_redacted(
             self.inner.native_observation()
         }
         fn feed_line(&mut self, stream: OutputStream, line: &str) -> Vec<Translated> {
-            let line = self.redaction.redact(line);
-            let repaired = (self.structured && stream == OutputStream::Stdout)
-                .then(|| with_masked_numbers_as_null(&line))
-                .flatten();
-            self.inner.feed_line(stream, &repaired.unwrap_or(line))
+            self.inner.feed_line(stream, &self.redaction.redact(line))
         }
         fn finish(&mut self) -> Vec<Translated> {
             self.inner.finish()
         }
     }
     Box::new(Redacted {
-        structured: format.is_structured(),
         inner: translator_for(format),
         redaction,
     })
@@ -305,42 +257,6 @@ pub fn container_status_message(status: &crate::engine::agent_runtime::AgentStat
 #[cfg(test)]
 mod redaction_tests {
     use super::*;
-
-    /// A masked number is skipped, and nothing else about a frame is guessed.
-    #[test]
-    fn a_masked_number_keeps_the_result_and_a_masked_error_flag_never_succeeds() {
-        let observe = |secret: &str, result: &str| {
-            let set = crate::engine::auth::redaction::RedactionSet::new();
-            set.add(crate::data::secret::SecretString::new(secret));
-            let mut t = translator_for_redacted(AgentOutputFormat::ClaudeStreamJson, set);
-            t.feed_line(OutputStream::Stdout, result);
-            t.native_observation()
-        };
-        let o = observe(
-            "32",
-            r#"{"type":"result","is_error":false,"n":[32, 3200,-32.5],"result":"a \" 32, b"}"#,
-        );
-        assert!(o.completed, "{o:?}");
-        assert_eq!(o.final_message.as_deref(), Some("a \" ***, b"));
-        for (secret, result) in [
-            ("true", r#"{"type":"result","is_error":true,"result":"x"}"#),
-            ("ru", r#"{"type":"result","is_error" : true,"result":"x"}"#),
-            (
-                "32",
-                r#"{"type":"result","is_error":false,"n":32,"result":"x""#,
-            ),
-            (
-                "32",
-                r#"{"type":"result","is_error":false,"n":32,"result":32}"#,
-            ),
-        ] {
-            let o = observe(secret, result);
-            assert!(!o.completed, "{secret} {result}: {o:?}");
-        }
-        let o = observe("32", r#"{"type":"result","is_error":true,"n":32}"#);
-        assert!(o.failed && !o.completed, "{o:?}");
-    }
-
     #[test]
     fn summaries_redact_before_truncation_trimming_and_control_removal() {
         let set = crate::engine::auth::redaction::RedactionSet::new();

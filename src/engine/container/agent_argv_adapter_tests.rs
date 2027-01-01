@@ -1048,49 +1048,6 @@ fn env_grant_values_are_frozen_with_their_redaction_before_launch() {
     assert!(!format!("{options:?}").contains("synthetic-selected-value"));
 }
 
-/// An on/off setting is neither masked nor named for a reattach. Only these
-/// exact values are settings, and a value sent as a secret never is one.
-#[test]
-fn on_off_env_grants_are_not_secrets_but_the_same_secret_value_is() {
-    use crate::data::{config::env::EnvSnapshot, secret::SecretString};
-    use crate::engine::container::options::{ContainerOption, EnvVar, OUTPUT_SECRET_ENV_LABEL};
-    let resolve = |value: &str| {
-        let env = EnvSnapshot::from_full_env(
-            [
-                ("SWITCH".into(), value.to_owned()),
-                ("TOKEN".into(), "synthetic-token".into()),
-            ]
-            .into(),
-        );
-        let grant = |name: &str| ContainerOption::EnvPassthrough(EnvVar(name.into()));
-        ResolvedContainerOptions::resolve_in([grant("SWITCH"), grant("TOKEN")], &env).unwrap()
-    };
-    let names = |options: &ResolvedContainerOptions| {
-        let label = |(key, _): &&(String, String)| key == OUTPUT_SECRET_ENV_LABEL;
-        options.labels.iter().find(label).unwrap().1.clone()
-    };
-    for value in ["0", "1", "true", "false"] {
-        let mut options = resolve(value);
-        let printed = format!("{value} synthetic-token");
-        assert_eq!(
-            options.output_redaction.redact(&printed),
-            format!("{value} ***")
-        );
-        assert_eq!(names(&options), "TOKEN");
-        options
-            .env_overrides
-            .push(("PIN".into(), SecretString::new(value)));
-        options.register_output_secrets();
-        assert_eq!(options.output_redaction.redact(&printed), "*** ***");
-        assert_eq!(names(&options), "PIN,TOKEN");
-    }
-    for value in ["2", "10", "01", "True", "on", "1 "] {
-        let options = resolve(value);
-        assert_eq!(options.output_redaction.redact(value), "***", "{value:?}");
-        assert_eq!(names(&options), "SWITCH,TOKEN");
-    }
-}
-
 #[test]
 fn claude_seed_is_separate_from_variadic_directory_options() {
     for prompt in [
