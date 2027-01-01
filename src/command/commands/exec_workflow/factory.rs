@@ -737,9 +737,6 @@ impl CommandLayerFactory {
         )
         .await?;
         run_opts.profile_state = profile.get().map(|p| p.run_state());
-        if let (Some(p), Some(manifest)) = (profile.get_mut(), &run_opts.aw_manifest) {
-            p.bind_aw_manifest(manifest)?;
-        }
         run_opts.settings_profile_name = profile.get().map(|p| p.execution_binding().name);
         if let Some(warning) = &credentials.warning {
             self.shared.lock().unwrap().write_message(UserMessage {
@@ -952,11 +949,17 @@ impl AgentExecutionFactory for CommandLayerFactory {
                     native: crate::command::launch::NativeTurn::Unobserved,
                 }
                 .turn_state();
-                if let Err(error) = profile.leave(self.engines.runtime.clone(), turn).await {
-                    self.shared.lock().unwrap().write_message(UserMessage {
+                let notices = match profile.leave(self.engines.runtime.clone(), turn).await {
+                    Ok(m) => {
+                        crate::command::commands::launch_policy::settings_profile::exit_notices(&m)
+                    }
+                    Err(error) => vec![UserMessage {
                         level: MessageLevel::Warning,
                         text: format!("settings profile remains closing: {error}"),
-                    });
+                    }],
+                };
+                for notice in notices {
+                    self.shared.lock().unwrap().write_message(notice);
                 }
             }
         })

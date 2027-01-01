@@ -2791,7 +2791,7 @@ fn write_host_in(root: &std::path::Path, rel: &str, text: &str) {
 
 #[cfg(unix)]
 #[test]
-fn aw_discovery_validation_and_hook_qualification_are_independent() {
+fn aw_discovery_validates_sessions_and_never_keeps_hook_state() {
     use awman::data::fs::path_guard::TrustedBase;
     use awman::engine::agent::profile_state::resume_manifest;
     use std::fs;
@@ -2832,15 +2832,9 @@ fn aw_discovery_validation_and_hook_qualification_are_independent() {
     );
     let stage = s.tmp().join("stage");
     create_private_dir(&stage.join("tree")).unwrap();
-    let snapshot = spec
-        .export_qualified(
-            &run,
-            &stage,
-            None,
-            &[("approvals".into(), "gate-ask".into())].into(),
-        )
-        .unwrap();
+    let snapshot = spec.export(&run, &stage).unwrap();
     assert_eq!(snapshot.sessions, std::slice::from_ref(&native));
+    assert_eq!(snapshot.report.hooks, ["approvals".to_owned()].into());
     let tree = stage.join("tree");
     let retained = tree.join(".local/state/aw/sessions").join(id);
     assert!(!retained.join("hooks").exists());
@@ -2858,20 +2852,14 @@ fn aw_discovery_validation_and_hook_qualification_are_independent() {
     secrets.add(awman::engine::auth::credential::SecretString::new(
         "private-token",
     ));
-    let hooks = [("approvals".into(), "gate-ask".into())].into();
     let redacted = spec
-        .export_qualified(&run, &integrity, Some(&secrets), &hooks)
+        .export_redacted(&run, &integrity, Some(&secrets))
         .unwrap();
     assert_eq!(redacted.sessions, std::slice::from_ref(&native));
     let retained_blob = integrity
         .join("tree")
         .join(blob.strip_prefix(&run).unwrap());
     assert_eq!(fs::read(retained_blob).unwrap(), b"***");
-    let other = s.tmp().join("other");
-    create_private_dir(&other.join("tree")).unwrap();
-    let unsupported = spec.export(&run, &other).unwrap();
-    assert!(unsupported.sessions.is_empty());
-    assert!(unsupported.refused[id].contains("approvals"));
     fs::write(&record, vec![b' '; 16385]).unwrap();
     assert_eq!(
         spec.list_sessions(&run).unwrap(),
@@ -2906,13 +2894,13 @@ fn aw_refuses_one_session_and_purges_the_rest_of_a_stopped_run() {
         )
         .unwrap();
         fs::write(dir(n).join("conversation.jsonl"), "{\"version\":1}\n{}\n").unwrap();
-        fs::write(dir(n).join("hooks/gate/always-by-origin"), "[]").unwrap();
+        fs::write(dir(n).join("hooks/gate/always-by-origin"), "SECRET-VALUE").unwrap();
         fs::write(dir(n).join("lock"), "").unwrap();
     }
     let outside = s.tmp().join("outside");
     create_private_dir(&outside).unwrap();
     fs::write(outside.join("kept"), "host file").unwrap();
-    // 1 and 9 are sound. Each other session has one defect.
+    // 2, 3, 4 and 7 have one defect each. Hook state, whatever it is, is none.
     fs::write(dir(2).join("session.json"), "{}").unwrap();
     fs::write(dir(3).join("session.json"), vec![b' '; 16385]).unwrap();
     fs::write(dir(4).join("conversation.jsonl"), "not a header\n").unwrap();
@@ -2924,21 +2912,22 @@ fn aw_refuses_one_session_and_purges_the_rest_of_a_stopped_run() {
         dir(7).join("blobs").join("a".repeat(64)),
     )
     .unwrap();
-    fs::write(dir(8).join("hooks/gate/deny-list"), "SECRET-VALUE").unwrap();
+    create_private_dir(&dir(8).join("hooks/kit%3Ajournal\n")).unwrap();
     symlink(&outside, state.join("sessions").join(id(10))).unwrap();
     symlink(&outside, dir(9).join("extra")).unwrap();
     symlink(&outside, state.join("logs")).unwrap();
     create_private_dir(&state.join("trust")).unwrap();
     fs::write(state.join("trust/record.json"), "{}").unwrap();
 
-    let hooks = [("gate".into(), "gate-ask".into())].into();
-    let sound = [1, 9].map(|n| NativeSessionId::parse(&id(n)).unwrap());
+    fs::remove_dir_all(dir(9).join("hooks")).unwrap();
+    symlink(&outside, dir(9).join("hooks")).unwrap();
+    let sound = [1, 5, 6, 8, 9].map(|n| NativeSessionId::parse(&id(n)).unwrap());
     let check = |stage: &str| {
         let stage = s.tmp().join(stage);
         create_private_dir(&stage.join("tree")).unwrap();
-        let snapshot = spec.export_qualified(&run, &stage, None, &hooks).unwrap();
+        let snapshot = spec.export(&run, &stage).unwrap();
         assert_eq!(snapshot.sessions, sound);
-        for n in [1, 9] {
+        for n in [1, 5, 6, 8, 9] {
             let kept = stage.join("tree/.local/state/aw/sessions").join(id(n));
             let mut names: Vec<_> = fs::read_dir(kept)
                 .unwrap()
@@ -2947,20 +2936,19 @@ fn aw_refuses_one_session_and_purges_the_rest_of_a_stopped_run() {
             names.sort();
             assert_eq!(names, ["conversation.jsonl", "session.json"]);
         }
-        snapshot.refused
+        snapshot.report
     };
-    let refused = check("before");
+    let report = check("before");
     assert_eq!(
-        refused.keys().cloned().collect::<Vec<_>>(),
-        (2..=8).map(id).collect::<Vec<_>>()
+        report.refused.keys().cloned().collect::<Vec<_>>(),
+        [2, 3, 4, 7].map(id)
     );
-    for n in [5, 6, 8] {
-        assert!(refused[&id(n)].starts_with("aw_hook_state_unqualified"));
-    }
-    assert!(refused[&id(8)].contains("gate/deny-list"));
-    assert!(!format!("{refused:?}").contains("SECRET-VALUE"));
+    // Names only, escaped; what cannot be listed is named too.
+    let named = ["(unreadable)", "gate", "kit:journal\\n", "loose"].map(String::from);
+    assert_eq!(report.hooks, named.into());
+    assert!(!format!("{report:?}").contains("SECRET-VALUE"));
 
-    assert_eq!(spec.purge_excluded(&run, None, &hooks).unwrap(), refused);
+    assert_eq!(spec.purge_excluded(&run, None).unwrap(), report);
     assert_eq!(fs::read(outside.join("kept")).unwrap(), b"host file");
     let names = |dir: &std::path::Path| {
         let mut names: Vec<_> = fs::read_dir(dir)
@@ -2971,16 +2959,16 @@ fn aw_refuses_one_session_and_purges_the_rest_of_a_stopped_run() {
         names
     };
     assert_eq!(names(&state), ["sessions"]);
-    assert_eq!(names(&state.join("sessions")), [id(1), id(9)]);
+    assert_eq!(names(&state.join("sessions")), [1, 5, 6, 8, 9].map(id));
     assert_eq!(names(&dir(9)), ["conversation.jsonl", "session.json"]);
     // A later pass, for example after a crash, reaches the same result.
-    assert!(spec.purge_excluded(&run, None, &hooks).unwrap().is_empty());
-    assert!(check("after").is_empty());
+    assert_eq!(spec.purge_excluded(&run, None).unwrap(), Default::default());
+    assert_eq!(check("after"), Default::default());
 
     // The guest cannot aim the purge at a host directory.
     fs::remove_dir_all(state.join("sessions")).unwrap();
     symlink(&outside, state.join("sessions")).unwrap();
-    let _ = spec.purge_excluded(&run, None, &hooks);
+    let _ = spec.purge_excluded(&run, None);
     assert_eq!(fs::read(outside.join("kept")).unwrap(), b"host file");
 }
 
@@ -3033,18 +3021,15 @@ fn aw_history_survives_ordinary_env_values() {
     ] {
         secrets.add(SecretString::new(value));
     }
-    let hooks = Default::default();
     let stage = s.tmp().join("stage");
     create_private_dir(&stage.join("tree")).unwrap();
-    let snapshot = spec
-        .export_qualified(&run, &stage, Some(&secrets), &hooks)
-        .unwrap();
+    let snapshot = spec.export_redacted(&run, &stage, Some(&secrets)).unwrap();
     assert_eq!(snapshot.sessions, [NativeSessionId::parse(&id(1)).unwrap()]);
     assert_eq!(
-        snapshot.refused.keys().cloned().collect::<Vec<_>>(),
+        snapshot.report.refused.keys().cloned().collect::<Vec<_>>(),
         [id(2)]
     );
-    assert!(!format!("{:?}", snapshot.refused).contains(credential));
+    assert!(!format!("{:?}", snapshot.report).contains(credential));
     let kept = stage.join("tree/.local/state/aw/sessions").join(id(1));
     let json = |path: std::path::PathBuf| -> serde_json::Value {
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
@@ -3064,10 +3049,108 @@ fn aw_history_survives_ordinary_env_values() {
         .exists());
 
     // The purge of a stopped run judges the same way.
-    let refused = spec.purge_excluded(&run, Some(&secrets), &hooks).unwrap();
+    let refused = spec.purge_excluded(&run, Some(&secrets)).unwrap().refused;
     assert_eq!(refused.keys().cloned().collect::<Vec<_>>(), [id(2)]);
     assert!(dir(1).join("session.json").exists());
     assert!(!dir(2).exists());
+}
+
+/// The end of an aw run names what was not kept and how to go on, and its
+/// sessions open again by a prefix that is theirs alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_aw_run_ends_with_its_resume_line_and_resumes_by_prefix() {
+    use awman::command::commands::launch_policy::settings_profile::exit_notices;
+    use std::fs;
+    let s = TestSandbox::new();
+    let session = session(&s);
+    let runtime = Runtime::new();
+    let def = first_party("aw").unwrap();
+    let agent = AgentName::new("aw").unwrap();
+    let open = |id: Option<&str>| {
+        let request = request("review", id);
+        let (session, agent, def, runtime) = (&session, &agent, &def, runtime.clone());
+        async move {
+            let run = AgentRunOptions::default();
+            enter(session, agent, &request, &run, def, runtime).await
+        }
+    };
+    let texts = |m: &ProfileManifest| {
+        let notices = exit_notices(m).into_iter();
+        notices.map(|n| n.text).collect::<Vec<_>>()
+    };
+    const A: &str = "0193f3c2-0000-7000-8000-00000000000a";
+    const B: &str = "0193f3c2-0000-7000-8000-00000000000b";
+    const LONE: &str = "0193f3c9-0000-7000-8000-00000000000d";
+    const BAD: &str = "0193f3c3-0000-7000-8000-00000000000c";
+    let record = include_str!("../../fixtures/aw/sessions/state/sessions/0193f3c2-0000-7000-8000-00000000000a/session.json");
+    let p = open(None).await.unwrap().unwrap();
+    let sessions = p.run_state().run_dir.join(".local/state/aw/sessions");
+    for id in [A, B, LONE, BAD] {
+        let dir = sessions.join(id);
+        for hook in ["status-usage", "journal"] {
+            create_private_dir(&dir.join("hooks").join(hook)).unwrap();
+            fs::write(dir.join("hooks").join(hook).join("state"), "x").unwrap();
+        }
+        fs::write(dir.join("session.json"), record.replace(A, id)).unwrap();
+        fs::write(dir.join("conversation.jsonl"), "{\"version\":1}\n").unwrap();
+    }
+    fs::write(sessions.join(BAD).join("conversation.jsonl"), "{}\n").unwrap();
+    let m = p
+        .leave(runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    let resume = |id: &str| {
+        format!(
+            "To resume this conversation: awman chat --agent aw --settings-profile review \
+             --agent-session {id}"
+        )
+    };
+    assert_eq!(
+        texts(&m),
+        [
+            format!(
+                "These aw sessions were not kept. The others in settings profile review can be \
+                 resumed.\n{BAD}: unsafe or unsupported aw session conversation header. Start a \
+                 new session or restore a valid profile"
+            ),
+            "aw conversations were kept without hook state. These hooks start fresh on resume: \
+             journal, status-usage"
+                .into(),
+            resume(A),
+            resume(B),
+            resume(LONE),
+        ]
+    );
+    for (given, why) in [
+        ("0193f3c", "first 8 or more characters"),
+        ("0193F3C2", "first 8 or more characters"),
+        ("0193f3c2x", "first 8 or more characters"),
+        ("last", "first 8 or more characters"),
+        ("0193f3c2", "names more than one session"),
+        (
+            "0193f3c4",
+            "settings profile review has no session 0193f3c4",
+        ),
+        ("0193f3c3", "conversation header"),
+    ] {
+        let error = open(Some(given)).await.err().unwrap().to_string();
+        assert!(error.contains(why), "{given}: {error}");
+    }
+    // Another profile's sessions are never looked at.
+    let other = request("other", Some(A));
+    let run = AgentRunOptions::default();
+    assert!(enter(&session, &agent, &other, &run, &def, runtime.clone())
+        .await
+        .is_err());
+    let p = open(Some(&LONE[..8])).await.unwrap().unwrap();
+    assert_eq!(p.agent_session().unwrap().as_str(), LONE);
+    let m = p
+        .leave(runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    // Only the session of this run, and nothing was lost this time.
+    assert_eq!(texts(&m), [resume(LONE)]);
 }
 
 /// A stopped aw run that cannot be reduced to history is discarded at once,

@@ -4,8 +4,8 @@ use super::{
 };
 use crate::data::{
     aw_manifest::{
-        digest, tree_digest, Inventory, Lock, Manifest, Plugin, PluginTree, Selector,
-        COMPONENT_LIMIT, CONFIG_LIMIT, TEXT_LIMIT,
+        digest, tree_digest, Inventory, Lock, Manifest, Selector, COMPONENT_LIMIT, CONFIG_LIMIT,
+        TEXT_LIMIT,
     },
     config::{
         effective::Layer,
@@ -16,6 +16,7 @@ use crate::data::{
         agent_trust::{AwManifestTrustStore, TrustKey},
         aw_inputs,
         data_paths::data_home,
+        overlay_paths::OverlayPathResolver,
         safe_tree::{host_copy_skips, TreeTrust},
     },
     session::{AgentName, Session},
@@ -25,7 +26,7 @@ use crate::engine::{
     error::EngineError,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt::Write,
     path::{Path, PathBuf},
     sync::Arc,
@@ -48,8 +49,8 @@ pub(super) const FORBIDDEN: &[&str] = &[
     "XDG_DATA_HOME",
     "XDG_CACHE_HOME",
 ];
-/// Role locations awman sets itself for every launch.
-const OWNED: &[&str] = &["AW_STATE_DIR", "AW_CACHE_DIR", "AW_DATA_DIR"];
+/// aw's own long options that take no value.
+const SWITCHES: &[&str] = &["--fork", "--stdio", "--verbose", "--help", "--version"];
 
 #[derive(Clone)]
 pub(super) struct Mapping {
@@ -95,7 +96,6 @@ pub(super) struct Snapshot {
     /// A workspace manifest whose sibling lock is absent or misses a hook.
     unlocked: bool,
     pub inputs: Vec<PathBuf>,
-    pub hooks: BTreeMap<String, String>,
     pub relocated: bool,
 }
 
@@ -173,18 +173,33 @@ impl Review {
     }
 }
 
+/// `path` without `.` and `..`, before any check against the mounts.
 fn normalized(path: &Path) -> Result<PathBuf, Refusal> {
     if !path.is_absolute()
         || path
             .to_str()
             .is_none_or(|s| s.contains(['\0', '\\']) || s.len() > 4096)
-        || path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
     {
         return Err(unsafe_input(path));
     }
-    Ok(path.components().collect())
+    Ok(OverlayPathResolver::normalize_lexically(path))
+}
+
+/// `base` joined with a manifest's own reference, which aw resolves itself.
+/// `..` may only lead it: after a directory name aw would follow a link there
+/// and read another file than the one reviewed. (The selector needs no such
+/// rule: aw is started with the resolved path.)
+fn joined(base: &Path, reference: &str) -> Result<PathBuf, Refusal> {
+    let path = base.join(reference);
+    let mut named = false;
+    for part in Path::new(reference).components() {
+        match part {
+            std::path::Component::ParentDir if named => return Err(unsafe_input(&path)),
+            std::path::Component::Normal(_) => named = true,
+            _ => {}
+        }
+    }
+    normalized(&path)
 }
 
 fn selectors(
@@ -215,69 +230,53 @@ fn selectors(
             ));
         }
     }
-    for name in OWNED {
-        if requested.iter().any(|s| s == name) {
-            return Err(conflict(
-                name,
-                "awman sets this location for every launch. Remove the env() overlay",
-            ));
-        }
-    }
     let (selector, remaining) = Selector::parse(&flags, value("AW_MANIFEST"))
         .map_err(|reason| conflict("--manifest", reason))?;
-    if remaining
-        .iter()
-        .any(|f| f.split('=').next() == Some("--cache-dir"))
-    {
+    // One rule for a role location, whether an env() overlay or a flag moves it.
+    let moved = |env: &str, flag: &str| {
+        requested.iter().any(|name| name == env)
+            || remaining.iter().any(|f| f.split('=').next() == Some(flag))
+    };
+    if moved("AW_CACHE_DIR", "--cache-dir") {
         return Err(conflict(
-            "--cache-dir",
-            "aw runs precompiled code from its cache, so awman sets this location for every launch",
+            "AW_CACHE_DIR",
+            "aw runs precompiled code from its cache, so awman sets this location for every \
+             launch. Remove the env() overlay or --cache-dir",
         ));
     }
-    if (run.profile_state.is_some() || run.settings_profile_name.is_some())
-        && remaining
-            .iter()
-            .any(|f| matches!(f.split('=').next(), Some("--state-dir" | "--data-dir")))
-    {
-        return Err(conflict(
-            "--state-dir",
-            "remove state and data overrides when using a profile",
-        ));
+    if run.profile_state.is_some() || run.settings_profile_name.is_some() {
+        for (env, flag) in [
+            ("AW_STATE_DIR", "--state-dir"),
+            ("AW_DATA_DIR", "--data-dir"),
+        ] {
+            if moved(env, flag) {
+                return Err(conflict(
+                    env,
+                    &format!(
+                        "a settings profile keeps aw's sessions. Remove the env() overlay or {flag}"
+                    ),
+                ));
+            }
+        }
     }
-    // A directory or log file can itself be called "test" or "run".
-    // Only consume core options. Hook arity depends on the selected manifest.
-    // Never consume a switch as a value, including the end-of-options marker.
+    // A long option takes the word after it, which can itself be called "run"
+    // or "test". Only the manifest tells which hook options are switches, so a
+    // word that is left over is refused whatever it says: after a switch, aw
+    // could read `run NAME` as another manifest than the reviewed one.
     let mut args = remaining.iter().peekable();
     while let Some(f) = args.next() {
-        if matches!(
-            f.as_str(),
-            "--add-dir" | "--log-file" | "--state-dir" | "--data-dir"
-        ) {
-            args.next_if(|value| !value.starts_with('-'));
-            continue;
-        }
-        if matches!(
-            f.as_str(),
-            "init"
-                | "add"
-                | "check"
-                | "ls"
-                | "new"
-                | "test"
-                | "inspect"
-                | "update"
-                | "trust"
-                | "cache"
-                | "explain"
-                | "run"
-                | "--"
-                | "--home"
-        ) || f.starts_with("--home=")
-        {
+        let home = f.split('=').next() == Some("--home");
+        if home || f == "--" || !f.starts_with('-') {
             return Err(conflict(
                 "agent flags",
-                "use --manifest for a path or AW_MANIFEST for a name",
+                &format!(
+                    "{f:?} is not an option or its value. Use --manifest for a path or \
+                     AW_MANIFEST for a name"
+                ),
             ));
+        }
+        if f.starts_with("--") && !f.contains('=') && !SWITCHES.contains(&f.as_str()) {
+            args.next_if(|value| !value.starts_with('-'));
         }
     }
     let config = session.effective_config();
@@ -558,66 +557,7 @@ fn resume_error(why: &str) -> EngineError {
     }
 }
 
-fn qualified_components(m: &Manifest) -> BTreeMap<String, String> {
-    let mut hooks = BTreeMap::new();
-    // The defaults are first-party only while the admitted manifest
-    // actually retains them. An explicit hook always overrides a default.
-    let removed = m.aw.get("remove").and_then(toml::Value::as_array);
-    if m.aw.get("defaults").and_then(toml::Value::as_bool) != Some(false)
-        && !removed.is_some_and(|names| names.iter().any(|v| v.as_str() == Some("gate")))
-    {
-        hooks.insert("gate".into(), "gate-ask".into());
-    }
-    let mut explicit = BTreeSet::new();
-    for hook in &m.hook {
-        hooks.remove(&hook.name);
-        if !explicit.insert(&hook.name) {
-            continue;
-        }
-        if hook.path.is_some() {
-            continue;
-        }
-        if let Some((component, version)) = hook
-            .source
-            .as_deref()
-            .and_then(|s| s.strip_prefix("aw:"))
-            .and_then(|s| s.split_once('@'))
-        {
-            if matches!(component, "gate-ask" | "skills" | "context-system")
-                && matches!(version, "0.3" | "0.3.0")
-            {
-                hooks.insert(hook.name.clone(), component.to_owned());
-            }
-        }
-    }
-    hooks
-}
-
-/// Whether aw itself supplies the plugin's `<name>:skills` hook. A plugin can
-/// ship its own component under that name, whose state awman does not know.
-fn builtin_skills(plugin: &Plugin, metadata: &serde_json::Value, tree: &PluginTree) -> bool {
-    let ships_one = metadata
-        .pointer("/extensions/dev.prettysmart.aw/hooks")
-        .is_some_and(|hooks| {
-            hooks
-                .as_array()
-                .is_none_or(|hooks| hooks.iter().any(|h| h["name"] == "skills"))
-        });
-    plugin.skills != Some(false)
-        && !plugin.hooks.contains_key("skills")
-        && !ships_one
-        && tree.keys().any(|path| {
-            path.strip_prefix("skills/")
-                .and_then(|rest| rest.split_once('/'))
-                .is_some_and(|(_, file)| file == "SKILL.md")
-        })
-}
-
 impl AdmittedAwManifest {
-    /// State qualification comes from exactly the bytes in the approved inventory.
-    pub fn history_hooks(&self) -> &BTreeMap<String, String> {
-        &self.0.snapshot.hooks
-    }
     pub(crate) fn check_profile(&self, run: &AgentRunOptions) -> Result<(), EngineError> {
         let plan = &self.0.plan;
         if plan.profiled != run.profile_state.is_some()
@@ -744,8 +684,6 @@ impl Plan {
         if manifest.hook.len() > 64 || manifest.plugin.len() > 32 {
             return Err(unsafe_input(&path));
         }
-        let mut hooks = qualified_components(&manifest);
-        let explicit: BTreeSet<_> = manifest.hook.iter().map(|h| h.name.clone()).collect();
         let relocated = manifest.aw.contains_key("paths");
         let lock_path = path.with_extension("lock");
         let lock_text = self
@@ -790,7 +728,7 @@ impl Plan {
                 names.insert(name);
             }
             if let Some(local) = &hook.path {
-                let p = normalized(&dir.join(local))?;
+                let p = joined(dir, local)?;
                 let pinned = lock.pinned(&hook, local);
                 if !pinned && !self.mapping(&p)?.0.settings {
                     return Err(Refusal::Unpinned(format!("{:?} {p:?}", hook.name)));
@@ -832,7 +770,7 @@ impl Plan {
         }
         for plugin in manifest.plugin {
             let root = match (&plugin.path, &plugin.name) {
-                (Some(s), None) => normalized(&dir.join(s))?,
+                (Some(s), None) => joined(dir, s)?,
                 (None, Some(s)) if !s.contains('/') => normalized(
                     &self
                         .guest_home
@@ -865,10 +803,6 @@ impl Plan {
             let name = metadata["name"]
                 .as_str()
                 .ok_or_else(|| unsafe_input(&root))?;
-            let skills = format!("{name}:skills");
-            if builtin_skills(&plugin, &metadata, &tree.entries) && !explicit.contains(&skills) {
-                hooks.insert(skills, "skills".into());
-            }
             // Plugin process-file overrides would require resolving a second
             // (plugin-private) namespace. Don't claim coverage for it.
             if plugin
@@ -936,7 +870,6 @@ impl Plan {
         let hash = inventory.digest();
         writeln!(review,"workspace {workspace:?} input {manifest:?}\nManifest text (escaped)\n{text:?}\nInventory SHA-256 {hash}").unwrap();
         Ok(Snapshot {
-            hooks,
             relocated,
             path,
             files,

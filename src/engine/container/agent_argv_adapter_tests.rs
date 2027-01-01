@@ -850,6 +850,21 @@ fn aw_refuses_inexpressible_modes_tools_and_owned_flags() {
             "{flag}"
         );
     }
+    // The user may choose how aw asks. Only --yolo allows everything.
+    let yolo = AgentRunOptions {
+        yolo: Some(YoloMode::Enabled),
+        ..Default::default()
+    };
+    for (flags, run, accepted) in [
+        (s(&["--approval", "ask"]), &request, true),
+        (s(&["--approval=allowlist"]), &request, true),
+        (s(&["--approval", "allow-all"]), &request, false),
+        (s(&["--approval"]), &request, false),
+        (s(&["--approval=ask"]), &yolo, false),
+    ] {
+        let result = def.reconcile_agent_flags_for_plan(run, flags.clone(), "agents.flags");
+        assert_eq!(result.is_ok(), accepted, "{flags:?}");
+    }
     let flags = s(&[
         "--manifest=/workspace/aw.toml",
         "--append-system=keep --stdio literal",

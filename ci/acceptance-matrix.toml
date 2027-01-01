@@ -570,10 +570,10 @@ status = "covered"
 gate = "pr"
 tests = [
   "awman-cli::component data::agent_profiles::aw_profile_metadata_is_bounded_and_never_confers_approval",
-  "awman-cli::component command::settings_profiles::aw_discovery_validation_and_hook_qualification_are_independent",
+  "awman-cli::component command::settings_profiles::aw_discovery_validates_sessions_and_never_keeps_hook_state",
   "awman-cli::component command::settings_profiles::aw_refuses_one_session_and_purges_the_rest_of_a_stopped_run",
   "awman-cli::component command::settings_profiles::an_aw_run_that_cannot_be_reduced_is_not_left_in_a_closing_profile",
-  "awman-cli::component command::aw_manifest::only_aws_own_plugin_skills_hook_qualifies",
+  "awman-cli::component command::settings_profiles::an_aw_run_ends_with_its_resume_line_and_resumes_by_prefix",
   "awman-cli::component command::native_resume::aw_fresh_container_resumes_owned_uuid_using_recorded_settings",
 ]
 

@@ -4,7 +4,7 @@ use crate::data::setup_step::SetupStep;
 use crate::data::{
     config::env::EnvSnapshot,
     fs::AuthPathResolver,
-    message::{UserMessage, UserMessageSink},
+    message::{MessageLevel, UserMessage, UserMessageSink},
     session::SessionOpenOptions,
 };
 use crate::engine::overlay::OverlayEngine;
@@ -241,6 +241,53 @@ async fn failed_greetings_do_not_stop_other_agents_and_share_one_failure_row() {
         .messages
         .iter()
         .any(|m| m.text.contains("codex: not installed")));
+}
+
+/// Containers have their own aw, so a host without a usable one is no problem.
+#[tokio::test]
+async fn an_aw_host_check_that_cannot_run_is_skipped_and_a_failed_one_names_its_code() {
+    let sandbox = TestSandbox::for_test(TestCase::component(
+        "engine::ready::an_aw_host_check_that_cannot_run_is_skipped_and_a_failed_one_names_its_code",
+    ));
+    let skipped = StepStatus::Skipped;
+    let failed = |text: &str| StepStatus::Failed(text.into());
+    for (result, status, text) in [
+        (
+            LocalAgentPingResult::Declined("hook \"shell\" may run programs".into()),
+            skipped.clone(),
+            "aw: host check skipped (hook \"shell\" may run programs). This does not affect containers.",
+        ),
+        (
+            LocalAgentPingResult::NotInstalled,
+            skipped,
+            "aw: not installed on this machine. This does not affect containers.",
+        ),
+        (
+            LocalAgentPingResult::Error {
+                code: Some("AW0114".into()),
+            },
+            failed("aw: error AW0114 (run aw on this machine to see why)"),
+            "aw: error AW0114 (run aw on this machine to see why)",
+        ),
+        (
+            LocalAgentPingResult::Error { code: None },
+            failed("aw: error (run aw on this machine to see why)"),
+            "aw: error (run aw on this machine to see why)",
+        ),
+    ] {
+        let pinger = Arc::new(Pinger {
+            failures: HashMap::from([("aw".into(), result)]),
+            ..Default::default()
+        });
+        let mut engine = engine(&sandbox, "aw", pinger);
+        let mut frontend = Frontend::default();
+        engine.step(&mut frontend).await.unwrap();
+        assert_eq!(engine.summary().local_agent, status);
+        let message = frontend.messages.iter().find(|m| m.text == text);
+        let level = &message.unwrap_or_else(|| panic!("{text}")).level;
+        let quiet = status == StepStatus::Skipped;
+        assert_eq!(matches!(level, MessageLevel::Info), quiet, "{text}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

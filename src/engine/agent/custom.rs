@@ -187,6 +187,7 @@ pub fn convert(
             .unwrap_or_default(),
         deprecation_note: None,
         reserved_flags: &[],
+        reserved_flag_choices: &[],
         mode_refusals: Vec::new(),
         headless_only_flags: Vec::new(),
         headless_text_flags: Vec::new(),

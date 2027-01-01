@@ -164,6 +164,7 @@ impl Rig {
                     osc_enabled: options.osc,
                     native_channel: options.native,
                     delivery: true,
+                    done_is_ready: adapter(options.adapter).done_is_ready(),
                 },
                 adapter: adapter(options.adapter),
                 timeouts: timeouts(options.startup_secs),
@@ -1547,6 +1548,34 @@ async fn aw_guarded_turns_follow_recorded_status_and_never_claim_a_verified_resu
             }
         }
     }
+}
+
+/// After its first turn aw reports `done`, never `idle`. The chat takes the
+/// next task all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aw_takes_a_second_task_after_done() {
+    let mut rig = aw_rig("command::automation_admission::aw_takes_a_second_task_after_done");
+    let mut session = rig.session();
+    session
+        .handle_client_frame(TerminalClientFrame::TakeControl)
+        .unwrap();
+    rig.osc_state("app=aw:state=idle");
+    for (i, task) in ["first", "second"].into_iter().enumerate() {
+        let ready = rig.state();
+        assert_eq!(ready.state, AutomationState::Ready, "{task}");
+        let frames = rig.submit(&mut session, uuid::Uuid::new_v4(), ready.revision, task);
+        assert_eq!(refusal(&frames), None, "{task}");
+        assert_eq!(rig.written().len(), 1, "{task}");
+        rig.osc_state("app=aw:state=working");
+        // An agent at work still refuses a task.
+        let busy = rig.state().revision;
+        let early = rig.submit(&mut session, uuid::Uuid::new_v4(), busy, "early");
+        assert!(refusal(&early).is_some());
+        rig.osc_state("app=aw:state=done");
+        let result = rig.turns()[i].result.clone().unwrap();
+        assert_eq!(result.status, TurnStatus::CompletedUnverified);
+    }
+    assert!(rig.finish().failure.is_none());
 }
 
 /// Records of another program, unknown states and an unterminated `done`

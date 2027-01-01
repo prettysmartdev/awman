@@ -129,6 +129,7 @@ fn base(name: &str, display_name: &str) -> AgentDefinition {
         auth_env: Vec::new(),
         deprecation_note: None,
         reserved_flags: &[],
+        reserved_flag_choices: &[],
         mode_refusals: Vec::new(),
         headless_only_flags: Vec::new(),
         headless_text_flags: Vec::new(),
@@ -162,8 +163,9 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
                 reason: "agent 'aw' has no --plan mode. Use --read-only-workspace to protect the workspace".into(),
             }],
             reserved_flags: &[
-                "-s", "--stdio", "-p", "--prompt", "--message", "--resume", "--approval", "--",
+                "-s", "--stdio", "-p", "--prompt", "--message", "--resume", "--",
             ],
+            reserved_flag_choices: &[("--approval", &["ask", "allowlist"])],
             system_prompt_delivery: SystemPromptMode::AppendValue { flag: "--append-system".into() },
             session_storage_dirs: vec![SessionStorageDir {
                 home_relative_path: ".local/state/aw".into(),

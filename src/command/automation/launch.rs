@@ -365,6 +365,7 @@ pub fn start(request: StartRequest<'_>) -> Result<AutomationRun, CommandError> {
                 osc_enabled,
                 native_channel: request.interactive && request.channel.is_some(),
                 delivery: adapter.prompt_delivery() == PromptDelivery::BracketedPaste,
+                done_is_ready: adapter.done_is_ready(),
             },
             adapter,
             timeouts: timeouts.clone(),

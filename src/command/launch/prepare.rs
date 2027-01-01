@@ -131,7 +131,7 @@ pub(crate) async fn prepare(
     let mut base = base;
     if agent.as_str() == "aw" {
         base.command_secrets = engines.command_secrets();
-        base.native_session = intent.flags.profile.agent_session.clone();
+        base.native_session = tail.native_session();
         base.profile_state = tail.profile_run_state();
         base.host_copy = admitted.retry_policy.clone();
         apply_collected_overlays(admitted.collected.clone(), &mut base);
@@ -243,7 +243,7 @@ pub(crate) async fn prepare(
 
     // The complete run options. `--plan` suppresses inherited yolo/auto.
     let mut run_opts = AgentRunOptions {
-        native_session: intent.flags.profile.agent_session.clone(),
+        native_session: tail.native_session(),
         profile_state: tail.profile_run_state(),
         settings_profile_name: tail.profile().map(|p| p.execution_binding().name),
         host_copy: admitted.retry_policy.clone(),
@@ -296,7 +296,6 @@ pub(crate) async fn prepare(
     }
 
     // Interactive automation mounts its execution-private lifecycle channel.
-    tail.bind_aw_history(&run_opts)?;
     run_opts.automation_channel = match tail.profile() {
         Some(profile) if admitted.transport.withholds_task() => {
             crate::command::automation::launch::prepare_channel(

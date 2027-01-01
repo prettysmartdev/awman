@@ -542,6 +542,9 @@ pub struct AgentDefinition {
     pub deprecation_note: Option<String>,
     /// Selectors owned exclusively by the shared launch builder.
     pub reserved_flags: &'static [&'static str],
+    /// Values of a reserved flag that the user may still choose, as long as
+    /// no `--yolo` makes awman choose one.
+    pub reserved_flag_choices: &'static [(&'static str, &'static [&'static str])],
     /// Agent-specific refusal text for a mode it has no flags for.
     /// A mode without an entry gets a generic sentence.
     pub mode_refusals: Vec<ModeRefusal>,
@@ -878,8 +881,24 @@ impl AgentDefinition {
             origin,
             reason: reason.to_string(),
         };
-        for token in &agent_flags {
-            let selector = token.split('=').next().unwrap_or(token);
+        for (i, token) in agent_flags.iter().enumerate() {
+            let (selector, value) = match token.split_once('=') {
+                Some((selector, value)) => (selector, Some(value)),
+                None => (token.as_str(), agent_flags.get(i + 1).map(String::as_str)),
+            };
+            let choice = self.reserved_flag_choices.iter().find(|c| c.0 == selector);
+            if let Some((flag, values)) = choice {
+                if run.yolo.is_none() && value.is_some_and(|value| values.contains(&value)) {
+                    continue;
+                }
+                return Err(conflict(
+                    (*flag).into(),
+                    &format!(
+                        "choose {} here, and not together with --yolo. Only --yolo allows everything",
+                        values.join(" or ")
+                    ),
+                ));
+            }
             if let Some(flag) = self.reserved_flags.iter().find(|&&flag| {
                 selector == flag || (flag.len() == 2 && flag != "--" && selector.starts_with(flag))
             }) {

@@ -17,7 +17,7 @@ use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::command::project::worktree_guard::{LaunchMarker, PrelaunchWorktreeGuard};
 use crate::data::automation::CleanupStatus;
-use crate::data::fs::agent_profiles::{PublicationStatus, TurnStateAtExit};
+use crate::data::fs::agent_profiles::TurnStateAtExit;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::project::lease::ProjectUseLease;
 use crate::data::session::AgentName;
@@ -57,7 +57,7 @@ impl LaunchTail {
             worktree: None,
             _leases: Vec::new(),
             profile: None,
-            native_stream: NativeStream::new(intent.flags.profile.agent_session.clone()),
+            native_stream: NativeStream::new(None),
             observe_native: false,
             automation_finished: None,
             late_exit: None,
@@ -78,18 +78,14 @@ impl LaunchTail {
     }
     pub fn enter_profile(&mut self, profile: Option<ProfileSession>) {
         self.profile = profile;
-    }
-    pub fn bind_aw_history(
-        &mut self,
-        run: &crate::engine::agent::AgentRunOptions,
-    ) -> Result<(), CommandError> {
-        if let (Some(profile), Some(manifest)) = (&mut self.profile, &run.aw_manifest) {
-            profile.bind_aw_manifest(manifest)?;
-        }
-        Ok(())
+        self.native_stream = NativeStream::new(self.native_session());
     }
     pub fn profile(&self) -> Option<&ProfileSession> {
         self.profile.as_ref()
+    }
+    /// The full ID of the session to resume; the command may give a prefix.
+    pub fn native_session(&self) -> Option<NativeSessionId> {
+        self.profile()?.agent_session().cloned()
     }
     pub fn has_profile(&self) -> bool {
         self.profile.is_some()
@@ -235,19 +231,8 @@ impl LaunchTail {
                     );
                 }
                 Ok(m) if m.state.admits_writer() => {
-                    if let Some(why) = m
-                        .last_publication
-                        .as_ref()
-                        // A publication has a reason only for refused sessions.
-                        .filter(|p| matches!(p.status, PublicationStatus::Published))
-                        .and_then(|p| p.reason.as_deref())
-                    {
-                        frontend.write_message(UserMessage {
-                            level: MessageLevel::Warning,
-                            text: format!(
-                                "aw omitted sessions that cannot be resumed safely. {why}"
-                            ),
-                        });
+                    for notice in settings_profile::exit_notices(&m) {
+                        frontend.write_message(notice);
                     }
                 }
                 result => {

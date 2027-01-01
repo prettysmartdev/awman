@@ -418,7 +418,11 @@ fn unpinned_and_unsafe_inputs_are_refused() {
     fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(&lock, &path).unwrap();
     assert_eq!(error(), "aw_manifest_uninspectable");
-    for path in ["../outside.toml", "/opt/custom.toml"] {
+    for path in [
+        "../outside.toml",
+        "/workspace/../opt/custom.toml",
+        "/opt/custom.toml",
+    ] {
         let flags = AgentRunOptions {
             agent_flags: Some(vec!["--manifest".into(), path.into()]),
             ..Default::default()
@@ -808,11 +812,104 @@ fn awman_directory_is_named_once_from_the_final_mounts() {
     assert_eq!(dirs(&run), ["/awman", "test"]);
     run.agent_flags = Some(vec!["--log-file".into(), "check".into()]);
     assert!(e.inspect_aw(&session, &agent(), &run).is_ok());
-    run.agent_flags = Some(vec!["--model".into(), "run".into()]);
-    assert_eq!(
-        e.inspect_aw(&session, &agent(), &run).err().unwrap().code(),
-        "agent_mode_conflict"
+    s.finish();
+}
+
+/// `..` is resolved before the mounts are asked, so a path may take a detour
+/// and still has to end inside them.
+#[test]
+fn parent_directories_resolve_inside_the_mounts() {
+    let s = crate::support::sandbox(
+        "command::aw_manifest::parent_directories_resolve_inside_the_mounts",
     );
+    let e = engine(&s);
+    let session = super::settings_profiles::session(&s);
+    fs::create_dir(s.work().join("team")).unwrap();
+    fs::create_dir(s.work().join("shared")).unwrap();
+    fs::write(s.work().join("x.toml"), MINIMAL).unwrap();
+    fs::write(s.work().join("shared/x.wasm"), "component").unwrap();
+    let sum = "a".repeat(64);
+    let hook = |path: &str| {
+        format!("{MINIMAL}\n[[hook]]\nname = \"lint\"\npath = \"{path}\"\nsha256 = \"{sum}\"\n")
+    };
+    fs::write(s.work().join("team/aw.toml"), hook("../shared/x.wasm")).unwrap();
+    fs::write(s.work().join("team/bad.toml"), hook("../../x.wasm")).unwrap();
+    // `..` after a name: aw would follow a link there.
+    fs::write(
+        s.work().join("team/named.toml"),
+        hook("sub/../../shared/x.wasm"),
+    )
+    .unwrap();
+    let inspect = |manifest: &str| {
+        let run = AgentRunOptions {
+            agent_flags: Some(vec!["-m".into(), manifest.into()]),
+            ..Default::default()
+        };
+        e.inspect_aw(&session, &agent(), &run)
+    };
+    assert!(inspect("team/../x.toml")
+        .unwrap()
+        .body()
+        .contains("\"/workspace/x.toml\""));
+    assert!(inspect("team/aw.toml")
+        .unwrap()
+        .body()
+        .contains("\"/workspace/shared/x.wasm\" pinned"));
+    for outside in [
+        "../x.toml",
+        "team/../../x.toml",
+        "team/bad.toml",
+        "team/named.toml",
+    ] {
+        let error = inspect(outside).err().unwrap();
+        assert_eq!(error.code(), "aw_manifest_uninspectable", "{outside}");
+    }
+    s.finish();
+}
+
+/// A word after an option is its value, whatever it says. A word that is
+/// left over could make aw run another manifest than the reviewed one.
+#[test]
+fn option_values_are_never_read_as_subcommands() {
+    let s = crate::support::sandbox(
+        "command::aw_manifest::option_values_are_never_read_as_subcommands",
+    );
+    let e = engine(&s);
+    let session = super::settings_profiles::session(&s);
+    fs::write(s.work().join("aw.toml"), MINIMAL).unwrap();
+    let inspect = |flags: &[&str]| {
+        let run = AgentRunOptions {
+            agent_flags: Some(flags.iter().map(|f| f.to_string()).collect()),
+            ..Default::default()
+        };
+        e.inspect_aw(&session, &agent(), &run)
+    };
+    for flags in [
+        &["--model", "run"][..],
+        &["--model", "test", "--effort=check", "--fork"],
+        &["--log-file", "trust", "-v"],
+        &["--approval", "ask"],
+        &["--append-system", "update"],
+    ] {
+        assert!(inspect(flags).is_ok(), "{flags:?}");
+    }
+    for flags in [
+        &["run"][..],
+        &["run", "other"],
+        &["--fork", "run", "other"],
+        &["--verbose", "trust"],
+        &["--model=m", "test"],
+        &["--model", "m", "run"],
+        // Whether `--brief` takes a value or not, `other` is left over.
+        &["--brief", "run", "other"],
+        &["--model", "--", "run"],
+        &["--home", "/workspace"],
+        &["--home=/workspace"],
+        &["--cache-dir", "/workspace"],
+    ] {
+        let error = inspect(flags).err().unwrap();
+        assert_eq!(error.code(), "agent_mode_conflict", "{flags:?}");
+    }
     s.finish();
 }
 
@@ -872,6 +969,8 @@ fn fixed_locations_cannot_be_overridden_and_relocated_homes_are_reported() {
         "command::aw_manifest::fixed_locations_cannot_be_overridden_and_relocated_homes_are_reported",
     );
     s.env_mut().set("AW_HOME", "/synthetic/never-show");
+    s.env_mut().set("AW_STATE_DIR", "/srv/aw-state");
+    s.env_mut().set("AW_DATA_DIR", "/srv/aw-data");
     let e = engine(&s);
     let session = super::settings_profiles::session(&s);
     let missing = e
@@ -891,14 +990,33 @@ fn fixed_locations_cannot_be_overridden_and_relocated_homes_are_reported() {
     let warnings = review.warnings(&session, &Default::default()).join("\n");
     assert!(warnings.contains("AW_HOME") && !warnings.contains("never-show"));
 
-    for name in ["AW_STATE_DIR", "AW_CACHE_DIR", "AW_DATA_DIR"] {
-        let run = AgentRunOptions {
+    for (name, profiled, refused) in [
+        ("AW_CACHE_DIR", false, true),
+        ("AW_STATE_DIR", false, false),
+        ("AW_DATA_DIR", false, false),
+        ("AW_CACHE_DIR", true, true),
+        ("AW_STATE_DIR", true, true),
+        ("AW_DATA_DIR", true, true),
+    ] {
+        let mut run = AgentRunOptions {
             env_passthrough: Some(vec![name.into()]),
+            settings_profile_name: profiled
+                .then(|| awman::data::settings_profile::SettingsProfileName::parse("p").unwrap()),
             ..Default::default()
         };
-        let error = e.inspect_aw(&session, &agent(), &run).err().unwrap();
-        assert_eq!(error.code(), "agent_mode_conflict", "{name}");
-        assert!(error.to_string().contains(name), "{error}");
+        if refused {
+            let error = e.inspect_aw(&session, &agent(), &run).err().unwrap();
+            assert_eq!(error.code(), "agent_mode_conflict", "{name}");
+            assert!(error.to_string().contains(name), "{error}");
+            continue;
+        }
+        // The user's value reaches aw; awman's own default does not hide it.
+        approve(&e, &session, &mut run);
+        let options = e
+            .resolve_agent_options(&session, &agent(), &run, &Default::default())
+            .unwrap();
+        assert!(options.env_passthrough.iter().any(|v| v.0 == name));
+        assert!(!options.env_literal.iter().any(|v| v.key == name), "{name}");
     }
     let source = s.work().join("mounted");
     fs::create_dir(&source).unwrap();
@@ -916,53 +1034,6 @@ fn fixed_locations_cannot_be_overridden_and_relocated_homes_are_reported() {
             "aw_manifest_uninspectable",
             "{container}"
         );
-    }
-    s.finish();
-}
-
-/// A plugin may ship its own component as its `skills` hook. Its state is
-/// unknown to awman, so only the hook aw itself supplies qualifies.
-#[cfg(unix)]
-#[test]
-fn only_aws_own_plugin_skills_hook_qualifies() {
-    let s =
-        crate::support::sandbox("command::aw_manifest::only_aws_own_plugin_skills_hook_qualifies");
-    let e = engine(&s);
-    let session = super::settings_profiles::session(&s);
-    // The directory name differs from the plugin's own name, which aw uses.
-    let base = s.work().join("vendor");
-    fs::create_dir_all(base.join("skills/review")).unwrap();
-    let skill = base.join("skills/review/SKILL.md");
-    let own = r#"{"name":"kit","extensions":{"dev.prettysmart.aw":{"hooks":[{"name":"skills","path":"deny.wasm"}]}}}"#;
-    let plain = r#"{"name":"kit"}"#;
-    for (json, entry, has_skill, expected) in [
-        (plain, "", true, true),
-        (plain, "", false, false),
-        (plain, "skills=false", true, false),
-        (own, "", true, false),
-        (own, "skills=false\nhooks.skills={}", true, false),
-    ] {
-        fs::write(base.join("plugin.json"), json).unwrap();
-        if has_skill {
-            fs::write(&skill, "# skill").unwrap();
-        } else {
-            let _ = fs::remove_file(&skill);
-        }
-        fs::write(
-            s.work().join("aw.toml"),
-            format!("[aw]\nmanifest=1\n[[plugin]]\npath='vendor'\n{entry}\n"),
-        )
-        .unwrap();
-        let mut run = AgentRunOptions::default();
-        approve(&e, &session, &mut run);
-        let admitted = run.aw_manifest.unwrap();
-        let hooks = admitted.history_hooks();
-        assert_eq!(
-            hooks.contains_key("kit:skills"),
-            expected,
-            "{json} {entry:?} {hooks:?}"
-        );
-        assert!(!hooks.contains_key("vendor:skills"));
     }
     s.finish();
 }

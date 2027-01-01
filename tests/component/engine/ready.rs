@@ -464,31 +464,61 @@ async fn aw_only_pings_safe_host_setup_and_drops_hostile_selectors() {
     );
     let def = AgentRegistry::resolve(&env, &AgentName::new("aw").unwrap(), None).unwrap();
     let ping = HostAgentPinger::with_env(env.clone()).with_checkout_roots(vec![s.work()]);
-    assert_eq!(ping.ping(&def).await, LocalAgentPingResult::CouldNotRun);
+    let declined = |why: &str| LocalAgentPingResult::Declined(why.into());
+    assert_eq!(
+        ping.ping(&def).await,
+        declined("there is no default manifest")
+    );
     let dir = s.home().join(".aw/manifests");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("default.toml");
     let valid = include_str!("../../fixtures/aw/manifests/init-files/aw.toml");
-    for extra in [
-        format!("\n[aw.log]\nfile='{}'\n", s.work().display()),
-        format!("\n[aw.paths]\nstate='{}'\n", s.work().display()),
-        format!(
-            "\n[[hook]]\nname='hook'\npath='{}/code.wasm'\n",
-            s.work().display()
+    let paths = "the default manifest sets its own paths";
+    for (extra, why) in [
+        (format!("\n[aw.log]\nfile='{}'\n", s.work().display()), paths),
+        (format!("\n[aw.paths]\nstate='{}'\n", s.work().display()), paths),
+        (
+            format!(
+                "\n[[hook]]\nname='hook'\npath='{}/code.wasm'\n",
+                s.work().display()
+            ),
+            "hook \"hook\" has no component in the aw home",
         ),
-        format!("\n[[plugin]]\npath='{}'\n", s.work().display()),
+        (
+            "\n[[hook]]\nname='shell'\nsource='aw:shell@0.3'\npermissions={process=['*']}\n".into(),
+            "hook \"shell\" may run programs",
+        ),
+        (
+            "\n[[hook]]\nname='notes'\nsource='aw:memory@0.3'\npermissions={fs=[{host='{home}'}]}\n"
+                .into(),
+            "hook \"notes\" may use files outside the working directory",
+        ),
+        (
+            format!("\n[[plugin]]\npath='{}'\n", s.work().display()),
+            "the default manifest has plugins or too many hooks",
+        ),
     ] {
         std::fs::write(&path, format!("{valid}{extra}")).unwrap();
-        assert_eq!(ping.ping(&def).await, LocalAgentPingResult::CouldNotRun);
+        assert_eq!(ping.ping(&def).await, declined(why));
     }
     std::fs::write(&path, valid).unwrap();
-    for root in [dir.clone(), s.work().join("unavailable")] {
+    let apart = "the aw home is not apart from this workspace";
+    for (root, result) in [
+        (dir.clone(), declined(apart)),
+        (
+            s.work().join("unavailable"),
+            LocalAgentPingResult::CouldNotRun,
+        ),
+    ] {
         let refused =
             HostAgentPinger::with_env(env.clone()).with_checkout_roots(vec![s.work(), root]);
-        assert_eq!(refused.ping(&def).await, LocalAgentPingResult::CouldNotRun);
+        assert_eq!(refused.ping(&def).await, result);
     }
     std::os::unix::fs::symlink(s.work(), s.home().join(".aw/cache")).unwrap();
-    assert_eq!(ping.ping(&def).await, LocalAgentPingResult::CouldNotRun);
+    assert_eq!(
+        ping.ping(&def).await,
+        declined("the aw home cannot be read safely")
+    );
     std::fs::remove_file(s.home().join(".aw/cache")).unwrap();
     assert!(fake.calls().is_empty());
     let result = ping.ping(&def).await;
@@ -505,5 +535,15 @@ async fn aw_only_pings_safe_host_setup_and_drops_hostile_selectors() {
     }
     assert_eq!(calls[0].env["ANTHROPIC_API_KEY"], "synthetic");
     assert!(!calls[0].cwd.starts_with(s.work()));
+    // Only the code of aw's own error is kept.
+    fake.on(&["-p"])
+        .stderr("error[AW0114]: hook `anthropic` reads its config from ANTHROPIC_API_KEY\n")
+        .exit(2);
+    assert_eq!(
+        ping.ping(&def).await,
+        LocalAgentPingResult::Error {
+            code: Some("AW0114".into())
+        }
+    );
     s.finish();
 }

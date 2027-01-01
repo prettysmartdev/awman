@@ -491,14 +491,8 @@ aw trust --yes -m "$AW_MANIFEST"
     let gate = session.join("hooks/gate");
     awman::data::fs::private_files::create_private_dir(&gate).unwrap();
     std::fs::write(gate.join("always-by-origin"), b"[]").unwrap();
-    let snapshot = spec
-        .export_qualified(
-            &run,
-            &stage,
-            None,
-            &[("gate".to_owned(), "gate-ask".to_owned())].into(),
-        )
-        .unwrap();
+    let snapshot = spec.export(&run, &stage).unwrap();
+    assert!(snapshot.report.hooks.contains("gate"));
     assert_eq!(snapshot.sessions, before);
     spec.import(
         &awman::data::fs::path_guard::TrustedBase::resolve(&stage.join("tree")),
