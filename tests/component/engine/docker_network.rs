@@ -155,17 +155,62 @@ fn a_launch_that_loses_the_creation_race_joins_the_winners_network() {
     assert_eq!(w.calls(&["network", "create"]), [create]);
 }
 
-/// An old engine can make one network for each of two parallel requests.
+/// An old engine can make one network for each of two parallel requests, and
+/// starts no container while both are there.
 #[test]
-fn of_two_networks_every_launch_takes_the_oldest() {
-    let w = World::new("engine::docker_network::of_two_networks_every_launch_takes_the_oldest");
+fn of_two_networks_the_oldest_is_used_and_the_other_removed() {
+    let w = World::new(
+        "engine::docker_network::of_two_networks_the_oldest_is_used_and_the_other_removed",
+    );
     let label = json!({"awman": "true"});
     w.has(&[
         network('a', "2026-01-01T00:00:00.95Z", label.clone(), "false"),
-        network('b', "2026-01-01T00:00:00.9Z", label, "false"),
+        network('b', "2026-01-01T00:00:00.9Z", label.clone(), "false"),
     ]);
+    w.docker.on(&["network", "rm"]);
     w.launch().unwrap().kill().unwrap();
     assert_eq!(w.joined(), [id('b')]);
+    let removals = || w.calls(&["network", "rm"]);
+    assert_eq!(removals(), [["network".into(), "rm".into(), id('a')]]);
+
+    // None is removed when one of them is not awman's.
+    w.has(&[
+        network('a', "2026-01-01T00:00:00.95Z", json!({}), "false"),
+        network('b', "2026-01-01T00:00:00.9Z", label, "false"),
+    ]);
+    assert!(w.launch().is_err());
+    assert_eq!(removals().len(), 1);
+}
+
+/// Launches of one process never ask for two networks.
+#[test]
+fn parallel_launches_of_one_process_create_one_network() {
+    let w =
+        World::new("engine::docker_network::parallel_launches_of_one_process_create_one_network");
+    w.docker.on(&LIST);
+    w.docker
+        .on(&["network", "inspect", "bridge"])
+        .stdout("1400\n");
+    w.docker
+        .on(&["network", "create"])
+        .stdout("created\n")
+        .hold_until_released();
+    std::thread::scope(|scope| {
+        let launches =
+            [(); 4].map(|()| scope.spawn(|| w.launch().map(|container| container.kill())));
+        w.docker.wait_until_held(Duration::from_secs(20));
+        // Every launch has found nothing and waits for the one that creates.
+        awman_test_support::wait_for("the launches look", Duration::from_secs(20), || {
+            (w.calls(&LIST).len() == 5).then_some(())
+        });
+        w.has(&[ours('a')]);
+        w.docker.release();
+        for launch in launches {
+            launch.join().unwrap().unwrap().unwrap();
+        }
+    });
+    assert_eq!(w.calls(&["network", "create"]).len(), 1);
+    assert_eq!(w.joined(), [id('a'), id('a'), id('a'), id('a')]);
 }
 
 #[test]

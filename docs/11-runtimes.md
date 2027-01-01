@@ -71,10 +71,14 @@ that run without a network (`--network none`) don't join it.
   Engine 26 or later: earlier versions also give containers link-local IPv6 addresses,
   which these rules don't cover.
 - **Internet and DNS** work as on Docker's default network, including the daemon's `dns`
-  and `mtu` settings. Docker answers DNS in the container at `127.0.0.11` and forwards
-  the queries. If you turned on IPv6 for Docker's default network, that doesn't carry
-  over: containers on this network use IPv4.
+  and `mtu` settings. awman takes over the `mtu` when it creates the network, so after
+  you change it, remove the network with `docker network rm awman-agents`. Docker
+  answers DNS in the container at `127.0.0.11` and forwards the queries. If you turned on
+  IPv6 for Docker's default network, that doesn't carry over: containers on this network
+  use IPv4.
 - **Your machine:** see [Services on the host](#services-on-the-host).
+- **Your other containers**, those on Docker's default network included, can't be reached
+  at their own address. An agent reaches the ports they publish, through your machine.
 - **Containers an agent starts itself** with the [`docker()` overlay](08-overlays.md#docker)
   join the network the agent names, by default Docker's. To talk to them directly, the
   agent can create a network and connect its own container and the others to it.

@@ -11,6 +11,7 @@
 //! between the check and `docker run`; Docker then refuses the run.
 
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 
 use serde::Deserialize;
 
@@ -52,6 +53,13 @@ pub(super) fn ensure(cli: &ContainerCli) -> Result<Option<String>, EngineError> 
     if let Some(id) = find(cli)? {
         return Ok(Some(id));
     }
+    // The launches of this process ask one after the other, because an old
+    // engine can make a network for each; see `find`.
+    static CREATING: Mutex<()> = Mutex::new(());
+    let _creating = CREATING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(id) = find(cli)? {
+        return Ok(Some(id));
+    }
     let created = create(cli);
     // Another awman may have created it meanwhile, in which case Docker
     // refused ours. What exists now decides, not whose request won.
@@ -66,7 +74,9 @@ pub(super) fn ensure(cli: &ContainerCli) -> Result<Option<String>, EngineError> 
 }
 
 /// Docker Engine 24 and older can create two networks of one name when two
-/// clients ask at once. The oldest is used, so that all awman processes agree.
+/// clients ask at once, and then start no container on either of them, also
+/// when asked by ID. The oldest is kept, so that all awman processes agree,
+/// and the others are removed.
 fn find(cli: &ContainerCli) -> Result<Option<String>, EngineError> {
     let listed = query(
         cli,
@@ -99,7 +109,16 @@ fn find(cli: &ContainerCli) -> Result<Option<String>, EngineError> {
     for network in &networks {
         check(network)?;
     }
-    Ok(networks.into_iter().next().map(|network| network.id))
+    let mut ids = networks.into_iter().map(|network| network.id);
+    let oldest = ids.next();
+    for id in ids {
+        // Another awman may have removed it already. Docker keeps one that a
+        // container is on, and then says itself why ours does not start.
+        if let Err(error) = query(cli, &["network", "rm", &id]) {
+            tracing::warn!(%error, "a second network `{NETWORK_NAME}` was not removed");
+        }
+    }
+    Ok(oldest)
 }
 
 fn check(network: &Network) -> Result<(), EngineError> {
