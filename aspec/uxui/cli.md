@@ -987,7 +987,9 @@ skips. Docker and Apple build directly; builtin uses its source/builder policy
 and reports unavailable rebuilding explicitly.
 
 Setup audits (`init`, `ready --refresh`, and `project setup --audit`) select
-the agent definition's auto/edit mode when it declares one. For Codex this is
+the agent definition's auto/edit mode when it declares one. The mode is a default,
+so an agent without one (`aw`, Cursor, OpenCode 2.x) is audited too, with the "not
+applied" warning. For Codex this is
 `workspace-write`, so additional project directories are accepted and the
 target Dockerfile can be edited. Agents without auto support retain their
 normal approval behavior; audits never substitute yolo. Every launched project
@@ -1662,34 +1664,43 @@ overrides instead of loading an installed runtime.
 
 ## Native modes, preparation and automation options
 
-- **Starting mode and filesystem access are separate options.** `--plan`
-  selects only the agent's native starting mode (every first-party agent except
-  `aw`, which has no plan mode and refuses `--plan` and `--auto`, declares a mapping: Claude `--permission-mode plan`; Codex `--sandbox read-only`;
-  OpenCode 1.x `--agent plan`; OpenCode 2.x a private `default_agent` setting
-  interactively and `--agent plan` headlessly; Cursor `--mode plan`; Copilot
-  `--plan`; Cline `--plan`; Antigravity `--mode plan`). `--read-only-workspace`
-  (on `chat`, `exec prompt`, `exec workflow`) selects only a read-only workspace
-  mount. Neither reads the other's input; all four combinations are valid, and
-  awman adds no mode lock, so provider mode transitions in the same container
-  stay available. An explicit `--plan` conflicts with explicit `--auto` and
-  `--yolo`; an inherited yolo/auto level is suppressed with a notice.
-  A route that cannot deliver the mode (custom agent without a `[modes]`
-  delivery, an ACP agent that cannot select a mode, a runtime that cannot
-  carry it) is refused with `native_capability_unavailable` before image setup;
-  a contradictory provider selector in `--agent-flag`, `agents.flags` or mounted
-  configuration is `agent_mode_conflict` (usage error), and a mode the agent
-  cannot honour at all (OpenCode 1.x `--yolo`) is `agent_mode_unsupported`
-  (usage error, exit 2, stage `preflight`).
-  A custom agent whose definition sets `workspace.projects = false` is refused in every
-  named-project launch with `agent_projects_disabled` (exit 2, stage `preflight`, HTTP 409)
-  before any worktree, image, credential or container exists. A saved-but-unapplied capacity
-  increase is `capacity_saved_not_applied` (exit 1, HTTP 409): the saved limits stay and the
-  message names the reload command. A relayed remote failure keeps the host's `code`
-  and exit value; an unfamiliar code stays intact and maps to HTTP 500. A daemon that
-  refuses to start a frontend's instance sends the start failure's exit value in the
-  refusal body's optional `exit_code` field beside `{code, error}`; a client that
-  receives none (an older daemon) uses 1. A refused queue pick is `taken` or
-  `ineligible` (HTTP 409), or `queue_pick_failed`.
+- **Starting mode and filesystem access are separate options.** `--plan` selects
+  only the agent's native starting mode (every first-party agent except `aw`,
+  which has no plan mode and refuses `--plan`, declares a mapping: Claude
+  `--permission-mode plan`; Codex `--sandbox read-only`; OpenCode 1.x `--agent
+  plan`; OpenCode 2.x a private `default_agent` setting interactively and `--agent
+  plan` headlessly; Cursor `--mode plan`; Copilot `--plan`; Cline `--plan`;
+  Antigravity `--mode plan`). `--read-only-workspace` (on `chat`, `exec prompt`,
+  `exec workflow`) selects only a read-only workspace mount. Neither reads the
+  other's input; all four combinations are valid, and awman adds no mode lock, so
+  provider mode transitions in the same container stay available. An explicit
+  `--plan` conflicts with explicit `--auto` and `--yolo`; an inherited yolo/auto
+  level is suppressed with a notice. `--yolo` has one meaning for every agent,
+  including `aw`, Cursor and OpenCode 2.x: a yolo implied by the API or worker
+  default, `--dynamic` or Squad acts like an explicit one. Pulled worker jobs
+  always state `--yolo` or `--yolo=false` themselves. An agent without an
+  equivalent of `--auto` refuses an explicit `--auto` (`agent_mode_unsupported`);
+  a defaulted one is not applied, with a warning. The same rule covers a mode that
+  only this launch cannot deliver: an interactive OpenCode 2.x session with
+  `--model` uses an interface without mode flags, so an explicit `--yolo` is
+  refused there and an implied one is not applied, with the warning. A route that
+  cannot deliver the mode (custom agent without a `[modes]` delivery, an ACP agent
+  that cannot select a mode, a runtime that cannot carry it) is refused with
+  `native_capability_unavailable` before image setup; a contradictory provider
+  selector in `--agent-flag`, `agents.flags` or mounted configuration is
+  `agent_mode_conflict` (usage error), and a mode the agent cannot honour at all
+  (OpenCode 1.x `--yolo`) is `agent_mode_unsupported` (usage error, exit 2, stage
+  `preflight`). A custom agent whose definition sets `workspace.projects = false`
+  is refused in every named-project launch with `agent_projects_disabled` (exit 2,
+  stage `preflight`, HTTP 409) before any worktree, image, credential or container
+  exists. A saved-but-unapplied capacity increase is `capacity_saved_not_applied`
+  (exit 1, HTTP 409): the saved limits stay and the message names the reload
+  command. A relayed remote failure keeps the host's `code` and exit value; an
+  unfamiliar code stays intact and maps to HTTP 500. A daemon that refuses to
+  start a frontend's instance sends the start failure's exit value in the refusal
+  body's optional `exit_code` field beside `{code, error}`; a client that receives
+  none (an older daemon) uses 1. A refused queue pick is `taken` or `ineligible`
+  (HTTP 409), or `queue_pick_failed`.
 - **`ready --prepare-only`** selects image-only preparation: runtime and
   definition-trust checks, image inspect/build/import and registry auth remain;
   the host agent ping, credential-health read, refresh and audit never run, so
@@ -1697,20 +1708,21 @@ overrides instead of loading an installed runtime.
   composes with `--agent`, `--build`, `--no-cache`, `--headless` and `--json`
   (`preparation_policy`, `images_ready`, `authentication` in the result). The
   security spec's host-ping exception does not apply to it.
-- **`--settings-profile NAME`, `--agent-session ID`, `--automation[=auto|require_full]`**
-  are explicit invocation intent with no global default. NAME is a validated
-  name, never a path. `--agent-session` and `--automation` require
-  `--settings-profile`; `--agent-session` is not an awman session ID and never
-  selects "latest". `--automation` is a catalogue enum with an optional value
-  and missing-value default `auto`; an explicit value uses `=` only (a following
-  token is never consumed), unknown/empty/conflicting values fail before
-  preparation, and the result reports `flags_applied.automation` as
-  `auto|require_full|null`. Optional-valued enums are a catalogue feature
-  (`FlagKind::OptionalEnum`) shared by CLI, TUI and API parsing, not clap-only.
-  `chat --automation` starts an idle terminal and rejects headless;
-  `exec prompt` always needs a nonblank task, including with
-  `--automation --interactive`, and refuses an empty one (exit 2) with a hint to
-  use `chat --automation`.
+- **`--settings-profile NAME`, `--agent-session ID`,
+  `--automation[=auto|require_full]`** are explicit invocation intent with no
+  global default. NAME is a validated name, never a path. `--agent-session` and
+  `--automation` require `--settings-profile`; `--agent-session` is not an awman
+  session ID and never selects "latest". ID is the full native ID; for aw, also a
+  prefix of at least eight characters that matches exactly one session of the
+  selected profile. `--automation` is a catalogue enum with an optional value and
+  missing-value default `auto`; an explicit value uses `=` only (a following token
+  is never consumed), unknown/empty/conflicting values fail before preparation,
+  and the result reports `flags_applied.automation` as `auto|require_full|null`.
+  Optional-valued enums are a catalogue feature (`FlagKind::OptionalEnum`) shared
+  by CLI, TUI and API parsing, not clap-only. `chat --automation` starts an idle
+  terminal and rejects headless; `exec prompt` always needs a nonblank task,
+  including with `--automation --interactive`, and refuses an empty one (exit 2)
+  with a hint to use `chat --automation`.
 - **Admission and ready semantics.** `--automation=require_full` snapshots
   `minimum_status_support = full` and is checked under the execution lock
   immediately before each automated task delivery, never against a cached
@@ -1733,8 +1745,15 @@ overrides instead of loading an installed runtime.
 `chat` and `exec prompt` accept `--settings-profile NAME` and `--agent-session ID`.
 `exec workflow` accepts `--settings-profile NAME`, overridden by a step's
 `settings_profile`. Names bind to the invoking repository and provider; selection
-alone does not resume. The exact native ID requires a selected profile, its
-manifest record and retained provider history. No `--native-session` alias exists.
+alone does not resume. The native ID requires a selected profile, its manifest
+record and retained provider history. For aw, whose IDs are UUIDs, a prefix of
+eight or more characters is resolved to the full ID within that profile before
+anything else uses it. Refused with `native_resume_unsupported`: an ID or prefix
+that is shorter or not a lowercase UUID (`use a lowercase session ID of the
+selected profile, or its first 8 or more characters`), one without a match
+(`settings profile NAME has no session …`) and one with several (`… names more
+than one session of settings profile NAME: … Use more characters`, listing them).
+No other profile is searched. No `--native-session` alias exists.
 Provider resume argv uses the definition's route selector and the shared argv
 builder. Command projections report `settings_profile` and `agent_session`,
 independently of the awman `session_id`.
@@ -1777,30 +1796,36 @@ settings; no host agent is started and no consent is supplied.
 ### The aw built-in
 
 `aw` is selectable wherever a built-in agent is (`--agent aw`, `agent = "aw"`,
-workflow steps, the TUI pickers). It needs a manifest the user created on the
-host (normally with `aw init`) and keys delivered by explicit `env(NAME)`/secret
-overlays; awman ships no manifest and runs no first-use setup.
+workflow steps, the TUI pickers). It needs a manifest the user created (normally
+with `aw init` on the host) and keys delivered by explicit `env(NAME)`/secret
+overlays; awman ships no manifest and runs no first-use setup. aw itself is not
+required on the host: it is one way to create the manifest there.
 
 | awman input | aw argv / effect |
 |---|---|
 | `chat` (blank) | `aw` (native chat; never `-s`/`--stdio`) |
 | seeded chat, interactive task | `aw --message TEXT` |
 | `exec prompt`, headless step | `aw -p TEXT` (text output: answer on stdout, tool activity on stderr) |
+| the admitted manifest, every launch and resume | `-m PATH`, once, with the absolute container path |
 | `--model NAME` | `--model NAME` |
-| `--yolo` | `--approval allow-all` (approves tool calls, not manifest widening or every question) |
-| `--auto`, `--plan` | refused: `agent_mode_unsupported` (exit 2, stage `preflight`); the `--plan` message names `--read-only-workspace` |
+| `--yolo`, explicit or implied | `--approval allow-all` (approves tool calls, not manifest widening or every question) |
+| `--auto` | explicit: refused, `agent_mode_unsupported` (exit 2, stage `preflight`); defaulted: not applied, with a warning |
+| `--plan` | refused: `agent_mode_unsupported` (exit 2, stage `preflight`); the message names `--read-only-workspace` |
 | allowed/disallowed tools, including `agents.yolo.disallowedTools` | refused by the existing fail-closed rule; aw has no such flags |
 | project description, read-only notice, other appended instructions | one element `--append-system=TEXT`; over the per-argument limit is a usage error (exit 2) |
 | additional repositories and setup directories | repeatable `--add-dir DIR`; `/awman` once when the launch points the agent at awman-managed files |
-| `--agent-session ID --settings-profile NAME` | `--resume ID`, no task replay |
+| `--agent-session ID --settings-profile NAME` | `--resume FULL-ID`, no task replay |
 
 - **Manifest choice (new session).** `-m`/`--manifest`/`--manifest=` in agent
   flags, then `AW_MANIFEST` in the launch environment (a path if it contains `/`
   or ends `.toml`, otherwise a name), then `aw.toml` in the working directory,
-  then the host aw home's `manifests/default.toml`. Paths are container paths. A
-  missing explicit target is an error. awman passes the admitted choice to aw
-  itself; a user selector is not forwarded a second time. A positional manifest
-  name (`aw run NAME`) is not synthesized.
+  then the host aw home's `manifests/default.toml`. Paths are container paths,
+  absolute or relative to the working directory. `..` in a selector is resolved
+  before the mount check, so `-m ../x.toml` works within the workspace; a
+  manifest's own hook and plugin paths may only lead with `..`. A missing explicit
+  target is an error. awman passes the admitted choice to aw itself; a user
+  selector is not forwarded a second time. A positional manifest name (`aw run
+  NAME`) is not synthesized.
 - **Hook flags.** `--model`, `--approval` and `--append-system` belong to the
   manifest's hooks. If the manifest removed the hook or hid the flag, aw's own
   error is shown unchanged; awman does not drop the request and continue, and
@@ -1809,51 +1834,131 @@ overlays; awman ships no manifest and runs no first-use setup.
   task text; guarded automation rejects a leading `/`.
 - **Conflicts.** Agent flags that contradict the route, resume ownership, the
   permission mode or awman-owned selectors are `agent_mode_conflict` (usage
-  error). With a settings profile, `--state-dir`, `AW_STATE_DIR` and other
-  selectors that move session state are refused. `AW_HOME`, `XDG_CONFIG_HOME`,
-  `XDG_STATE_HOME` and `AW_DEV_COMPONENTS` in the launch environment, and
-  `--cache-dir`, are refused on every launch.
+  error); the message names the offending token. `--approval ask` and `--approval
+  allowlist` are accepted as agent flags while no yolo, explicit or implied, is in
+  effect. Any other value, or either one with yolo, is refused: `choose ask or
+  allowlist here, and not together with --yolo. Only --yolo allows everything`. A
+  word after a long option is that option's value, whatever it says. A word that is
+  left over (after a switch of aw's own, or at the start) is refused whatever it
+  says: `"run" is not an option or its value. Use --manifest for a path or
+  AW_MANIFEST for a name`. With a settings profile, `--state-dir`,
+  `--data-dir`, `AW_STATE_DIR`, `AW_DATA_DIR` and other selectors that move session
+  state are refused; without one they are accepted. `HOME`, `AW_HOME`,
+  `XDG_*_HOME`, `AW_CACHE_DIR` and `AW_DEV_COMPONENTS` in the launch environment,
+  and `--cache-dir`, are refused on every launch.
+- **Links.** Symbolic links in the workspace, in other mounts and in the user's aw
+  home are refused.
 
 Refusals, all before image preparation or agent creation on every route:
 
 | Code | Exit | HTTP | Meaning |
 |---|---|---|---|
-| `aw_setup_missing` | 2 | 409 | no manifest for a new session; names `aw init` on the owning host, both homes (`~/.aw`, `~/.config/aw`) and that `~/.aw` wins |
-| `aw_manifest_not_found` | 2 | 409 | an explicit selector names nothing |
-| `aw_manifest_uninspectable` | 2 | 409 | unsafe, oversized, unmapped or image-only manifest or dependency; names the path and remedy |
-| `aw_manifest_unpinned_component` | 2 | 409 | a workspace-local component with no lock pin or `sha256`; names `aw update` |
-| `aw_manifest_untrusted` | 2 | 403 | approval missing or stale where nobody may be asked; names `awman ready --agent aw` |
+| `aw_setup_missing` | 2 | 409 | no manifest for a new session; names the places it looked (`aw.toml` in the working directory, `manifests/default.toml` in `~/.aw` or `~/.config/aw`, without what `agents.hostSettings` excludes) and says that aw is needed on the host only to create the manifest. The hint that `~/.aw` wins over `~/.config/aw` appears only when `~/.aw` has no default manifest and `~/.config/aw` does |
+| `aw_manifest_not_found` | 2 | 409 | an explicit selector names nothing; says who selected the path (flag and its configuration layer, or `AW_MANIFEST`) and that it is a container path |
+| `aw_manifest_uninspectable` | 2 | 409 | a manifest or dependency that awman cannot inspect or map, or a launch that differs from the reviewed one though no file changed; names the path and the cause, with the remedy where the cause has one |
+| `aw_manifest_unpinned_component` | 2 | 409 | a workspace-local component with no lock pin or `sha256`; names `aw update -m <manifest>` with the real path |
+| `aw_manifest_untrusted` | 2 | 403 | approval missing or stale where nobody may be asked; names the refused manifest (also a selected kept fork), and `awman ready --agent aw` with the same agent flags, overlays and worktree |
 | `aw_manifest_declined` | 1 | — | the reviewer said no; nothing falls back to the host default |
-| `aw_manifest_changed` | 2 | 409 | inputs changed between approval and container creation |
+| `aw_manifest_changed` | 2 | 409 | an input changed between approval and container creation; names the file |
 
-- **Review.** An interactive launch or `awman ready --agent aw` shows the shared
-  exact-review dialog: the manifest path and how it was selected, its sibling
-  lock or "absent", local components, plugin trees with executable entries,
-  process configuration files, configured selector flags, secret reference names
-  and the digest. `--yes` and `--yolo` never answer it; `--json`, headless, API,
+`aw_manifest_uninspectable` has a text for each cause: a TOML syntax error in a
+manifest or lock (line and column only, never manifest content), more than 64
+hooks or 32 plugins, a `plugin.json` without a readable name, two plugins with one
+name, a mount over the container's aw home, state or cache, a wrong owner or mode,
+a link, an oversized or special file, a path outside the mounts, and a launch that
+differs from the reviewed one (`was reviewed for another launch: … differs. Run
+the command again`): its flags, aw home, image home, mounts, working directory or
+profile. Only the causes that links make mention links.
+
+- **Review.** Every interactive launch (`chat`, `exec prompt`, `exec workflow`)
+  and `awman ready --agent aw` show the shared exact-review dialog. It starts with
+  the manifest path, how it was selected and the workspace the approval is for,
+  then the permissions and the names of the variables each hook and plugin reads,
+  then the configured agent flags and overlays, local components, plugin trees with
+  executable entries and process configuration files, then the manifest text line
+  by line with control characters escaped, and last the digests, including the
+  sibling lock's or "absent". When the same manifest was approved before, the
+  review shows only the lines that differ from that approval, with two lines of
+  context (`Changed since your last approval (- before, + now):`). Inputs that
+  match one of the last eight approvals do not ask. When a repository manifest has
+  no lock, the review says that the first run writes one and that the next launch
+  asks once more. `--yes` and `--yolo` never answer it; `--json`, headless, API,
   worker and squad routes never prompt.
+- **Lock.** A launch warns whenever the selected manifest has no complete lock and
+  names `aw update -m <manifest>` with the real path. This is a warning, also with
+  `--read-only-workspace`, where it adds that aw cannot write the lock.
 - **Secret names.** When a manifest names a variable the launch does not deliver,
-  a warning says whether no overlay names it or the selected variable is unset.
-  The launch continues; aw's AW0114 is the failure if a hook needs it. Values are
+  in a hook, in plugin hook configuration or in `permissions.env`, a warning names
+  the hook and the overlay to add: `aw hook "model" needs ANTHROPIC_API_KEY, which
+  this launch does not pass. Add --overlay "env(ANTHROPIC_API_KEY)".` When an
+  overlay does name it, the warning says instead that the variable is not set on
+  the host. It is shown once per workflow run, and on unattended routes too. The
+  launch continues; aw's AW0114 is the failure if a hook needs it. Values are
   never printed.
-- **`ready`.** Full `ready` reports missing setup, relocated homes it does not
-  follow (`$AW_HOME`, `$XDG_CONFIG_HOME`) and undelivered secret names, keeps its
+- **Notices.** One line when the host sets `AW_MANIFEST` or `AW_FORK` and no
+  overlay names it, so the launch does not use it, with the overlay that would pass
+  it; not for `AW_MANIFEST` when another selector is given. One line when `AW_HOME` or
+  `XDG_CONFIG_HOME` points at a home that awman does not follow; none when
+  `AW_HOME` points at `~/.aw`.
+- **`ready`.** `awman ready --agent aw` accepts the selectors of a launch:
+  `--agent-flag`, `--overlay` (any overlay, used for the manifest check), and
+  `--branch`, `--pr` or `--worktree`, so it inspects and approves what the launch
+  would use. `--branch` and `--pr` create the worktree when it is missing, and the
+  launch reuses it. With another agent or `--prepare-only` these options are a
+  usage error, except the `docker()` overlay, which keeps its meaning. Full
+  `ready` reports missing setup and undelivered secret names, keeps its
   image-preparation behaviour, and runs the host check `aw -p` under the aw
-  environment policy. A failed check prints `aw: error (run aw on this machine to
-  see why)`; a check that cannot be made safely is reported unavailable and
-  nothing is run. `ready --prepare-only` runs none of these checks.
+  environment policy. A check that is not made is shown as skipped with the
+  reason: `aw: host check skipped (hook "shell" may run programs). This does not
+  affect containers.` Other reasons are that a hook `may use files outside the
+  working directory` or `has no component in the aw home`, that `the default
+  manifest` `has plugins or too many hooks`, `sets its own paths` or `cannot be
+  read`, that `there is no default manifest`, and that `the aw home` `is not apart
+  from this workspace` or `cannot be read safely`. `aw: not installed on this
+  machine. This does not affect containers.` is informational. A failed check
+  prints `aw: error (run aw on this machine to see why)`, with aw's `AW0xxx` code
+  after `error` when there is one. `ready --prepare-only` runs none of these
+  checks.
+- **Forks.** Fork mode is aw's own switch: `--fork` in the agent flags, or
+  `AW_FORK=true` with an `env()` overlay. awman adds no flag. The fork is made at
+  the first accepted manifest edit; until then the session uses the original. When
+  the session ends, on every route, awman keeps each new fork and prints `aw: kept
+  fork <name> for this worktree. Run it with
+  --agent-flag=--manifest=/opt/awman/aw-forks/<name>.toml` A fork without a lock is not kept, with a
+  message.
+  - A kept fork runs only when it is selected with that flag, in the same worktree;
+    `--fork` alone starts from the original. It is then reviewed like a workspace
+    manifest: an interactive launch asks once, an unattended one fails
+    `aw_manifest_untrusted` naming it.
+  - The name is `<base>-fork-<n>`. For a workspace `aw.toml`, aw uses the name of
+    its directory as the base, so a container names it `workspace-fork-1`.
+  - The newest 20 forks per worktree are kept. Forks go when awman removes their
+    worktree. Those of a worktree removed with plain Git stay until the user deletes
+    their directory under `~/.awman/aw-forks`.
 - **Automation.** aw advertises best-effort terminal automation from OSC 7501
   status only. `--automation=require_full` is refused with
   `status_support_insufficient`; structured headless automation is unavailable.
   In a workflow, done and idle (after work began) can complete a step, blocked
-  never does, error and exit fail it, and Ctrl-C cancels. API output for aw is
-  text.
-- **Profiles and resume.** A profile keeps conversation history only. Manifests
-  and plugins come fresh from the host each run. A resumed session asks again
-  instead of inheriting aw's "always" approvals, and skills are activated again.
-  A session that used stateful hooks awman has not qualified, or whose manifest
-  no longer exists (including a fork made with `--fork`), is refused with
-  `native_resume_unsupported` and recovery text.
+  never does, error and exit fail it, and Ctrl-C cancels. In one automation
+  execution, `done` and `idle` both mean ready for the next task. API output for aw
+  is text.
+- **Profiles and resume.** A profile always keeps the conversation and nothing
+  else. Manifests and plugins come fresh from the host each run. State that hooks
+  saved is dropped, and the end of the run names those hooks; a resumed session
+  therefore asks again instead of inheriting aw's "always" approvals, and skills
+  are activated again. The exit prints, as far as they apply (the first two with
+  at most 20 entries):
+  - `These aw sessions were not kept. The others in settings profile NAME can be
+    resumed.`, then `<id>: <reason>` for each;
+  - `aw conversations were kept without hook state. These hooks start fresh on
+    resume: gate, …`;
+  - for each kept session of the run, `To resume this conversation: awman chat
+    --agent aw --settings-profile NAME --agent-session <id>`.
+
+  A session resumes the manifest it was started on, including a kept fork; a
+  session that made a fork resumes the original, as in aw. A session whose
+  manifest no longer exists is refused with `native_resume_unsupported` and
+  recovery text.
 - **Version.** awman applies no aw version rule. The image's aw version is the
   user's through `.awman/Dockerfile.aw`.
 - **Reserved name.** A custom agent definition named `aw` is shadowed by the
