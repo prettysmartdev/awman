@@ -192,7 +192,7 @@ left out when:
 
 A restarted runtime can have another address. The answer is never more than a few
 seconds old, so ask again before you start a service for a new command. A process on
-this machine and every container on that bridge can connect to the address, so the
+this machine and every Docker container can connect to the address, so the
 service must authenticate its callers.
 
 The `lease_image_reuse` capability appears while the daemon's pull worker

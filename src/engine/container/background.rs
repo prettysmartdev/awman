@@ -396,13 +396,14 @@ pub(super) fn default_start_project_background(
     // its own ENTRYPOINT (e.g. alpine/git). The run builder places command
     // arguments after the image, so override the executable explicitly.
     options.entrypoint = Some(Entrypoint::new(["infinity"]));
-    let mut argv = super::docker::build_run_argv(&name, image, &options)?;
-    argv.splice(1..1, ["-d".into(), "--entrypoint".into(), "sleep".into()]);
     let cli = options
         .host_env
         .as_ref()
         .map(|e| cli.clone().in_env(e.clone()))
         .unwrap_or(cli);
+    options.network = (cli.network)(&cli)?;
+    let mut argv = super::docker::build_run_argv(&name, image, &options)?;
+    argv.splice(1..1, ["-d".into(), "--entrypoint".into(), "sleep".into()]);
     let mut command = cli.command();
     command
         .args(argv)
@@ -424,8 +425,10 @@ pub(super) fn default_start_project_background(
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let network = options.network.as_deref();
+        let about_network = network.is_some_and(|id| stderr.contains(id));
         if stderr.contains("No such image")
-            || stderr.contains("not found")
+            || (stderr.contains("not found") && !about_network)
             || stderr.contains("pull access denied")
             || stderr.contains("manifest unknown")
         {

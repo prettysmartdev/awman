@@ -95,6 +95,7 @@ async fn a_stalled_consumer_holds_the_docker_bridge_within_the_acp_budgets() {
     );
     s.env_mut().set("AWMAN_TEST_DOCKER", "1");
     let docker = s.install_fake(crate::support::fake_cli_exe(), "docker");
+    awman_test_support::fakes::docker_network(&docker);
     // 512 lines of ~64 KiB: about 32 MiB, twice the stdout and bulk budgets
     // combined, all valid protocol.
     let canned: String = (0..512).map(|n| message_line(n, 64 * 1024)).collect();
@@ -251,6 +252,7 @@ async fn the_docker_bridge_bounds_acp_stderr_at_ingress() {
         crate::support::sandbox("engine::acp::the_docker_bridge_bounds_acp_stderr_at_ingress");
     s.env_mut().set("AWMAN_TEST_DOCKER", "1");
     let docker = s.install_fake(crate::support::fake_cli_exe(), "docker");
+    awman_test_support::fakes::docker_network(&docker);
     // 4 MiB of diagnostics, four times the stderr budget.
     let noise = "diagnostic line from the agent\n".repeat(4 * 1024 * 1024 / 31);
     docker

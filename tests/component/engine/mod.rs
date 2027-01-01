@@ -14,6 +14,7 @@ pub(crate) mod container;
 mod container_stop;
 mod credential_refresh;
 mod credentials;
+mod docker_network;
 mod fake_world;
 mod git;
 mod git_credentials;

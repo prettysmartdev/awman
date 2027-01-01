@@ -626,6 +626,10 @@ pub struct ResolvedContainerOptions {
     pub tmpfs_bare_paths: bool,
     /// From `ContainerOption::HostAccess`; only Docker acts on it.
     pub host_access: bool,
+    /// The network to join, set by the launch path from [`ContainerCli::network`].
+    ///
+    /// [`ContainerCli::network`]: super::process::ContainerCli::network
+    pub network: Option<String>,
     pub env_passthrough: Vec<EnvVar>,
     /// Values selected for this execution; opaque, never serialized or placed in argv.
     pub resolved_env_grants: Option<Vec<(String, crate::engine::auth::credential::SecretString)>>,

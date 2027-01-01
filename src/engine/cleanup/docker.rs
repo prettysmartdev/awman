@@ -1,5 +1,5 @@
-//! Docker store cleanup: stopped awman containers and unreferenced awman
-//! images, by full object id. The builder cache and volumes are reported as
+//! Docker store cleanup: stopped awman containers, unreferenced awman images
+//! and awman's idle network, by full object id. The builder cache and volumes are reported as
 //! unsupported, and no prune is ever used.
 //!
 //! Every call names the endpoint that was resolved for the review, so an
@@ -25,10 +25,12 @@ use crate::engine::cleanup::{
     producer_lock, unsupported_inventory, unsupported_removal, CleanupControl, CleanupRequest,
     CleanupSource, Inventory,
 };
+use crate::engine::container::docker_network::{NETWORK_FILTER, NETWORK_NAME};
 use crate::engine::image_prep::AgentImagePreparer;
 
 const CONTAINER: CleanupCategory = CleanupCategory::StoppedRuntimeObject;
 const IMAGE: CleanupCategory = CleanupCategory::RuntimeImage;
+const NETWORK: CleanupCategory = CleanupCategory::RuntimeNetwork;
 
 /// Label of an image a worker built for a lease. Those are recorded in, and
 /// removed through, the worker's own lease image store.
@@ -39,8 +41,10 @@ const INSPECT_BATCH: usize = 200;
 
 /// Only the fields the decision needs: a full inspection would also carry
 /// every container's environment.
-const CONTAINER_FORMAT: &str = r#"{"id":{{json .Id}},"name":{{json .Name}},"state":{{json .State.Status}},"finished":{{json .State.FinishedAt}},"image":{{json .Image}},"labels":{{json .Config.Labels}}}"#;
+const CONTAINER_FORMAT: &str = r#"{"id":{{json .Id}},"name":{{json .Name}},"state":{{json .State.Status}},"finished":{{json .State.FinishedAt}},"image":{{json .Image}},"labels":{{json .Config.Labels}},"networks":{{json .NetworkSettings.Networks}}}"#;
 const IMAGE_FORMAT: &str = r#"{"id":{{json .Id}},"tags":{{json .RepoTags}},"digests":{{json .RepoDigests}},"size":{{json .Size}},"labels":{{json .Config.Labels}}}"#;
+const NETWORK_FORMAT: &str =
+    r#"{"id":{{json .ID}},"name":{{json .Name}},"labels":{{json .Labels}}}"#;
 
 pub struct DockerCleanup {
     store: CleanupStore,
@@ -57,9 +61,24 @@ struct Container {
     finished: String,
     image: String,
     labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    networks: Option<BTreeMap<String, Endpoint>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Endpoint {
+    #[serde(rename = "NetworkID", default)]
+    network_id: String,
 }
 
 impl Container {
+    /// The names and IDs of its networks, also of a stopped container. One
+    /// that never started can have a network without its ID.
+    fn networks(&self) -> impl Iterator<Item = &str> {
+        let networks = self.networks.iter().flatten();
+        networks.flat_map(|(key, endpoint)| [key.as_str(), endpoint.network_id.as_str()])
+    }
+
     fn name(&self) -> &str {
         self.name.trim_start_matches('/')
     }
@@ -125,6 +144,24 @@ impl Image {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct Network {
+    id: String,
+    name: String,
+    labels: Option<BTreeMap<String, String>>,
+}
+
+impl Network {
+    fn is_awmans(&self) -> bool {
+        let label = self.labels.as_ref().and_then(|labels| labels.get("awman"));
+        self.name == NETWORK_NAME && label.is_some_and(|value| value == "true")
+    }
+
+    fn fingerprint(&self) -> String {
+        sha256_hex(format!("{}\n{}\n{:?}", self.id, self.name, self.labels))
+    }
+}
+
 fn full_id(id: &str) -> bool {
     let hex = id.strip_prefix("sha256:").unwrap_or(id);
     hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
@@ -139,7 +176,14 @@ fn is_missing(stderr: &str) -> bool {
     lines.peek().is_some()
         && lines.all(|line| {
             let line = line.to_ascii_lowercase();
-            ["no such container:", "no such image:", "no such object:"]
+            let network = line.split_once("network ");
+            network.is_some_and(|(_, rest)| rest.ends_with(" not found"))
+                || [
+                    "no such container:",
+                    "no such image:",
+                    "no such object:",
+                    "no such network:",
+                ]
                 .iter()
                 .any(|message| line.contains(message))
         })
@@ -156,6 +200,7 @@ impl DockerCleanup {
         CleanupCategory::RuntimeImage,
         CleanupCategory::BuilderCache,
         CleanupCategory::RuntimeVolume,
+        CleanupCategory::RuntimeNetwork,
     ];
 
     /// Without an explicit instance environment no host probe is authorized.
@@ -404,6 +449,39 @@ impl DockerCleanup {
         )
     }
 
+    /// `holders` name the networks of containers that stay, whoever runs them.
+    fn network(&self, network: &Network, holders: &BTreeSet<String>) -> CleanupCandidate {
+        let mut safety = SafetyFacts::new(producer_lock(NETWORK))
+            .owned_by(OwnershipKind::NamingConvention, NETWORK_NAME)
+            .fingerprint(network.fingerprint());
+        let disposition = if !network.is_awmans() || !full_id(&network.id) {
+            Disposition::retained(
+                RetainKind::NotOwned,
+                "it has no awman ownership label or full network ID",
+            )
+        } else {
+            safety = safety.owned_by(OwnershipKind::Label, "awman=true");
+            if holders.contains(&network.id) || holders.contains(&network.name) {
+                Disposition::retained(RetainKind::Referenced, "a container still uses it")
+            } else {
+                Disposition::Eligible
+            }
+        };
+        CleanupCandidate::new(
+            NETWORK,
+            self.store.clone(),
+            ResourceIdentity::RuntimeObject {
+                id: network.id.clone(),
+                name: Some(network.name.clone()),
+                digest: None,
+            },
+            &network.name,
+            ByteEstimate::exact(0),
+            safety,
+            disposition,
+        )
+    }
+
     /// Worker records must use this same local endpoint and bounded CLI.
     pub(crate) fn lease_image(
         &self,
@@ -463,6 +541,23 @@ impl DockerCleanup {
         self.inspect(env, "image", IMAGE_FORMAT, &ids, request)
     }
 
+    fn networks(
+        &self,
+        env: &EnvSnapshot,
+        request: &CleanupRequest,
+    ) -> Result<Vec<Network>, String> {
+        let args = [
+            "network",
+            "ls",
+            "--quiet",
+            "--no-trunc",
+            "--filter",
+            NETWORK_FILTER,
+        ];
+        let ids = self.ids(env, &args, request)?;
+        self.inspect(env, "network", NETWORK_FORMAT, &ids, request)
+    }
+
     /// Re-read one object by id: `Ok(None)` when it is gone.
     fn one<T: serde::de::DeserializeOwned>(
         &self,
@@ -502,6 +597,22 @@ impl DockerCleanup {
             (
                 self.container(&found, request),
                 vec!["container", "rm", id.as_str()],
+            )
+        } else if candidate.category == NETWORK {
+            let Some(found) = self.one(env, "network", NETWORK_FORMAT, id, request)? else {
+                return absent;
+            };
+            // Docker refuses only for running containers, so ask for all.
+            let holders = self
+                .containers(env, request)
+                .map_err(|e| retained(RetainKind::UnreadableMetadata, e))?
+                .iter()
+                .flat_map(Container::networks)
+                .map(str::to_owned)
+                .collect();
+            (
+                self.network(&found, &holders),
+                vec!["network", "rm", id.as_str()],
             )
         } else {
             _fence = Some(build_fence(env, request)?);
@@ -556,6 +667,7 @@ impl DockerCleanup {
             "is being used",
             "running container",
             "container is running",
+            "has active endpoints",
         ]
         .iter()
         .any(|text| refusal.contains(text))
@@ -594,6 +706,7 @@ impl CleanupSource for DockerCleanup {
         };
         let mut found = Inventory::default();
         let mut holders = BTreeSet::new();
+        let mut network_holders = BTreeSet::new();
         for container in &containers {
             let ours = container.is_stopped()
                 && container.name().starts_with("awman-")
@@ -604,6 +717,7 @@ impl CleanupSource for DockerCleanup {
                 .is_some_and(CleanupCandidate::is_eligible)
             {
                 holders.insert(container.image.clone());
+                network_holders.extend(container.networks().map(str::to_owned));
             }
             found.candidates.extend(candidate);
         }
@@ -616,6 +730,19 @@ impl CleanupSource for DockerCleanup {
             Err(reason) => found.stores.push(StoreStatus {
                 store: self.store.clone(),
                 category: Some(IMAGE),
+                availability: StoreAvailability::Unavailable,
+                reason,
+            }),
+        }
+        match self.networks(env, request) {
+            Ok(networks) => found.candidates.extend(
+                networks
+                    .iter()
+                    .map(|network| self.network(network, &network_holders)),
+            ),
+            Err(reason) => found.stores.push(StoreStatus {
+                store: self.store.clone(),
+                category: Some(NETWORK),
                 availability: StoreAvailability::Unavailable,
                 reason,
             }),
@@ -643,7 +770,7 @@ impl CleanupSource for DockerCleanup {
         let Some(env) = &self.env else {
             return unsupported_removal();
         };
-        if self.unresolved.is_some() || !matches!(candidate.category, CONTAINER | IMAGE) {
+        if self.unresolved.is_some() || !matches!(candidate.category, CONTAINER | IMAGE | NETWORK) {
             return unsupported_removal();
         }
         self.remove(env, candidate, request)
@@ -676,6 +803,12 @@ mod tests {
         assert!(is_missing(
             "Error response from daemon: No such container: x\n"
         ));
+        for network in [
+            "Error response from daemon: network aa11 not found\n",
+            "Error: No such network: aa11\n",
+        ] {
+            assert!(is_missing(network), "{network}");
+        }
         assert!(!is_missing(""));
         assert!(!is_missing(
             "dial unix docker.sock: no such file or directory"

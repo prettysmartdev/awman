@@ -183,6 +183,7 @@ fn docker_and_apple_deliver_git_cache_credentials_only_on_private_stdin() {
     s.redact(secret);
     for name in ["docker", "container"] {
         let fake = s.install_fake(crate::support::fake_cli_exe(), name);
+        awman_test_support::fakes::docker_network(&fake);
         fake.on(&["run"]).stdout("private-cache-fixture\n");
         fake.on(&["exec", "-i"]).read_stdin();
         fake.on(&["stop"]);

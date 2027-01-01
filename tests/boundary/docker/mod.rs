@@ -8,6 +8,7 @@
 
 pub mod engine;
 mod host_access;
+mod network;
 mod project;
 mod protected_git;
 mod recovery;
