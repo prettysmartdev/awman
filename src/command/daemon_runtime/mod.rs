@@ -15,7 +15,7 @@ use crate::data::{
 };
 use crate::engine::{
     auth::api_keys::ApiKeyStore,
-    daemon::{core::Core, feature_supervisor::FeatureSupervisor, DaemonGuard},
+    daemon::{core::Core, feature_supervisor::FeatureSupervisor, DaemonClaim},
     error::EngineError,
 };
 pub use bootstrap::DaemonBootstrap;
@@ -50,9 +50,11 @@ pub struct DaemonRuntime {
     network: network::NetworkControl,
     listeners: RwLock<ListenerStatus>,
     grants: Mutex<PrerequisiteGrantStore>,
-    guard: DaemonGuard,
+    /// Ownership of the daemon root, until `shutdown` ends.
+    claim: Mutex<Option<DaemonClaim>>,
     exit: CancellationToken,
     pid: u32,
+    pub started_at: chrono::DateTime<chrono::Utc>,
     engine_feature: Arc<EngineFeature>,
     /// The Layer 2 instance host behind the `engine` feature (WI 0142).
     engine_host: Arc<crate::command::instance::host::EngineInstanceHost>,
@@ -316,28 +318,13 @@ impl DaemonRuntime {
             l.enabled = false;
         }
         self.network.tx.send_replace(desired);
-        // Only the owner removes endpoint metadata; a successor's identity survives.
-        if self
-            .guard
-            .supervisor()
-            .process()
-            .owns_pidfile(self.pid)
-            .unwrap_or(false)
-        {
-            if let Some(local) = self.listeners().local {
-                let _ = self
-                    .daemon_paths()
-                    .remove_local_endpoint(std::path::Path::new(&local.address));
-            }
-            let _ = crate::data::fs::daemon_sidecar::ServerSidecar::remove(
-                &self.daemon_paths().server_meta_file(),
-            );
-            let _ = self.guard.release_owned_by(self.pid);
-        }
         let cleanups = self.cleanup_task.lock().unwrap().take();
         if let Some(cleanups) = cleanups {
             let _ = cleanups.await;
         }
+        // Whoever still has the runtime, the root is given up here. A host
+        // that serves on its own claim keeps it until its listeners are gone.
+        drop(self.claim.lock().unwrap().take());
         self.exit.cancel();
         self.shutdown_done.store(true, Ordering::Release);
     }

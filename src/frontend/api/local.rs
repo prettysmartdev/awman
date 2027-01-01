@@ -80,11 +80,10 @@ impl Drop for LocalListener {
     }
 }
 
-/// Bind while the startup lock is held: a stale socket is removed through
+/// Bind while `claim` owns the daemon root: a stale socket is removed through
 /// `claim` only (never a foreign file, never one a live server answers on),
 /// then the private directory is created, the endpoint bound and secured, and
 /// the accept loop started.
-///
 pub fn start_claimed(
     claim: &DaemonClaim,
     endpoint: &Path,

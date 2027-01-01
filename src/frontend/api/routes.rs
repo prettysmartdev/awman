@@ -2935,6 +2935,19 @@ async fn resource_handler(
             command!(core::status(&api, &viewer).await)
         }
         Operation::CoreShutdown => {
+            // Older clients name no daemon. One that is named, in whole or in
+            // part, must be this one before its runtime is cancelled.
+            if !body.is_empty() {
+                let expected = decode!(serde_json::Value);
+                let differs = |field: &str, own: serde_json::Value| {
+                    expected.get(field).is_some_and(|named| *named != own)
+                };
+                if differs("pid", std::process::id().into())
+                    || differs("started_at", serde_json::json!(api.runtime.started_at))
+                {
+                    return ApiError::conflict("the daemon has changed").into_response();
+                }
+            }
             Json(serde_json::json!({"pid": core::request_shutdown(&api)})).into_response()
         }
         Operation::CoreConfigGet => Json(core::config_get(&api)).into_response(),

@@ -893,6 +893,17 @@ impl CommandError {
 /// HTTP client moved to Layer 1 in WI 0114 F-28; Layer 2 code (the squad
 /// gateway, `remote.rs`) still raises and matches its own `Remote*` variants,
 /// and every CLI message and exit code stayed as it was.
+impl From<crate::engine::daemon::AcquireError> for CommandError {
+    fn from(error: crate::engine::daemon::AcquireError) -> Self {
+        match error {
+            crate::engine::daemon::AcquireError::AlreadyRunning { pid } => {
+                Self::DaemonAlreadyRunning { pid }
+            }
+            other => other.into_engine_error().into(),
+        }
+    }
+}
+
 impl From<EngineError> for CommandError {
     fn from(err: EngineError) -> Self {
         match err {

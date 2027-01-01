@@ -11,7 +11,7 @@ use crate::data::cleanup::root_readers::{RootCheck, RootReader, RootReading};
 use crate::data::cleanup::{RootEntry, RootKind, RootSource};
 use crate::data::error::DataError;
 use crate::data::fs::api_db::SessionEnd;
-use crate::data::fs::daemon_process::DaemonProcess;
+use crate::data::fs::daemon_process::{DaemonProcess, Ownership};
 use crate::data::fs::DataPaths;
 use crate::engine::cleanup::roots::sessions::database;
 use crate::engine::cleanup::roots::RootInputs;
@@ -28,14 +28,22 @@ impl ApiSessionRoots {
     }
 }
 
-/// The running daemon of this data home, without clearing a stale pidfile.
-pub(crate) fn running_daemon(inputs: &RootInputs) -> Result<Option<u32>, DataError> {
+/// Why a daemon of this data home may still have a terminal attached, or
+/// `None` when no daemon can run. An owner without a usable PID and a start in
+/// progress count, whatever the PID says.
+pub(crate) fn terminal_holder(inputs: &RootInputs) -> Result<Option<String>, DataError> {
     let process = DaemonProcess::unified(DataPaths::from_env(&inputs.env)?.daemon());
+    match process.try_ownership()? {
+        Some(Ownership::Free) => {}
+        Some(Ownership::Held(owner)) => return Ok(Some(terminal_reason(owner.pid))),
+        None => return Ok(Some(terminal_reason(None))),
+    }
+    // Nobody holds the lock, but a daemon from before that lock would not.
+    // Its PID file is enough to keep a payload, never to refuse a start.
     let Some(pid) = process.read_pid()? else {
         return Ok(None);
     };
     // Only an explicit "no such process" disproves terminal ownership.
-    // Never clear the PID file or depend on an executable-name probe here.
     #[cfg(unix)]
     if (1..=i32::MAX as u32).contains(&pid)
         && matches!(
@@ -45,10 +53,11 @@ pub(crate) fn running_daemon(inputs: &RootInputs) -> Result<Option<u32>, DataErr
     {
         return Ok(None);
     }
-    Ok(Some(pid))
+    Ok(Some(terminal_reason(Some(pid))))
 }
 
-pub(crate) fn terminal_reason(pid: u32) -> String {
+fn terminal_reason(pid: Option<u32>) -> String {
+    let pid = pid.map_or("unknown".into(), |pid| pid.to_string());
     format!("the awman daemon (pid {pid}) may still have a terminal attached")
 }
 
@@ -74,8 +83,7 @@ impl RootReader for ApiSessionRoots {
                 }
             }
         }
-        if let Some(pid) = running_daemon(&self.inputs)? {
-            let reason = terminal_reason(pid);
+        if let Some(reason) = terminal_holder(&self.inputs)? {
             if unfinished {
                 reading
                     .unknown_kinds

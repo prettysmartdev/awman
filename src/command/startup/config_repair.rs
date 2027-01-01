@@ -151,7 +151,7 @@ impl RuntimeKindRepair {
         )?;
         candidate.save(&path, FileKind::Global)?;
 
-        // Reported, never acted on: discovery reads the pidfile only.
+        // Reported, never acted on: discovery only observes the daemon root.
         let live = if running_in(env).is_some() {
             LiveApply::RestartRequired
         } else {

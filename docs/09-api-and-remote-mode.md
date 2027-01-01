@@ -3021,13 +3021,15 @@ For a single task without a server, `awman exec prompt "…" --headless` runs lo
 
 ## Storage layout
 
-Worker session files live under `daemon/` in the awman home (`$AWMAN_HOME`, default `~/.awman`):
+Daemon files live under `data/daemon/`, and worker session files under `api/`, in the awman home (`$AWMAN_HOME`, default `~/.awman`):
 
 ```
-$AWMAN_HOME/daemon/
+$AWMAN_HOME/data/daemon/
   awman.log                        # daemon log
-  awman.pid                        # PID file for the running daemon
-  api-keys.json                    # named key hashes; plaintext keys are never stored
+  awman.lock                       # locked while a daemon runs; never delete
+  awman.start.lock                 # locked briefly during startup and checks; never delete
+  awman.pid                        # the daemon's process ID, for information only
+  api_keys.json                    # named key hashes; plaintext keys are never stored
   tls/cert.pem, tls/key.pem        # network-listener TLS certificate and key
 
 $AWMAN_HOME/api/
@@ -3047,6 +3049,8 @@ $AWMAN_HOME/api/
 
 The shared SQLite database is stored separately at
 `$AWMAN_HOME/data/awman.db`.
+
+For what the lock files do, see [One daemon per data folder](16-daemon.md#one-daemon-per-data-folder).
 
 `workflow.state.json` is the snapshot served by [Get workflow state](#get-workflow-state). It is written atomically and uses the same JSON structure as the local workflow state in `$GITROOT/.awman/workflows/`.
 

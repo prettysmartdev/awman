@@ -459,7 +459,13 @@ impl App {
                 return;
             }
         };
-        let start_daemon = backend.squad_daemon_is_running().map_or(true, |r| !r);
+        let start_daemon = match backend.squad_daemon_is_running() {
+            Ok(running) => !running,
+            Err(error) => {
+                self.report_squad_failure(&error.to_string());
+                return;
+            }
+        };
         if !enable_config && !start_daemon {
             self.begin_squad_connect();
             return;

@@ -468,42 +468,49 @@ fn images_are_tagged_after_the_release_branch_is_deleted() {
     assert_eq!(count(&r, TAG_RUN), 2);
 }
 
-/// Each way the tagging run can go missing after the Git tag: the release
-/// stays a draft, and the same command finishes it.
+/// After the Git tag, a missing image tagging run leaves a draft that the
+/// same command can finish. Each scenario runs a full release and resume.
+fn recover_tagging_run(code: &str, setup: Setup, repair: Change) {
+    let r = Release::new(&format!("release::images::tag_{code}"));
+    setup(&r);
+    let e = r.run().unwrap_err();
+    assert_eq!(e.code, code, "{}", e.message);
+    assert!(!e.remedy.contains("SUPERSEDE"), "{}", e.remedy);
+    let s = r.dir.load();
+    assert!(s.tags.contains_key(VERSION) && s.releases[0].draft);
+    r.dir.with(repair);
+    r.resume().unwrap();
+    assert_eq!(count(&r, TAG_RUN), 1, "{code}");
+}
+
 #[test]
-fn a_tagging_run_that_never_shows_never_ends_or_is_refused_is_recovered() {
-    let setups: [(&str, Setup, Change); 3] = [
-        (
-            "dispatch-uncertain",
-            |r| r.fault("dispatch:images-tag.yml", 1, "error"),
-            |_| {},
-        ),
-        (
-            "timeout",
-            |r| r.dir.with(|s| s.script.images_tag.run_s = 2400),
-            |_| {},
-        ),
-        (
-            "image-tag-failed",
-            |r| {
-                r.dir
-                    .with(|s| s.script.reject_dispatch = Some("images-tag.yml".into()))
-            },
-            |s| s.script.reject_dispatch = None,
-        ),
-    ];
-    for (code, setup, repair) in setups {
-        let r = Release::new(&format!("release::images::tag_{code}"));
-        setup(&r);
-        let e = r.run().unwrap_err();
-        assert_eq!(e.code, code, "{}", e.message);
-        assert!(!e.remedy.contains("SUPERSEDE"), "{}", e.remedy);
-        let s = r.dir.load();
-        assert!(s.tags.contains_key(VERSION) && s.releases[0].draft);
-        r.dir.with(repair);
-        r.resume().unwrap();
-        assert_eq!(count(&r, TAG_RUN), 1, "{code}");
-    }
+fn a_tagging_run_that_never_shows_is_recovered() {
+    recover_tagging_run(
+        "dispatch-uncertain",
+        |r| r.fault("dispatch:images-tag.yml", 1, "error"),
+        |_| {},
+    );
+}
+
+#[test]
+fn a_tagging_run_that_never_ends_is_recovered() {
+    recover_tagging_run(
+        "timeout",
+        |r| r.dir.with(|s| s.script.images_tag.run_s = 2400),
+        |_| {},
+    );
+}
+
+#[test]
+fn a_refused_tagging_run_is_recovered() {
+    recover_tagging_run(
+        "image-tag-failed",
+        |r| {
+            r.dir
+                .with(|s| s.script.reject_dispatch = Some("images-tag.yml".into()))
+        },
+        |s| s.script.reject_dispatch = None,
+    );
 }
 
 /// The guard of the tag phase also holds between the Git tag and the image

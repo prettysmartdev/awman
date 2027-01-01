@@ -22,6 +22,7 @@ use crate::command::error::CommandError;
 use crate::data::config::config_json::set_config_field;
 use crate::data::config::env::EnvSnapshot;
 use crate::data::config::file::{global_config_path, ConfigFile, FileKind};
+use crate::data::fs::daemon_process::Ownership;
 use crate::data::fs::DataPaths;
 use crate::engine::daemon::DaemonSupervisor;
 
@@ -73,13 +74,11 @@ impl DaemonResolver {
         DaemonClient::discover(&self.env)
     }
 
-    /// Whether the daemon is running. Starts nothing.
+    /// Whether a daemon is running or starting. Starts nothing.
     pub fn daemon_is_running(&self) -> Result<bool, CommandError> {
-        Ok(
-            DaemonSupervisor::for_paths(DataPaths::from_env(&self.env)?.daemon())
-                .running_pid()?
-                .is_some(),
-        )
+        let paths = DataPaths::from_env(&self.env)?.daemon();
+        let ownership = DaemonSupervisor::for_paths(paths).ownership()?;
+        Ok(matches!(ownership, Ownership::Held(_)))
     }
 
     /// Whether the persistent global config already enables squad. The TUI
@@ -206,6 +205,7 @@ impl DaemonResolver {
         let binary = std::env::current_exe().map_err(|e| {
             SquadStartError::Other(format!("cannot determine the awman binary: {e}"))
         })?;
+        // `None`: a daemon owns the root already and is still starting.
         supervisor
             .spawn_detached(&binary, &["daemon".into(), "start".into()])
             .map_err(other)?;

@@ -12,12 +12,13 @@
 //! - Windows: the pipe carries an owner-only DACL and the server checks the
 //!   caller's token user (see `awman_host_shims::verify_client`).
 //! - `server.json` is endpoint metadata only; it is read for the address and
-//!   protocol identity and is cross-checked against the live pidfile and the
-//!   expected endpoint name, so a missing, stale or tampered file grants
-//!   nothing.
+//!   protocol identity, only while a daemon owns the root, and is
+//!   cross-checked against that daemon's pidfile and the expected endpoint
+//!   name, so a missing, stale or tampered file grants nothing.
 
 use super::HttpResponse;
 use crate::data::fs::daemon_paths::DaemonPaths;
+use crate::data::fs::daemon_process::Ownership;
 use crate::data::fs::daemon_sidecar::{ServerSidecar, SidecarTransportKind, PROTOCOL_API_VERSION};
 use crate::engine::daemon::DaemonSupervisor;
 use crate::engine::error::EngineError;
@@ -30,8 +31,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// What a client says when nothing is listening.
 pub const NO_DAEMON: &str = "no awman daemon is running; start it with `awman daemon start`";
 
-/// A running daemon's local endpoint, as discovered from the live pidfile and
-/// its `server.json`.
+/// A running daemon's local endpoint, as its owner published it.
 #[derive(Debug, Clone)]
 pub struct LocalEndpoint {
     pub address: PathBuf,
@@ -39,38 +39,22 @@ pub struct LocalEndpoint {
     pub sidecar: ServerSidecar,
 }
 
-/// Sidecar + live pidfile. `Ok(None)` when no daemon runs. A sidecar whose pid
-/// is dead or differs from the pidfile is stale: ignored (reported as `None`),
-/// never followed.
+/// The endpoint of the daemon that owns the root. `Ok(None)` when none does,
+/// whatever an earlier one left there, and while the owner has not published
+/// a matching pidfile and sidecar: it is still starting, or can't be reached.
+/// `DaemonSupervisor::ownership` tells the two apart.
 pub fn discover(paths: &DaemonPaths) -> Result<Option<LocalEndpoint>, EngineError> {
-    discover_at(
-        &paths.pid_file(),
-        &paths.server_meta_file(),
-        &paths.local_endpoint(),
-    )
-}
-
-/// [`discover`] over explicit files; `expected` is the endpoint the daemon's
-/// home implies (`DaemonPaths::local_endpoint`).
-pub fn discover_at(
-    pid_file: &Path,
-    sidecar_file: &Path,
-    expected: &Path,
-) -> Result<Option<LocalEndpoint>, EngineError> {
-    let Some(pid) = crate::data::fs::daemon_process::read_pid(pid_file)? else {
-        return Ok(None);
+    let owner = match DaemonSupervisor::for_paths(paths.clone()).ownership()? {
+        Ownership::Free => return Ok(None),
+        Ownership::Held(owner) => owner,
     };
-    if !DaemonSupervisor::is_process_alive(pid) || !DaemonSupervisor::pid_is_awman(pid) {
-        return Ok(None);
-    }
-    let Some(sidecar) = ServerSidecar::read(sidecar_file)? else {
-        // Live pid but no metadata yet: the daemon is still starting (or the
-        // file was removed). Nothing to follow.
+    let (Some(pid), Some(sidecar)) = (owner.pid, owner.sidecar?) else {
         return Ok(None);
     };
     if sidecar.pid != pid {
         return Ok(None);
     }
+    let sidecar_file = &paths.server_meta_file();
     if sidecar.transport.kind != SidecarTransportKind::native() {
         return Err(refuse_sidecar(
             sidecar_file,
@@ -80,12 +64,12 @@ pub fn discover_at(
     if sidecar.api_protocol() != Some(PROTOCOL_API_VERSION) {
         return Err(EngineError::Other(format!(
             "the running awman daemon (version {}, PID {pid}) speaks a different API protocol; \
-             restart it with `awman daemon stop && awman daemon start`",
+             stop it with that awman version or its service manager, then start it again",
             sidecar.version
         )));
     }
     let address = PathBuf::from(&sidecar.transport.address);
-    if !endpoint_matches(&address, expected) {
+    if !endpoint_matches(&address, &paths.local_endpoint()) {
         return Err(refuse_sidecar(sidecar_file, "names an unexpected endpoint"));
     }
     Ok(Some(LocalEndpoint {
@@ -106,7 +90,7 @@ fn refuse_sidecar(path: &Path, why: &str) -> EngineError {
 /// directory may legitimately differ (it can depend on `XDG_RUNTIME_DIR` when
 /// the home path is too long for a socket), so an absolute path with the same
 /// file name is accepted; the socket checks in [`LocalClient`] still apply.
-fn endpoint_matches(address: &Path, expected: &Path) -> bool {
+pub(crate) fn endpoint_matches(address: &Path, expected: &Path) -> bool {
     if address == expected {
         return true;
     }
