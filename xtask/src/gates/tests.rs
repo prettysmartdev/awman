@@ -855,6 +855,17 @@ fn stress_archives_get_independent_build_digests_across_the_workflow_call() {
     let ci: serde_yaml::Value = serde_yaml::from_str(&outputs[".github/workflows/ci.yml"]).unwrap();
     let nightly: serde_yaml::Value =
         serde_yaml::from_str(&outputs[".github/workflows/nightly.yml"]).unwrap();
+    let repetition = &nightly["jobs"]["flake-repeat"];
+    let admission = repetition["if"].as_str().expect(
+        "Linux repetitions need explicit archive admission after unrelated platform failures",
+    );
+    assert!(admission.contains("!cancelled()"));
+    assert!(!admission.contains("success()"));
+    assert!(!admission.contains("needs.full.result"));
+    assert_eq!(
+        repetition["strategy"]["matrix"]["run"],
+        serde_yaml::to_value([1, 2, 3, 4, 5]).unwrap()
+    );
     let verifier = nightly["jobs"]["flake-repeat"]["steps"]
         .as_sequence()
         .unwrap()
@@ -868,6 +879,7 @@ fn stress_archives_get_independent_build_digests_across_the_workflow_call() {
     ] {
         let key = format!("{name}_sha256");
         let exported = format!("linux_x64_default_{key}");
+        assert!(admission.contains(&format!("needs.full.outputs.{exported} != ''")));
         assert_eq!(
             ci["jobs"]["build-linux-x64-default"]["outputs"][&key].as_str(),
             Some(format!("${{{{ steps.digests.outputs.{key} }}}}").as_str())

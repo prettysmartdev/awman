@@ -267,7 +267,10 @@ reports, plus:
 
 - `flake-hunt`: hosted tiers five times with recorded shuffle seeds under CPU
   contention; any intermittent failure opens a `flaky-test` issue with its
-  failure record.
+  failure record. An unrelated platform failure in `full` does not suppress
+  the Linux repetitions when its independently exported archive, inventory and
+  binary digests are available. Cancellation or missing digests leaves the hunt
+  incomplete; all five complete repetitions and the full gate remain required.
 - `seeded-defects`: runs known defects from `ci/seeded-defects/` against an
   isolated clean-HEAD baseline and patched checkout. Fresh JUnit output detects
   product failures; each run retains `seeded-defects.evidence`. Compiler

@@ -55,6 +55,11 @@ const HEAD: &str = r####"  full:
   flake-repeat:
     name: Flake repetition ${{ matrix.run }} (shuffled, under CPU contention)
     needs: full
+    if: >-
+      ${{ !cancelled() &&
+          needs.full.outputs.linux_x64_default_archive_sha256 != '' &&
+          needs.full.outputs.linux_x64_default_expected_sha256 != '' &&
+          needs.full.outputs.linux_x64_default_binary_sha256 != '' }}
     runs-on: @@RUNS_ON@@
     timeout-minutes: 60
     strategy:
