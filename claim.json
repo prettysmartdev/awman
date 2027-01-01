@@ -19,11 +19,17 @@
   },
   "linux_host": "debian@148.113.136.44",
   "previous_owners": [],
-  "ci_run": null,
-  "build_runs": {},
+  "ci_run": 53076733118,
+  "build_runs": {
+    "awman-linux-amd64": 53076737509,
+    "awman-linux-arm64": 53076742060,
+    "awman-macos-arm64": 53076746557,
+    "awman-windows-amd64.exe": 53076751301
+  },
   "draft_id": null,
   "seal_sha256": null,
   "started": "2027-01-01T02:34:04.388279Z",
   "decided_at": "2026-12-31T13:15:28Z",
-  "decided_at_raw": "2026-12-31T13:15:28Z"
+  "decided_at_raw": "2026-12-31T13:15:28Z",
+  "images_run": 53076756087
 }
