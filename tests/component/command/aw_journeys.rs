@@ -209,6 +209,73 @@ async fn a_step_that_changes_the_reviewed_setup_stops_the_next_step() {
     w.finish().await;
 }
 
+/// `--dynamic` implies yolo, which aw takes as every agent does. Its setup is
+/// reviewed in the run's own worktree, before an image is built for it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dynamic_run_reviews_aw_before_its_images_and_needs_no_explicit_yolo() {
+    let w = World::new(
+        "command::aw_journeys::a_dynamic_run_reviews_aw_before_its_images_and_needs_no_explicit_yolo",
+    )
+    .await;
+    for (path, text) in [
+        ("aw.toml", MINIMAL),
+        (".awman/Dockerfile.aw", "FROM scratch\n"),
+        ("aspec/work-items/0001-first.md", "# First\n"),
+    ] {
+        let path = w.repo.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    for args in [&["add", "-A"][..], &["commit", "-m", "setup"]] {
+        w.s.command("git")
+            .current_dir(&w.repo)
+            .args(args.iter().copied())
+            .run()
+            .assert_success();
+    }
+    // The images carry no inputs label, so a run rebuilds them.
+    w.docker
+        .on(&["image", "inspect"])
+        .stdout(r#"[{"Id":"sha256:fixture","Config":{"Labels":{}},"Size":1}]"#);
+    w.docker.on(&["build"]).exit(0);
+    w.docker.on(&["run"]).exit(0);
+    let dynamic = [
+        "exec",
+        "workflow",
+        "--dynamic",
+        "--work-item",
+        "1",
+        "--agent",
+        "aw",
+        "--headless",
+    ];
+    let builds = || {
+        w.docker
+            .calls()
+            .iter()
+            .filter(|c| c.argv.first().is_some_and(|a| a == "build"))
+            .count()
+    };
+    let out = w.awman(&dynamic);
+    let text = format!("{}{}", out.stdout_text(), out.stderr_text());
+    assert!(!out.exit.success(), "{text}");
+    assert!(text.contains("awman ready --agent aw"), "{text}");
+    assert_eq!(builds(), 0, "{text}");
+
+    w.approve();
+    let out = w.awman(&dynamic);
+    let text = format!("{}{}", out.stdout_text(), out.stderr_text());
+    assert!(!out.exit.success(), "no workflow was written: {text}");
+    assert!(builds() > 0, "{text}");
+    let launched = w.launches();
+    assert!(!launched.is_empty(), "{text}");
+    assert!(launched
+        .iter()
+        .all(|argv| argv.windows(2).any(|a| a == ["--approval", "allow-all"])));
+    w.finish().await;
+}
+
 /// `ready` says that a definition named `aw` is not used, and leaves it alone.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]

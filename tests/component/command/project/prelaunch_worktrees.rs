@@ -879,7 +879,7 @@ fn workflow_flags(workflow: &Path) -> ExecWorkflowCommandFlags {
         allow_docker: false,
         worktree: true,
         yolo: false,
-        yolo_authorized: false,
+        yolo_explicit: false,
         auto: false,
         auto_explicit: false,
         agent: Some("codex".into()),
@@ -1600,7 +1600,7 @@ async fn interactive_opencode_v2_with_model_and_explicit_yolo_refuses_at_admissi
     let mut flags = workflow_flags(&workflow);
     flags.non_interactive = false;
     flags.yolo = true;
-    flags.yolo_authorized = true;
+    flags.yolo_explicit = true;
     let (result, output) = run_workflow(&f, engines(&s, &f, runtime.clone()), flags).await;
     let error = result.unwrap_err();
     assert!(

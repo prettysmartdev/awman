@@ -64,9 +64,6 @@ pub(crate) fn validate_dynamic_flags(
 /// and `worktree` to `true` and appends `context(workflow)` to the overlay
 /// list if it is not already present. Called once before any downstream
 /// resolution so all subsequent code sees the correct values.
-///
-/// The implied yolo is not an authorization: strict-mode agents still need
-/// an explicit `--yolo` (docs/03 "strict modes").
 pub(crate) fn apply_dynamic_implied_flags(flags: &mut ExecWorkflowCommandFlags) {
     flags.yolo = true;
     flags.worktree = true;
@@ -1028,7 +1025,7 @@ mod dynamic_flag_tests {
             allow_docker: false,
             worktree: true,
             yolo: true,
-            yolo_authorized: true,
+            yolo_explicit: true,
             auto: false,
             auto_explicit: false,
             agent: None,

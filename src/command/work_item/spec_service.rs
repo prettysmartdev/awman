@@ -327,8 +327,6 @@ pub(crate) async fn create_new_spec(
     let agent = prepared.agent.clone();
     let mut run_opts = AgentRunOptions {
         non_interactive,
-        // The effective yolo comes from the policy step (`apply`).
-        yolo_authorized: modes.yolo.explicit,
         command_secrets: engines.command_secrets(),
         ..Default::default()
     };

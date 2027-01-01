@@ -16,7 +16,15 @@ async fn rebuilt_images_launch_with_new_unknown_missing_and_failed_version_metad
         .file(".awman/Dockerfile.opencode", "FROM scratch\n")
         .file(".awman/Dockerfile.opencode-v2", "FROM scratch\n")
         .file(".awman/Dockerfile.cursor", "FROM scratch\n")
+        .file(".awman/Dockerfile.aw", "FROM scratch\n")
         .init();
+    let manifest = s.home().join(".aw/manifests/default.toml");
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    std::fs::write(
+        manifest,
+        include_str!("../../fixtures/aw/manifests/init-minimal/aw.toml"),
+    )
+    .unwrap();
     let docker = s.install_fake(crate::support::fake_cli_exe(), "docker");
     awman_test_support::fakes::docker_cli_baseline(&docker);
     docker.on(&["image", "inspect"]).exit(0);
@@ -41,6 +49,8 @@ async fn rebuilt_images_launch_with_new_unknown_missing_and_failed_version_metad
         ("opencode", "", 0, true),
         ("opencode-v2", "", 127, true),
         ("cursor", "new-unrecognized-build", 0, true),
+        #[cfg(unix)]
+        ("aw", "", 0, true),
         ("opencode", "2.0.0", 0, false),
         ("opencode-v2", "1.0.0", 0, false),
     ] {
@@ -59,19 +69,8 @@ async fn rebuilt_images_launch_with_new_unknown_missing_and_failed_version_metad
             },
         )
         .unwrap();
-        // OpenCode 2 is strict and needs an explicit --yolo; OpenCode 1 has
-        // none, so it runs under the API default instead.
-        let mode: &[&str] = if agent == "opencode" {
-            &[]
-        } else {
-            &["--yolo"]
-        };
-        let args: Vec<String> = ["--agent", agent]
-            .iter()
-            .chain(mode)
-            .chain(&["review"])
-            .map(|s| s.to_string())
-            .collect();
+        // The API default --yolo applies; OpenCode 1 has none.
+        let args = ["--agent", agent, "review"].map(String::from);
         let bus = EventBus::new(32);
         let result = Dispatch::new(
             ApiDispatchFrontend::new("exec prompt", &args, bus.sender()).deferring_done(),
@@ -97,6 +96,17 @@ async fn rebuilt_images_launch_with_new_unknown_missing_and_failed_version_metad
         if launches {
             assert_eq!(result.unwrap().exit_code(), 0, "{agent}/{version}");
             assert_eq!(calls.len(), 1);
+            let yolo: &[&str] = match agent {
+                "opencode-v2" => &["--auto"],
+                "cursor" => &["--force"],
+                "aw" => &["--approval", "allow-all"],
+                _ => &[],
+            };
+            assert!(
+                yolo.is_empty() || calls[0].argv.windows(yolo.len()).any(|a| a == yolo),
+                "{agent}: {:?}",
+                calls[0].argv
+            );
         } else {
             assert!(result
                 .unwrap_err()

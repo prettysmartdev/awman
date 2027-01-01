@@ -24,7 +24,7 @@ pub fn review<F: AgentTrustFrontend + UserMessageSink + ?Sized>(
     review_with_access(inspection, session, run, frontend, !run.non_interactive)
 }
 
-pub(crate) fn review_with_access<F: AgentTrustFrontend + UserMessageSink + ?Sized>(
+fn review_with_access<F: AgentTrustFrontend + UserMessageSink + ?Sized>(
     inspection: Review,
     session: &Session,
     run: &mut AgentRunOptions,
@@ -57,7 +57,7 @@ pub(crate) fn review_with_access<F: AgentTrustFrontend + UserMessageSink + ?Size
 pub(crate) type Boxed<F> = std::pin::Pin<Box<F>>;
 
 /// Inspect the manifest without blocking the executor.
-pub(crate) fn inspect(
+fn inspect(
     engine: &std::sync::Arc<AgentEngine>,
     session: &Session,
     agent: &AgentName,
@@ -77,12 +77,26 @@ pub(crate) fn check<'a, F: AgentTrustFrontend + UserMessageSink + ?Sized>(
     run: &'a mut AgentRunOptions,
     frontend: &'a mut F,
 ) -> Boxed<impl std::future::Future<Output = Result<(), CommandError>> + 'a> {
+    let can_ask = !run.non_interactive;
+    check_with_access(engine, session, agent, run, frontend, can_ask)
+}
+
+/// Inspect and review one launch of `agent`; a no-op for an agent without a
+/// manifest. Workflows decide `can_ask` from their frontend.
+pub(crate) fn check_with_access<'a, F: AgentTrustFrontend + UserMessageSink + ?Sized>(
+    engine: &'a std::sync::Arc<AgentEngine>,
+    session: &'a Session,
+    agent: &'a AgentName,
+    run: &'a mut AgentRunOptions,
+    frontend: &'a mut F,
+    can_ask: bool,
+) -> Boxed<impl std::future::Future<Output = Result<(), CommandError>> + 'a> {
     Box::pin(async move {
         if agent.as_str() != "aw" {
             return Ok(());
         }
         let inspection = inspect(engine, session, agent, run).await?;
-        review(inspection, session, run, frontend)
+        review_with_access(inspection, session, run, frontend, can_ask)
     })
 }
 

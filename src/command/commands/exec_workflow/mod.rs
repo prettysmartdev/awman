@@ -53,7 +53,8 @@ pub struct ExecWorkflowCommandFlags {
     pub allow_docker: bool,
     pub worktree: bool,
     pub yolo: bool,
-    pub yolo_authorized: bool,
+    /// `--yolo` was supplied by the caller, not a frontend default.
+    pub yolo_explicit: bool,
     pub auto: bool,
     /// `--auto` was supplied by the caller, not a frontend default.
     pub auto_explicit: bool,
@@ -536,7 +537,7 @@ impl ExecWorkflowCommand {
             )?,
             worktree: ctx.flags.bool("worktree"),
             yolo: ctx.flags.bool("yolo"),
-            yolo_authorized: ctx.flags.explicit("yolo"),
+            yolo_explicit: ctx.flags.explicit("yolo"),
             auto: ctx.flags.bool("auto"),
             auto_explicit: ctx.flags.explicit("auto"),
             agent: ctx.flags.string("agent"),

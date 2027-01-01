@@ -645,7 +645,6 @@ impl CommandLayerFactory {
             command_secrets: self.engines.command_secrets(),
             // Set from the policy outcome below.
             yolo: None,
-            yolo_authorized: self.flags.yolo_authorized,
             auto: None,
             plan: self.flags.plan.then_some(PlanMode::Enabled),
             // Workflow agents run over stdio (workflow admission).
@@ -684,24 +683,15 @@ impl CommandLayerFactory {
             .settings_profile
             .clone()
             .or_else(|| self.settings_profile.clone());
-        if runtime.step_agent.as_str() == "aw" {
-            let inspection = crate::command::commands::aw_manifest_trust::inspect(
-                &launch_engine,
-                session,
-                &runtime.step_agent,
-                &run_opts,
-            )
-            .await?;
-            self.shared.with(|f| {
-                crate::command::commands::aw_manifest_trust::review_with_access(
-                    inspection,
-                    session,
-                    &mut run_opts,
-                    f,
-                    !self.unattended,
-                )
-            })?;
-        }
+        crate::command::commands::aw_manifest_trust::check_with_access(
+            &launch_engine,
+            session,
+            &runtime.step_agent,
+            &mut run_opts,
+            &mut self.shared.clone(),
+            !self.unattended,
+        )
+        .await?;
         let policy = outcome.policy;
         let request = crate::command::commands::launch_policy::settings_profile::ProfileRequest {
             name: run_opts.settings_profile_name.clone(),

@@ -129,7 +129,6 @@ fn base(name: &str, display_name: &str) -> AgentDefinition {
         auth_env: Vec::new(),
         deprecation_note: None,
         reserved_flags: &[],
-        strict_modes: false,
         mode_refusals: Vec::new(),
         headless_only_flags: Vec::new(),
         headless_text_flags: Vec::new(),
@@ -155,10 +154,12 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             headless_prompt_flag: Some("-p".into()),
             interactive_seed_delivery: InteractiveSeedDelivery::Flag("--message".into()),
             yolo_flags: strings(&["--approval", "allow-all"]),
-            strict_modes: true,
             mode_refusals: vec![ModeRefusal {
                 mode: PermissionMode::Auto,
-                reason: "agent 'aw' has no equivalent of --auto. Use native approvals or explicitly select --yolo".into(),
+                reason: "agent 'aw' has no equivalent of --auto. Use native approvals or select --yolo".into(),
+            }, ModeRefusal {
+                mode: PermissionMode::Plan,
+                reason: "agent 'aw' has no --plan mode. Use --read-only-workspace to protect the workspace".into(),
             }],
             reserved_flags: &[
                 "-s", "--stdio", "-p", "--prompt", "--message", "--resume", "--approval", "--",
@@ -365,7 +366,6 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             ],
             plan_env_drop: strings(&["OPENCODE_PERMISSION"]),
             plan_config_guard: PlanConfigGuard::OpenCodeV2,
-            strict_modes: true,
             mode_refusals: vec![ModeRefusal {
                 mode: PermissionMode::Auto,
                 reason: "agent 'opencode-v2' has no equivalent of --auto: OpenCode 2.x either \
@@ -443,19 +443,18 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             headless_text_flags: strings(&["--output-format", "text"]),
             headless_prompt_in_argv: true,
             output_format: AgentOutputFormat::CursorStreamJson,
-            // `--force` only ever on an explicit --yolo.
+            // `--force` only ever on --yolo.
             yolo_flags: strings(&["--force"]),
             auto_flags: Vec::new(),
             // `--mode plan` on both cursor-agent and `--print`. Shift+Tab mode
             // rotation later is the provider's own transition; `--trust`
-            // (headless) and `--force` (explicit yolo only) are unchanged.
+            // (headless) and `--force` (yolo only) are unchanged.
             native_plan: argv_plan(NativePlanKind::Plan, &["--mode", "plan"]),
             mode_selectors: vec![
                 value_selector(&["--mode"], &["plan"]),
                 conflicting_switch(&["--force", "-f"]),
                 conflicting_switch(&["--yolo"]),
             ],
-            strict_modes: true,
             mode_refusals: vec![ModeRefusal {
                 mode: PermissionMode::Auto,
                 reason: "agent 'cursor' has no verified equivalent of --auto. Launch without a \

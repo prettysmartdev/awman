@@ -355,8 +355,6 @@ pub struct AgentRunOptions {
     pub automation_channel: Option<crate::engine::agent::automation::observer::ChannelMount>,
     /// Caller values are used only for explicit env overlay names.
     pub command_secrets: Option<Arc<crate::data::secret::CommandSecrets>>,
-    /// Explicit caller authorization, independent of unattended defaults.
-    pub yolo_authorized: bool,
     pub yolo: Option<crate::engine::container::options::YoloMode>,
     pub auto: Option<crate::engine::container::options::AutoMode>,
     pub plan: Option<crate::engine::container::options::PlanMode>,
