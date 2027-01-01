@@ -245,7 +245,7 @@ impl DaemonRuntime {
             claim: Mutex::new(Some(claim)),
             exit: tokio_util::sync::CancellationToken::new(),
             pid: std::process::id(),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
             engine_host,
             engine_feature,
             squad_feature,

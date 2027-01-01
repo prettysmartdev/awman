@@ -22,7 +22,7 @@ pub struct DaemonClient {
     local: LocalClient,
     pid: u32,
     /// With the PID, which one daemon this is: PIDs are used again.
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: awman_time::DateTime<awman_time::Utc>,
 }
 
 impl DaemonClient {

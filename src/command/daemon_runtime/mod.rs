@@ -54,7 +54,7 @@ pub struct DaemonRuntime {
     claim: Mutex<Option<DaemonClaim>>,
     exit: CancellationToken,
     pid: u32,
-    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub started_at: awman_time::DateTime<awman_time::Utc>,
     engine_feature: Arc<EngineFeature>,
     /// The Layer 2 instance host behind the `engine` feature (WI 0142).
     engine_host: Arc<crate::command::instance::host::EngineInstanceHost>,
