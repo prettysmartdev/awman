@@ -1,4 +1,4 @@
-//! Select one layout for discovery, settings staging and the trust mount.
+//! Select one layout for discovery and settings staging.
 use super::Refusal;
 use crate::data::{config::env::EnvSnapshot, fs::aw_inputs};
 use std::path::{Path, PathBuf};
@@ -62,12 +62,5 @@ impl Home {
         }
         let (config, _) = active(&root)?;
         Ok(Self { root, config })
-    }
-    pub fn trust(&self, guest: &Path) -> PathBuf {
-        guest.join(if self.config == ".aw" {
-            ".aw/state/trust"
-        } else {
-            ".local/state/aw/trust"
-        })
     }
 }

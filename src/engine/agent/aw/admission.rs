@@ -4,7 +4,7 @@ use super::{
 };
 use crate::data::{
     aw_manifest::{
-        digest, tree_digest, Inventory, Lock, Manifest, Plugin, PluginTree, Record, Selector,
+        digest, tree_digest, Inventory, Lock, Manifest, Plugin, PluginTree, Selector,
         COMPONENT_LIMIT, CONFIG_LIMIT, TEXT_LIMIT,
     },
     config::{
@@ -84,7 +84,10 @@ pub(super) struct Plan {
 }
 
 pub(super) struct Snapshot {
-    pub record: Record,
+    /// The selected manifest's guest path, passed to aw with `-m`.
+    pub path: PathBuf,
+    /// Guest paths of the present files a process hook reads.
+    pub files: Vec<PathBuf>,
     pub hash: String,
     pub key: Option<TrustKey>,
     pub review: String,
@@ -630,7 +633,7 @@ impl AdmittedAwManifest {
         }
         if let (Some(id), Some(state)) = (&run.native_session, &run.profile_state) {
             if super::super::profile_state::resume_manifest(&state.run_dir, id)?
-                != self.0.snapshot.record.path
+                != self.0.snapshot.path
             {
                 return Err(Refusal::Changed.into());
             }
@@ -761,8 +764,8 @@ impl Plan {
         let mut review = format!("aw manifest {path:?} via {origin}\n");
         let mut inputs = vec![path.clone(), lock_path.clone()];
         let mut names = BTreeSet::new();
-        let mut files = BTreeMap::new();
-        let mut plugins = BTreeMap::new();
+        let mut files = Vec::new();
+        let mut plugins = BTreeSet::new();
         for fact in &self.configured {
             inventory.add("selector", fact, "", Some(&digest(fact.as_bytes())));
             writeln!(review, "{fact}").unwrap();
@@ -817,8 +820,8 @@ impl Plan {
                         hash.as_deref().unwrap_or("absent")
                     )
                     .unwrap();
-                    if let Some(hash) = hash {
-                        files.insert(p.clone(), hash);
+                    if hash.is_some() {
+                        files.push(p.clone());
                     }
                     inputs.push(p);
                 } else {
@@ -883,7 +886,7 @@ impl Plan {
                 && !plugin.permissions.process.is_empty()
                 && tree.has_servers
             {
-                files.insert(root.join("mcp.json"), tree.entries["mcp.json"].1.clone());
+                files.push(root.join("mcp.json"));
             }
             let sum = tree_digest(&tree.entries);
             writeln!(
@@ -892,7 +895,7 @@ impl Plan {
                 tree.entries.len()
             )
             .unwrap();
-            if plugins.insert(name.to_owned(), sum).is_some() {
+            if !plugins.insert(name.to_owned()) {
                 return Err(unsafe_input(&root));
             }
             for (entry, (mode, hash)) in tree.entries {
@@ -935,13 +938,8 @@ impl Plan {
         Ok(Snapshot {
             hooks,
             relocated,
-            record: Record {
-                path,
-                manifest: text,
-                lock: lock_text,
-                plugins,
-                files,
-            },
+            path,
+            files,
             hash,
             key,
             review,

@@ -1,5 +1,5 @@
 //! Admission for the built-in aw loader. Only a reviewed (or entirely
-//! host-owned) snapshot can produce the read-only trust carrier.
+//! host-owned) snapshot is handed to aw, by path with `-m`.
 mod admission;
 mod delivery;
 pub mod home;

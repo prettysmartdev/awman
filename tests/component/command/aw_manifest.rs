@@ -104,9 +104,9 @@ fn aw_is_refused_where_its_inputs_cannot_be_inspected() {
 
 #[cfg(unix)]
 #[test]
-fn delivery_uses_reviewed_record_across_replacements() {
+fn delivery_passes_reviewed_path_across_replacements() {
     let s = crate::support::sandbox(
-        "command::aw_manifest::delivery_uses_reviewed_record_across_replacements",
+        "command::aw_manifest::delivery_passes_reviewed_path_across_replacements",
     );
     let e = engine(&s);
     let session = super::settings_profiles::session(&s);
@@ -137,46 +137,29 @@ fn delivery_uses_reviewed_record_across_replacements() {
     run.env_passthrough = Some(vec!["AW_MANIFEST".into()]);
     let opts = resolve(&run).unwrap();
     let guest = "/workspace/other.toml";
-    assert!(!opts
-        .agent_argv()
-        .unwrap()
-        .iter()
-        .any(|v| v == "-m" || v.contains("--manifest")));
+    // The admitted path is the only selector aw receives: once, as `-m`,
+    // with no AW_MANIFEST and no trust record or trust mount of awman's.
+    let argv = opts.agent_argv().unwrap();
+    let at = argv.iter().position(|v| v == "-m").unwrap();
+    assert_eq!(argv[at + 1], guest);
     assert_eq!(
-        opts.env_literal
-            .iter()
-            .find(|v| v.key == "AW_MANIFEST")
-            .unwrap()
-            .value,
-        guest
+        argv.iter()
+            .filter(|v| *v == "-m" || v.contains("--manifest") || v.contains("other.toml"))
+            .count(),
+        2
     );
+    assert!(!opts.env_literal.iter().any(|v| v.key == "AW_MANIFEST"));
     assert!(!opts.env_passthrough.iter().any(|v| v.0 == "AW_MANIFEST"));
-    let mount = opts
+    assert!(!opts
         .overlays
         .iter()
-        .find(|m| m.container_path.ends_with(".local/state/aw/trust"))
-        .unwrap();
-    assert_eq!(mount.permission, OverlayPermission::ReadOnly);
-    let carrier = mount
-        .host_path
-        .join(format!("{}.json", digest(guest.as_bytes())));
+        .any(|m| m.container_path.to_string_lossy().contains("trust")));
     let check = opts.aw_verification.as_ref().unwrap();
     check.verify().unwrap();
     let replacement = root.join("replacement");
     fs::write(&replacement, "# replacement").unwrap();
     fs::rename(&replacement, &path).unwrap();
     assert_eq!(check.verify().unwrap_err().code(), "aw_manifest_changed");
-    assert_eq!(
-        fs::read(&carrier).unwrap(),
-        include_bytes!("../../fixtures/aw/manifests/init-minimal/reviewed-record.json")
-    );
-    let record: serde_json::Value = serde_json::from_slice(&fs::read(&carrier).unwrap()).unwrap();
-    assert_eq!(
-        record,
-        serde_json::json!({"path":guest,"manifest":MINIMAL,"lock":null,"plugins":{},"files":{}})
-    );
-    drop(opts);
-    assert!(!carrier.exists());
     s.finish();
 }
 
@@ -212,6 +195,17 @@ fn sibling_lock_and_process_config_presence_are_bound() {
             let opts = e
                 .resolve_agent_options(&session, &agent(), &run, &Default::default())
                 .unwrap();
+            // A present process file is the reviewed one, read-only.
+            let config = std::path::Path::new("/workspace/tools/.mcp.json");
+            assert_eq!(
+                opts.overlays
+                    .iter()
+                    .find(|m| m.container_path == config)
+                    .map(|m| (m.permission, m.host_path.clone())),
+                root.join("tools/.mcp.json")
+                    .exists()
+                    .then(|| (OverlayPermission::ReadOnly, root.join("tools/.mcp.json")))
+            );
             let path = root.join(input);
             match change {
                 Some(bytes) => fs::write(path, bytes).unwrap(),
@@ -544,22 +538,16 @@ fn plugin_tree_binds_executable_bits_and_file_changes() {
     let opts = e
         .resolve_agent_options(&session, &agent(), &run, &Default::default())
         .unwrap();
+    // The servers file a process grant reads is the reviewed file, mounted
+    // read-only inside the writable workspace.
     let mount = opts
         .overlays
         .iter()
-        .find(|m| m.container_path.ends_with("trust"))
+        .find(|m| m.container_path.ends_with("plugins/devtools/mcp.json"))
         .unwrap();
-    let record = mount
-        .host_path
-        .join(format!("{}.json", digest(b"/workspace/aw.toml")));
-    let mcp = digest(&fs::read(base.join("mcp.json")).unwrap());
+    assert_eq!(mount.permission, OverlayPermission::ReadOnly);
+    assert_eq!(mount.host_path, base.join("mcp.json"));
     fs::write(base.join("mcp.json"), "replacement").unwrap();
-    let record: serde_json::Value = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
-    assert_eq!(record["files"]["/workspace/plugins/devtools/mcp.json"], mcp);
-    assert_eq!(
-        record["plugins"]["devtools"],
-        golden["with_bin_validator_not_executable"]
-    );
     assert_eq!(
         opts.aw_verification.unwrap().verify().unwrap_err().code(),
         "aw_manifest_changed"
@@ -698,6 +686,17 @@ fn literal<'a>(
     value
 }
 
+/// The one manifest path aw is started with.
+pub(crate) fn selected(
+    options: &awman::engine::container::options::ResolvedContainerOptions,
+) -> String {
+    let argv = options.agent_argv().unwrap();
+    let mut found = argv.iter().enumerate().filter(|(_, v)| *v == "-m");
+    let (at, _) = found.next().expect("no -m");
+    assert!(found.next().is_none(), "-m twice");
+    argv[at + 1].clone()
+}
+
 /// Settings, state, cache and data follow the image's own HOME, and an image
 /// whose HOME differs from the admitted one is never launched with the old
 /// mapping.
@@ -725,7 +724,7 @@ fn settings_and_state_follow_the_image_home() {
     };
     let opts = resolve(&run).unwrap();
     assert_eq!(
-        literal(&opts, "AW_MANIFEST"),
+        selected(&opts),
         "/srv/agent/.config/aw/manifests/default.toml"
     );
     for (key, path) in [
@@ -744,7 +743,7 @@ fn settings_and_state_follow_the_image_home() {
     assert_eq!(resolve(&run).unwrap_err().code(), "aw_manifest_changed");
     approve(&e, &session, &mut run);
     assert_eq!(
-        literal(&resolve(&run).unwrap(), "AW_MANIFEST"),
+        selected(&resolve(&run).unwrap()),
         "/home/other/.config/aw/manifests/default.toml"
     );
     s.finish();
@@ -972,11 +971,9 @@ fn only_aws_own_plugin_skills_hook_qualifies() {
 /// record carrier. Neither may be reachable through another mount.
 #[cfg(unix)]
 #[test]
-fn compiled_code_and_trust_carrier_have_no_guest_alias() {
+fn compiled_code_has_no_guest_alias() {
     use awman::data::config::overlays::DirectorySpec;
-    let mut s = crate::support::sandbox(
-        "command::aw_manifest::compiled_code_and_trust_carrier_have_no_guest_alias",
-    );
+    let s = crate::support::sandbox("command::aw_manifest::compiled_code_has_no_guest_alias");
     let e = engine(&s);
     let session = super::settings_profiles::session(&s);
     let planted = s.work().join("planted");
@@ -1016,21 +1013,6 @@ fn compiled_code_and_trust_carrier_have_no_guest_alias() {
             "agent_mode_conflict"
         );
     }
-
-    let link = s.tmp().join("link");
-    std::os::unix::fs::symlink(&planted, &link).unwrap();
-    for key in ["TMPDIR", "TMP", "TEMP"] {
-        s.env_mut().set(key, &link);
-    }
-    let session = super::settings_profiles::session(&s);
-    let mut run = AgentRunOptions::default();
-    approve(&e, &session, &mut run);
-    assert_eq!(
-        e.resolve_agent_options(&session, &agent(), &run, &Default::default())
-            .unwrap_err()
-            .code(),
-        "aw_manifest_changed"
-    );
     s.finish();
 }
 

@@ -490,11 +490,15 @@ paths={state="/workspace/history"}"#,
             .contains("\"chosen\":false"));
         assert!(!opts.env_literal.iter().any(|v| v.key == "AW_MANIFEST"));
         let argv = opts.agent_argv().unwrap();
+        // aw refuses a resume without a selector (AW0152), so the recorded
+        // manifest is named explicitly, as for a new session.
         assert_eq!(&argv[..3], ["aw", "--resume", ID]);
+        let selector = ["-m", "/home/awman/.aw/manifests/team.toml"];
         if headless {
-            assert_eq!(&argv[3..], ["-p", "follow up"])
+            assert_eq!(&argv[3..5], selector);
+            assert_eq!(&argv[5..], ["-p", "follow up"])
         } else {
-            assert_eq!(argv.len(), 3)
+            assert_eq!(&argv[3..], selector)
         }
         drop(opts);
         p.leave(runtime.clone(), TurnStateAtExit::Complete)

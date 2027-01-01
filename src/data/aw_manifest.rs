@@ -1,6 +1,6 @@
-//! Data shared by admission, the review UI and the guest loader's trust record.
+//! Data shared by admission and the review UI.
 //! No evaluation or secret expansion takes place here.
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -248,21 +248,6 @@ impl Inventory {
     pub fn digest(mut self) -> String {
         self.0.sort();
         digest(format!("awman-aw-manifest-v1\0{}", self.0.concat()).as_bytes())
-    }
-}
-
-/// Deliberately not Debug: the raw manifest is only shown in exact review.
-#[derive(Serialize)]
-pub struct Record {
-    pub path: PathBuf,
-    pub manifest: String,
-    pub lock: Option<String>,
-    pub plugins: BTreeMap<String, String>,
-    pub files: BTreeMap<PathBuf, String>,
-}
-impl Record {
-    pub fn filename(&self) -> String {
-        format!("{}.json", digest(self.path.to_string_lossy().as_bytes()))
     }
 }
 

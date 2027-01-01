@@ -157,9 +157,12 @@ async fn one_shot_output_errors_and_exit_codes_are_forwarded_unchanged() {
         ] {
             assert!(argv.windows(2).any(|w| w == pair), "{pair:?}: {argv:?}");
         }
-        assert!(!argv
-            .iter()
-            .any(|a| a == "-m" || a == "--stdio" || a == "-s"));
+        assert!(
+            argv.windows(2)
+                .any(|w| w[0] == "-m" && w[1].ends_with("/manifests/default.toml")),
+            "{argv:?}"
+        );
+        assert!(!argv.iter().any(|a| a == "--stdio" || a == "-s"));
     }
     w.finish().await;
 }

@@ -3,23 +3,21 @@ use super::{
     home::Home,
     Refusal,
 };
-use crate::data::{
-    aw_manifest::Selector, fs::private_files::write_private_json_atomic, session::Session,
-};
+use crate::data::{aw_manifest::Selector, session::Session};
 use crate::engine::{
-    container::options::{ContainerOption, EnvLiteral, MountGuard, OverlayPermission, OverlaySpec},
+    container::options::{ContainerOption, EnvLiteral, OverlayPermission, OverlaySpec},
     error::EngineError,
 };
 use std::{path::Path, sync::Arc};
 
-/// All later reads are vetoes only. In particular they can never contribute
-/// bytes to the loader's approval, even on a writable workspace.
+/// All later reads are vetoes only: they can stop a launch whose inputs
+/// changed after review, and never approve anything.
 #[derive(Clone)]
 pub struct Verification {
     plan: Arc<Plan>,
     hash: String,
-    carrier: OverlaySpec,
-    parent: Option<OverlaySpec>,
+    /// The reviewed files a process hook reads, each mounted read-only.
+    configs: Vec<OverlaySpec>,
 }
 impl std::fmt::Debug for Verification {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -28,11 +26,10 @@ impl std::fmt::Debug for Verification {
 }
 impl Verification {
     // No path-based exception to the project overlap rule. Only this
-    // launch's exact private state/settings parent and read-only child.
+    // launch's exact read-only files, each inside the mount it was read from.
     pub(crate) fn allows(&self, a: &OverlaySpec, b: &OverlaySpec) -> bool {
-        self.parent.as_ref().is_some_and(|parent| {
-            (parent == a && &self.carrier == b) || (parent == b && &self.carrier == a)
-        })
+        a.container_path != b.container_path
+            && (self.configs.contains(a) || self.configs.contains(b))
     }
     pub fn verify(&self) -> Result<(), EngineError> {
         if self.plan.snapshot().is_ok_and(|s| s.hash == self.hash) {
@@ -84,7 +81,6 @@ impl super::AdmittedAwManifest {
         // Read back the staged files as delivered. Applying exclusions a
         // second time would hide staging bugs (including an unexpected lock).
         actual.staged = true;
-        let trust = plan.home.trust(home);
         let cwd = options.iter().find_map(|o| {
             if let ContainerOption::WorkingDir(p) = o {
                 Some(p)
@@ -124,8 +120,7 @@ impl super::AdmittedAwManifest {
             }
         }
         for (guest, _) in &mounts {
-            if guest.starts_with(&trust)
-                || home.starts_with(guest)
+            if home.starts_with(guest)
                 || (plan.home.config != ".aw" && guest.starts_with(home.join(".aw")))
             {
                 return Err(Refusal::Changed.into());
@@ -156,84 +151,30 @@ impl super::AdmittedAwManifest {
                 return Err(Refusal::Changed.into());
             }
         }
-        let mut parent = None;
-        for &(guest, host) in &mounts {
-            if !trust.starts_with(guest) {
-                continue;
-            }
-            let expected = if plan.home.config == ".aw" {
-                home.join(".aw")
-            } else {
-                home.join(".local/state/aw")
-            };
-            let owned_parent = plan.home.config != ".aw" && plan.profile.as_deref() == Some(host)
-                || options.iter().any(|opt| match opt {
-                    ContainerOption::TemporaryDirectoryMount { guard, .. }
-                    | ContainerOption::RetainMountGuard(guard) => guard.host_path() == host,
-                    _ => false,
-                });
-            if parent.is_some() || guest != expected || !owned_parent {
-                return Err(Refusal::Changed.into());
-            }
-            // Create the nested mount point here. A runtime would create it
-            // as root inside this private copy, and awman could then not
-            // remove the copy after the run.
-            crate::data::fs::private_files::create_private_dir(
-                &host.join(trust.strip_prefix(guest).map_err(|_| Refusal::Changed)?),
-            )?;
-            parent = Some(OverlaySpec {
-                container_path: guest.to_owned(),
-                host_path: host.to_owned(),
-                permission: OverlayPermission::ReadWrite,
+        // aw checks these files only for a manifest with a trust record of its
+        // own. Mounted read-only, the reviewed bytes are what every hook reads.
+        let mut configs = Vec::new();
+        for guest in &snapshot.files {
+            let (map, rel) = actual.mapping(guest)?;
+            configs.push(OverlaySpec {
+                host_path: map.host.join(rel),
+                container_path: guest.clone(),
+                permission: OverlayPermission::ReadOnly,
             });
         }
-        let mut builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let dir = builder
-            .prefix("awman-aw-trust-")
-            .tempdir_in(session.env().temp_dir())
-            .map_err(|_| Refusal::Changed)?;
-        // A writable alias (for example a workspace-local TMPDIR) could
-        // otherwise expose the private record via a second guest path.
-        // Both sides are resolved paths, so a link cannot hide the alias.
-        if mounts
-            .iter()
-            .any(|(_, source)| dir.path().starts_with(source))
-        {
-            return Err(Refusal::Changed.into());
-        }
-        crate::data::fs::private_files::create_private_dir(dir.path())?;
-        write_private_json_atomic(
-            &dir.path().join(snapshot.record.filename()),
-            &snapshot.record,
-            || Ok(()),
-        )?;
-        let carrier = OverlaySpec {
-            host_path: dir.path().to_owned(),
-            container_path: trust,
-            permission: OverlayPermission::ReadOnly,
-        };
         let guard = Verification {
             plan: Arc::new(actual),
             hash: snapshot.hash.clone(),
-            parent,
-            carrier: carrier.clone(),
+            configs: configs.clone(),
         };
         guard.verify()?;
-        options.push(ContainerOption::Overlay(carrier));
-        options.push(ContainerOption::RetainMountGuard(MountGuard::new_dir(dir)));
-        // The loader uses the validated record for resume. An injected
-        // selector could turn it into an explicit (implicitly chosen) input.
-        if plan.resume.is_none() {
-            options.push(ContainerOption::EnvLiteral(EnvLiteral {
-                key: "AW_MANIFEST".into(),
-                value: snapshot.record.path.to_string_lossy().into_owned(),
-            }));
-        }
+        options.extend(configs.into_iter().map(ContainerOption::Overlay));
+        // The selector is always explicit, for a new session and for resume:
+        // aw starts the admitted path unasked and keeps no record of it.
+        options.push(ContainerOption::ManagedAgentFlags(vec![
+            "-m".into(),
+            snapshot.path.to_string_lossy().into_owned(),
+        ]));
         options.push(ContainerOption::AwVerification(Arc::new(guard)));
         Ok(())
     }
