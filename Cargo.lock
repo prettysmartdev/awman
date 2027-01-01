@@ -2890,7 +2890,7 @@ dependencies = [
  "jiff-core",
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]

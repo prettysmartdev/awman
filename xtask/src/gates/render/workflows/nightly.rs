@@ -200,10 +200,41 @@ const HEAD: &str = r####"  full:
           if-no-files-found: error
           retention-days: 30
 
-  mutation:
-    name: Mutation testing (Layer 0 and Layer 2, sampled)
+  mutation-plan:
+    name: Plan the complete daily mutation sample
+    runs-on: @@RUNS_ON@@
+    timeout-minutes: 20
+    steps:
+@@CHECKOUT@@
+@@RUST@@
+      - name: Install pinned mutation tool
+        run: |
+          cargo xtask ci install-tool cargo-mutants
+          echo "$PWD/target/xtask-tools" >> "$GITHUB_PATH"
+      - name: Freeze the daily sample once for all partitions
+        run: |
+          shards=40
+          shard=$(( $(date -u +%j | sed 's/^0*//') % shards ))
+          cargo mutants --package awman --file 'src/data/**/*.rs' --file 'src/command/**/*.rs' \
+            --shard "$shard/$shards" --list --json > daily-mutants.json
+          cargo xtask ci mutation plan --inventory daily-mutants.json --daily-shard "$shard" --out mutation-plan.json
+      - name: Retain the exact sample and source
+        uses: @@UPLOAD@@
+        with:
+          name: mutation-plan-${{ github.sha }}
+          path: mutation-plan.json
+          if-no-files-found: error
+          retention-days: 30
+
+  mutation-partition:
+    name: Mutation partition ${{ matrix.partition }}
+    needs: mutation-plan
     runs-on: @@RUNS_ON@@
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: @@MUTATION_PARTITIONS@@
     steps:
 @@CHECKOUT@@
 @@RUST@@
@@ -212,21 +243,34 @@ const HEAD: &str = r####"  full:
           cargo xtask test install-runner
           cargo xtask ci install-tool cargo-mutants
           echo "$PWD/target/xtask-tools" >> "$GITHUB_PATH"
-      - name: Mutate a sample (shard chosen by the date, so the whole tree cycles)
+      - name: Download the frozen sample
+        uses: @@DOWNLOAD@@
+        with:
+          name: mutation-plan-${{ github.sha }}
+          path: mutation-plan
+      - name: Select this partition without dropping or repeating a mutant
+        id: partition
+        env:
+          PARTITION: ${{ matrix.partition }}
+        run: |
+          mkdir -p mutants
+          cargo xtask ci mutation partition --plan mutation-plan/mutation-plan.json \
+            --partition "$PARTITION" --out mutants/expected.json >> "$GITHUB_OUTPUT"
+      - name: Mutate this part of the unchanged daily sample
         env:
           # Keep each worker to one compiler. cargo-mutants' shared jobserver
           # overrides this Cargo limit unless disabled explicitly below.
           CARGO_BUILD_JOBS: "1"
+          SHARD: ${{ steps.partition.outputs.shard }}
         run: |
-          shards=40
-          shard=$(( $(date -u +%j | sed 's/^0*//') % shards ))
-          echo "mutation shard $shard of $shards" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "mutation partition $SHARD" | tee -a "$GITHUB_STEP_SUMMARY"
           status=0
           bash ci/diagnostic-run.sh mutants/runner-telemetry.log cargo mutants --package awman --test-tool nextest \
             --file 'src/data/**/*.rs' --file 'src/command/**/*.rs' \
-            --shard "$shard/$shards" --jobs 2 --jobserver=false --minimum-test-timeout 60 --output mutants || status=$?
+            --shard "$SHARD" --jobs 2 --jobserver=false --minimum-test-timeout 60 --output mutants || status=$?
           # Exit 2 means some mutants survived: that is the finding, not a failure to run.
           if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then exit "$status"; fi
+          cargo xtask ci mutation check --expected mutants/expected.json --results mutants/mutants.out
       - name: Surviving mutants
         if: ${{ always() }}
         run: |
@@ -237,9 +281,47 @@ const HEAD: &str = r####"  full:
         if: ${{ always() }}
         uses: @@UPLOAD@@
         with:
-          name: mutation-${{ github.sha }}
+          name: mutation-${{ github.sha }}-partition-${{ matrix.partition }}
           path: mutants
-          if-no-files-found: warn
+          if-no-files-found: error
+          retention-days: 30
+
+  mutation:
+    name: Mutation testing (Layer 0 and Layer 2, sampled)
+    if: ${{ always() }}
+    needs: [mutation-plan, mutation-partition]
+    runs-on: @@RUNS_ON@@
+    timeout-minutes: 10
+    steps:
+@@CHECKOUT@@
+@@RUST@@
+      - name: Download the frozen sample
+        uses: @@DOWNLOAD@@
+        with:
+          name: mutation-plan-${{ github.sha }}
+          path: mutation-plan
+      - name: Download every partition including partial findings
+        uses: @@DOWNLOAD@@
+        with:
+          pattern: mutation-${{ github.sha }}-partition-*
+          path: mutation-parts
+      - name: Reconcile the complete daily sample
+        env:
+          PARTITIONS_RESULT: ${{ needs.mutation-partition.result }}
+        run: |
+          cargo xtask ci mutation reconcile --plan mutation-plan/mutation-plan.json --dir mutation-parts --out mutation-report.md
+          cat mutation-report.md >> "$GITHUB_STEP_SUMMARY"
+          test "$PARTITIONS_RESULT" = success
+      - name: Retain the complete outcome inventory and sample plan
+        if: ${{ always() }}
+        uses: @@UPLOAD@@
+        with:
+          name: mutation-${{ github.sha }}
+          path: |
+            mutation-report.md
+            mutation-plan/mutation-plan.json
+            mutation-parts/**/mutants.out/outcomes.json
+          if-no-files-found: error
           retention-days: 30
 
   coverage:
@@ -485,6 +567,10 @@ pub fn render(m: &Manifest) -> Result<String> {
             ("RUST", &indent(&rust(&linux.toolchain, &[]), 6)),
             ("UPLOAD", UPLOAD),
             ("DOWNLOAD", DOWNLOAD),
+            (
+                "MUTATION_PARTITIONS",
+                &serde_json::to_string(&(0..crate::ci::mutation::PARTITIONS).collect::<Vec<_>>())?,
+            ),
         ],
     ));
     let artifact_jobs = artifacts(m)?;

@@ -9,6 +9,21 @@ aw=/usr/local/bin/aw-released
 case "${1:-}" in
 check | update | --version) exec "$aw" "$@" ;;
 esac
+# Retain the actual guest identity and private delivery metadata when a real
+# runtime journey fails. No file contents, task arguments or credentials enter
+# this diagnostic. In particular, an inaccessible manifest is not proof that
+# it was never mounted; do not repair this by relaxing private modes.
+{
+    printf 'journey: guest uid=%s gid=%s\n' "$(id -u)" "$(id -g)"
+    for path in "$HOME/.aw" "$HOME/.aw/manifests" \
+        "$HOME/.aw/manifests/default.toml" "$HOME/.aw/state/trust" \
+        "$HOME/.local/state/aw/trust"; do
+        stat -c 'journey: uid=%u gid=%g mode=%a %n' "$path" || :
+        if [ -r "$path" ]; then
+            printf 'journey: readable %s\n' "$path"
+        fi
+    done
+} >&2
 ready=$(mktemp -u /tmp/journey-ready.XXXXXXXX)
 perl /journey/model.pl 18791 /journey-log "$ready" </dev/null >/dev/null 2>&1 &
 tries=0

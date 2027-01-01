@@ -15,6 +15,7 @@ mod digest;
 mod flake;
 mod lint_notice;
 mod lint_shell;
+pub(crate) mod mutation;
 pub(crate) mod plan_outputs;
 mod seeded;
 mod summary;
@@ -43,6 +44,7 @@ usage: cargo xtask ci <helper> [args]
   actionlint-config --out FILE               custom runner labels from the manifest
   flake-report --in DIR --out FILE           intermittent failures across repeated runs
   seeded-defects pipeline|source             seeded-defect runs (nightly)
+  mutation plan|partition|check|reconcile    complete daily mutation inventory across workers
   timings --store FILE --out FILE            plan timing input from the timing store
 ";
 
@@ -71,6 +73,7 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
         "actionlint-config" => tools::actionlint_config(&root, rest),
         "flake-report" => flake::run(rest),
         "seeded-defects" => seeded::run(&root, rest),
+        "mutation" => mutation::run(&root, rest),
         "timings" => timings::run(rest),
         other => {
             eprint!("xtask ci: unknown helper `{other}`\n\n{USAGE}");

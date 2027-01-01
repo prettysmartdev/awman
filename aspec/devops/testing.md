@@ -561,6 +561,24 @@ expires = "2026-12-31"
 The manifest runner accepts `--test-threads N` (a positive integer) to limit
 nextest parallelism without changing suite deadlines, retries or selection.
 
+Nightly mutation freezes the existing date-selected 1/40 sample once, bound to
+the source, tree, run and attempt. It divides that same sample among 64 hosted
+partitions: residue `d + 40*p` modulo `40*64` is partition `p` of daily residue
+`d` modulo 40. The union is unchanged, with no duplicate mutants. Each partition
+keeps both workers, one compiler per worker, the complete original test selection
+and all deadlines. Retained outcomes showed 471 seconds for baseline compilation
+and 341 seconds to rebuild one mutant; the single job completed only 16 of 638
+selected mutants before its one-hour limit. Parallel partitions address that
+serial workload without treating a longer timeout as coverage.
+
+Every partition retains its expected inventory and complete cargo-mutants output.
+Reconciliation requires all 64 partitions, one successful build/test baseline in
+each, and exactly one completed outcome for every selected mutant. Missing,
+duplicate, unexpected, timed-out or partial results remain nonpassing. Surviving
+mutants remain diagnostic findings, listed in summaries and retained in full;
+completion does not establish that the surviving behavior is tested. This keeps
+the existing Nightly verdict policy for diagnostics unchanged.
+
 ## Execution and evidence
 
 Every selected suite must contain tests. The runner captures compiled inventory, executes with zero retries, clears stale JUnit, and records source hashes and actual results. Missing tests, required skips and changed inputs fail validation. Component contracts in private library modules are selected explicitly by the manifest; placement alone never grants unit-tier privileges.
