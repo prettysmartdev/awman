@@ -1710,6 +1710,8 @@ fn aw_active_home_delivers_only_manifests_and_plugins() {
         fs::write(staged.join("manifests/fork.toml"), "# fork").unwrap();
         fs::write(staged.join("manifests/default.toml"), "# edited").unwrap();
         drop(launch);
+        // The copy lasts until awman has looked for forks to keep.
+        assert!(run.aw_manifest.as_ref().unwrap().keep_forks().is_empty());
         assert!(!staged.exists());
         assert!(!source.join("manifests/fork.toml").exists());
         assert_eq!(
