@@ -1066,12 +1066,13 @@ impl WorkflowEngine {
     }
 
     /// Wait for an `on_failure` agent to finish. Under `--yolo` (which
-    /// `--dynamic` implies) a stuck agent gets the same yolo countdown a
-    /// workflow step does, and its OSC 7501 reports the same
-    /// `yolo_countdown_*` hooks and the same execution-scoped
+    /// `--dynamic` implies), and in any run nobody attends, a stuck agent
+    /// gets the same yolo countdown a workflow step does, and its OSC 7501
+    /// reports the same `yolo_countdown_*` hooks and the same execution-scoped
     /// [`CompletionArm`](super::program_status::CompletionArm) a step gets:
     /// a `done` arms only after the agent was seen working, and Esc or Ctrl-W
-    /// dismisses that transition only (the agent keeps running). Fresh
+    /// dismisses that transition only (the agent keeps running). A Ctrl-W
+    /// made before the countdown started is not such a dismissal. Fresh
     /// output cancels a silence countdown, and expiry stops the agent and
     /// reaps it before the failed phase step is retried. An external cancel
     /// stops the agent (its `CancelHandle` and `stop_agent`) and returns
@@ -1099,9 +1100,13 @@ impl WorkflowEngine {
             last_report: None,
             tracker: exec.program_status_tracker(),
         };
-        // The window always follows this attempt. Only yolo acts on its events.
+        // The window always follows this attempt. Its events are acted on
+        // under yolo, and whenever nobody attends the run: the agent is then
+        // bounded by the same countdowns as a step, never left to wait for a
+        // person. An attended run without yolo leaves the agent to its user.
         let events = frontend::watch_sequential_agent(self.frontend.as_mut(), &exec);
-        let mut stuck_rx = self.yolo.then_some(events);
+        let attended = !self.non_interactive && self.frontend.supports_interactive_recovery();
+        let mut stuck_rx = (self.yolo || !attended).then_some(events);
 
         let (wait_tx, mut wait_rx) =
             tokio::sync::oneshot::channel::<Result<AgentExitInfo, EngineError>>();
@@ -1128,6 +1133,12 @@ impl WorkflowEngine {
                     self.frontend.report_container_exited(KILLED_EXIT_CODE);
                     return Ok(KILLED_EXIT_CODE);
                 }
+                // Setup and teardown have no control board, so a Ctrl-W made
+                // while no countdown runs is dropped here, before the events
+                // below (the select is biased). Left queued, it would be
+                // read by the next countdown as the user dismissing it
+                // (#145). Ctrl-W on a running countdown still cancels it.
+                Some(_) = Self::recv_engine(&mut self.engine_rx) => continue,
                 Some(event) = Self::recv_stuck(&mut stuck_rx) => {
                     match event {
                         StuckEvent::Stuck => {}
@@ -1216,8 +1227,8 @@ impl WorkflowEngine {
     }
 
     /// An `on_failure` agent reported its status (WI 0141; only watched under
-    /// yolo, like silence). Its exit code is ignored and the failed phase step
-    /// is retried afterwards, so every countdown's expiry just stops the agent:
+    /// yolo or with nobody attending, like silence). Its exit code is ignored
+    /// and the failed phase step is retried afterwards, so every countdown's expiry just stops the agent:
     /// `done` hands the step back sooner, and a problem the agent cannot get
     /// past never holds the phase forever. A `blocked` agent with a user
     /// present waits for them. The attempt's `watch` applies the same
@@ -1257,7 +1268,8 @@ impl WorkflowEngine {
             }
             let ReportedResponse::Countdown(kind) = response else {
                 // Resume / needs-you: keep waiting. (Boards are never shown
-                // during setup/teardown, and this path only runs under yolo.)
+                // during setup/teardown, and an attended run without yolo
+                // never watches the agent.)
                 return Ok(None);
             };
             match self
