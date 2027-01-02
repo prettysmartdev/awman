@@ -660,7 +660,7 @@ impl WorkflowEngine {
                         .first()
                         .and_then(|s| s.output_tail.clone());
                     match self
-                        .drive_agent_countdown(step_name, kind, wait_rx, stuck_rx, tail)
+                        .drive_agent_countdown(step_name, kind, wait_rx, stuck_rx, tail, true)
                         .await?
                     {
                         AgentCountdownEnd::Exited((exec_back, exit_result)) => {
@@ -767,7 +767,8 @@ impl WorkflowEngine {
     /// frontend, and stop on expiry, Esc, Ctrl-W, the container exiting (its
     /// wait result is handed back untouched), a report that needs a different
     /// response, or — for `AgentError` — fresh output. Shared by workflow
-    /// steps and `on_failure` remediation agents.
+    /// steps and `on_failure` remediation agents; only a step has a control
+    /// board (`has_board`) for a Ctrl-W made before the countdown shows.
     pub(super) async fn drive_agent_countdown<T>(
         &mut self,
         step_name: &str,
@@ -775,6 +776,7 @@ impl WorkflowEngine {
         wait_rx: &mut tokio::sync::oneshot::Receiver<T>,
         stuck_rx: &mut Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
         output_tail: Option<Arc<OutputTail>>,
+        has_board: bool,
     ) -> Result<AgentCountdownEnd<T>, EngineError> {
         let total = countdown_duration(kind);
         let mut start = Instant::now();
@@ -824,7 +826,9 @@ impl WorkflowEngine {
                         }
                     }
                     Some(req) = Self::recv_engine(&mut self.engine_rx) => {
-                        if let EngineRequest::OpenControlBoard { .. } = req {
+                        // With no board to open, Ctrl-W answers nothing the
+                        // user has seen: the countdown still starts (#145).
+                        if has_board && matches!(req, EngineRequest::OpenControlBoard { .. }) {
                             return Ok(AgentCountdownEnd::ShowControlBoard);
                         }
                     }

@@ -8,6 +8,8 @@
 mod config_tree;
 mod credentials;
 mod oci;
+#[cfg(unix)]
+mod read_only_dir;
 mod repo;
 mod work_item;
 mod workflow;
@@ -15,6 +17,8 @@ mod workflow;
 pub use config_tree::{ConfigPaths, ConfigTree};
 pub use credentials::{CredentialFiles, WrittenCredential};
 pub use oci::{Blob, OciImage, OciImageBuilder};
+#[cfg(unix)]
+pub use read_only_dir::ReadOnlyDir;
 pub use repo::{Repo, RepoBuilder};
 pub use work_item::WorkItemBuilder;
 pub use workflow::{WorkflowBuilder, WorkflowStep};

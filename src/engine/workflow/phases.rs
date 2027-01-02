@@ -262,6 +262,11 @@ impl WorkflowEngine {
                 self.set_phase_step_failed(kind, index, &error.to_string());
             }
         }
+        // A phase has no control board: a Ctrl-W made during it must not open
+        // one over the first workflow step, which may be unattended by then.
+        if let Some(requests) = self.engine_rx.as_mut() {
+            while requests.try_recv().is_ok() {}
+        }
         result
     }
 
@@ -1066,9 +1071,9 @@ impl WorkflowEngine {
     }
 
     /// Wait for an `on_failure` agent to finish. Under `--yolo` (which
-    /// `--dynamic` implies), and in any run nobody attends, a stuck agent
-    /// gets the same yolo countdown a workflow step does, and its OSC 7501
-    /// reports the same `yolo_countdown_*` hooks and the same execution-scoped
+    /// `--dynamic` implies) a stuck agent gets the same yolo countdown a
+    /// workflow step does. Under yolo, and in any run nobody attends, its OSC
+    /// 7501 reports get the same `yolo_countdown_*` hooks and execution-scoped
     /// [`CompletionArm`](super::program_status::CompletionArm) a step gets:
     /// a `done` arms only after the agent was seen working, and Esc or Ctrl-W
     /// dismisses that transition only (the agent keeps running). A Ctrl-W
@@ -1101,9 +1106,9 @@ impl WorkflowEngine {
             tracker: exec.program_status_tracker(),
         };
         // The window always follows this attempt. Its events are acted on
-        // under yolo, and whenever nobody attends the run: the agent is then
-        // bounded by the same countdowns as a step, never left to wait for a
-        // person. An attended run without yolo leaves the agent to its user.
+        // under yolo, and whenever nobody attends the run: the agent's own
+        // reports then end its wait, never a person. An attended run without
+        // yolo leaves the agent to its user.
         let events = frontend::watch_sequential_agent(self.frontend.as_mut(), &exec);
         let attended = !self.non_interactive && self.frontend.supports_interactive_recovery();
         let mut stuck_rx = (self.yolo || !attended).then_some(events);
@@ -1141,7 +1146,11 @@ impl WorkflowEngine {
                 Some(_) = Self::recv_engine(&mut self.engine_rx) => continue,
                 Some(event) = Self::recv_stuck(&mut stuck_rx) => {
                     match event {
-                        StuckEvent::Stuck => {}
+                        StuckEvent::Stuck if self.yolo || watch.last_report.is_some() => {}
+                        // Silence alone says nothing about an agent that never
+                        // reports: without yolo it may be busy with a long,
+                        // quiet command, and it exits by itself.
+                        StuckEvent::Stuck => continue,
                         StuckEvent::Reported(status) => {
                             if let Some(code) = self
                                 .remediation_reported(label, status, &mut watch, &mut wait_rx, &mut stuck_rx)
@@ -1273,7 +1282,7 @@ impl WorkflowEngine {
                 return Ok(None);
             };
             match self
-                .drive_agent_countdown(label, kind, wait_rx, stuck_rx, None)
+                .drive_agent_countdown(label, kind, wait_rx, stuck_rx, None, false)
                 .await?
             {
                 AgentCountdownEnd::Exited(result) => {

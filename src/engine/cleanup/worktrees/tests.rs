@@ -346,20 +346,17 @@ fn a_symlinked_candidate_is_rejected_and_its_target_kept() {
 #[test]
 fn a_recorded_incomplete_teardown_is_finished_later() {
     use crate::engine::git::TeardownMode;
-    use std::os::unix::fs::PermissionsExt;
+    use awman_test_support::fixtures::ReadOnlyDir;
 
     let s = sandbox!("a_recorded_incomplete_teardown_is_finished_later");
     let f = Fixture::new(&s);
     let path = f.worktree("stuck");
-    let parent = path.parent().unwrap().to_path_buf();
-    let mode = |mode| {
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    mode(0o555);
+    // Nothing can be unlinked from the parent, by root either.
+    let held = ReadOnlyDir::new(path.parent().unwrap());
     let teardown = GitEngine::with_env(f.inputs.env.clone())
         .teardown_worktree(&f.root, &path, TeardownMode::Discard, None)
         .unwrap();
-    mode(0o755);
+    held.restore();
     assert!(!teardown.is_complete());
 
     std::fs::write(path.join("later"), "new work").unwrap();

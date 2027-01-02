@@ -305,3 +305,60 @@ pub(crate) fn escaped_processes(root: &std::path::Path) -> Vec<crate::Leak> {
 pub(crate) fn escaped_processes(_root: &std::path::Path) -> Vec<crate::Leak> {
     Vec::new()
 }
+
+/// Set or clear the flag that makes `dir` immutable for every user, root
+/// included. Setting it needs root on Linux.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub(crate) fn set_immutable(dir: &std::path::Path, immutable: bool) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    /// `FS_IMMUTABLE_FL` of `linux/fs.h`.
+    const IMMUTABLE: libc::c_int = 0x10;
+    let file = std::fs::File::open(dir)?;
+    // The kernel reads and writes an `int` for both requests, whatever the
+    // `long` in their definitions says.
+    let mut flags: libc::c_int = 0;
+    // SAFETY: `file` is an open descriptor for the whole call and `flags` is
+    // a live `int`, which is what both requests read or write.
+    unsafe {
+        if libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if immutable {
+            flags |= IMMUTABLE;
+        } else {
+            flags &= !IMMUTABLE;
+        }
+        if libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Set or clear the flag that makes `dir` immutable for every user, root
+/// included.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(crate) fn set_immutable(dir: &std::path::Path, immutable: bool) -> std::io::Result<()> {
+    use std::os::macos::fs::MetadataExt;
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    let current = std::fs::metadata(dir)?.st_flags();
+    let flags = if immutable {
+        current | libc::UF_IMMUTABLE
+    } else {
+        current & !libc::UF_IMMUTABLE
+    };
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    if unsafe { libc::chflags(path.as_ptr(), flags) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// No flag is known here that refuses root.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn set_immutable(_dir: &std::path::Path, _immutable: bool) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
