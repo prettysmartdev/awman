@@ -81,7 +81,7 @@ impl Plan {
             Ok(now) => approved
                 .changed(&now.inventory)
                 .map(|path| format!("{path:?}")),
-            Err(Refusal::Unsafe(path, _) | Refusal::NotFound(path, _)) => Some(path),
+            Err(Refusal::Unsafe(path, _) | Refusal::NotFound(path, ..)) => Some(path),
             Err(_) => Some("\"aw.toml\"".into()),
         };
         changed.map_or(Ok(()), |path| Err(Refusal::Changed(path).into()))
@@ -103,7 +103,9 @@ impl super::AdmittedAwManifest {
     /// After a launch ended: keep each fork aw made in it for this worktree,
     /// as its `.toml` and `.lock` only, and say how to run it. Nothing else of
     /// the private home is kept, and nothing goes to the host aw home.
-    pub fn keep_forks(&self) -> Vec<String> {
+    /// `launch` is what the launch needs before the flag, to be in this
+    /// worktree again.
+    pub fn keep_forks(&self, launch: &str) -> Vec<String> {
         let plan = &self.0.plan;
         let trust = TreeTrust::GuestWritable {
             staging: plan.store.clone(),
@@ -131,7 +133,7 @@ impl super::AdmittedAwManifest {
                 lines.push(match kept {
                     Ok(name) => format!(
                         "aw: kept fork {name} for this worktree. Run it with \
-                         --agent-flag=--manifest={}/{name}.toml",
+                         {launch}--agent-flag=--manifest={}/{name}.toml",
                         aw_forks::GUEST
                     ),
                     Err(why) => format!("aw: fork {made} was not kept: {why}."),

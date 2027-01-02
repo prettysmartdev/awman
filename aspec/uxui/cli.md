@@ -1925,7 +1925,11 @@ profile. Only the causes that links make mention links.
   the session ends, on every route, awman keeps each new fork and prints `aw: kept
   fork <name> for this worktree. Run it with
   --agent-flag=--manifest=/opt/awman/aw-forks/<name>.toml` A fork without a lock is not kept, with a
-  message.
+  message. When the launch chose a worktree (`--worktree`, `--branch`, `--pr`), the
+  printed flags start with `--worktree PATH`, quoted for a shell, since the fork is
+  kept for that worktree. Selecting a fork the worktree does not have fails
+  `aw_manifest_not_found` and says to repeat the `--branch`, `--pr` or `--worktree`
+  of the session that made it.
   - A kept fork runs only when it is selected with that flag, in the same worktree;
     `--fork` alone starts from the original. It is then reviewed like a workspace
     manifest: an interactive launch asks once, an unattended one fails
@@ -1953,7 +1957,8 @@ profile. Only the causes that links make mention links.
   - `aw conversations were kept without hook state. These hooks start fresh on
     resume: gate, …`;
   - for each kept session of the run, `To resume this conversation: awman chat
-    --agent aw --settings-profile NAME --agent-session <id>`.
+    --agent aw --settings-profile NAME --agent-session <id>`, with `--worktree PATH`
+    before `--agent` when the launch chose a worktree.
 
   A session resumes the manifest it was started on, including a kept fork; a
   session that made a fork resumes the original, as in aw. A session whose

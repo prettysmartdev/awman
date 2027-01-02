@@ -9,18 +9,17 @@ pub const GUEST_HOME: &str = "/home/awman";
 pub const CONFIG_ROOTS: [&str; 2] = [".aw", ".config/aw"];
 
 /// The one selection used by inspection, inventory, admission and staging:
-/// the active home below `root`, and whether the host has it. An existing
-/// `~/.aw` wins even when it is empty.
-pub(crate) fn active(root: &Path) -> Result<(&'static str, bool), Refusal> {
-    let mut exists = false;
+/// the active home below `root`, whether or not the host has one. An
+/// existing `~/.aw` wins even when it is empty.
+pub(crate) fn active(root: &Path) -> Result<&'static str, Refusal> {
     for config in CONFIG_ROOTS {
-        exists = aw_inputs::directory(root, Path::new(config))
-            .map_err(|e| super::refused(&root.join(config), aw_inputs::cause(&e)))?;
-        if exists {
-            return Ok((config, true));
+        if aw_inputs::directory(root, Path::new(config))
+            .map_err(|e| super::refused(&root.join(config), aw_inputs::cause(&e)))?
+        {
+            return Ok(config);
         }
     }
-    Ok((CONFIG_ROOTS[1], exists))
+    Ok(CONFIG_ROOTS[1])
 }
 
 /// Host variables that move aw's home for the host's own aw. awman does not
@@ -36,7 +35,7 @@ pub(crate) fn relocation(env: &EnvSnapshot) -> Option<String> {
             .map(Path::new)
             .is_some_and(|dir| dir.is_absolute() && dir != home.join(".config"));
         // aw ignores the XDG directories while ~/.aw exists.
-        if !moved || active(&home).is_ok_and(|(config, _)| config == ".aw") {
+        if !moved || active(&home).is_ok_and(|config| config == ".aw") {
             return None;
         }
         "XDG_CONFIG_HOME"
@@ -61,7 +60,7 @@ impl Home {
         if !root.is_absolute() {
             return Err(super::unsafe_input(&root));
         }
-        let (config, _) = active(&root)?;
+        let config = active(&root)?;
         Ok(Self { root, config })
     }
 }

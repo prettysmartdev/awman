@@ -137,7 +137,7 @@ impl OverlayEngine {
         for source in definition.settings_sources() {
             let relative = source.relative();
             if matches!(source, SettingsSource::Aw { .. })
-                && crate::engine::agent::aw::home::active(home)?.0 != relative
+                && crate::engine::agent::aw::home::active(home)? != relative
             {
                 // Only the home aw selects. With none on the host that is an
                 // empty private one, so a fork made in it can be kept.

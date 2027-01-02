@@ -397,3 +397,109 @@ async fn ready_checks_the_manifest_a_launch_with_the_same_selectors_uses() {
     w.backend.shutdown().await;
     w.s.finish();
 }
+
+/// A launch whose aw leaves a fork in its private home, as fork mode does:
+/// the fake runtime holds the container while the test writes the pair.
+#[cfg(unix)]
+fn run_leaving_a_fork(w: &World, args: &[&str]) -> Output {
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| w.awman(args));
+        let mut released = std::collections::BTreeSet::new();
+        let mut left = false;
+        let limit = std::time::Duration::from_secs(120);
+        awman_test_support::wait::wait_for("the launch to end", limit, || {
+            for call in w.docker.calls() {
+                if !call.held || call.exit.is_some() || !released.insert(call.dir.clone()) {
+                    continue;
+                }
+                let home = call.argv.iter().find_map(|arg| {
+                    let (host, guest) = arg.split_once(':')?;
+                    guest.ends_with("/.aw").then(|| PathBuf::from(host))
+                });
+                if let Some(home) = home.filter(|_| !std::mem::replace(&mut left, true)) {
+                    for extension in ["toml", "lock"] {
+                        let name = format!("manifests/default-fork-1.{extension}");
+                        std::fs::write(home.join(name), MINIMAL).unwrap();
+                    }
+                }
+                w.docker.release_call(&call);
+            }
+            run.is_finished().then_some(())
+        });
+        run.join().unwrap()
+    })
+}
+
+/// A fork is kept and announced on every route, and the printed flags lead
+/// back to the worktree the launch chose.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_is_kept_and_announced_on_every_route() {
+    let w = World::new("command::aw_journeys::a_fork_is_kept_and_announced_on_every_route").await;
+    host_manifest(&w.s);
+    for (path, text) in [
+        (".awman/Dockerfile.aw", "FROM scratch\n"),
+        ("aspec/work-items/0001-first.md", "# First\n"),
+        (
+            "one.toml",
+            "title='one'\nagent='aw'\n[[step]]\nname='only'\nprompt='ONLY'\n",
+        ),
+    ] {
+        let path = w.repo.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let side = w.s.root().join("side tree");
+    for args in [
+        &["add", "-A"][..],
+        &["commit", "-m", "setup"],
+        &["worktree", "add", "-b", "side", side.to_str().unwrap()],
+    ] {
+        w.s.command("git")
+            .current_dir(&w.repo)
+            .args(args.iter().copied())
+            .run()
+            .assert_success();
+    }
+    w.approve();
+    w.docker
+        .on(&["image", "inspect"])
+        .stdout(r#"[{"Id":"sha256:fixture","Config":{"Labels":{}},"Size":1}]"#);
+    w.docker.on(&["build"]).exit(0);
+    w.docker.on(&["run"]).hold_until_released();
+    let kept = |n: u32, worktree: &str| {
+        format!(
+            "aw: kept fork default-fork-{n} for this worktree. Run it with \
+             {worktree}--agent-flag=--manifest=/opt/awman/aw-forks/default-fork-{n}.toml"
+        )
+    };
+    let prompt = ["exec", "prompt", "-n", "--yolo", "--agent", "aw", "hello"];
+    let dynamic = [
+        "exec",
+        "workflow",
+        "--dynamic",
+        "--work-item",
+        "1",
+        "--agent",
+        "aw",
+        "--headless",
+    ];
+    // A dynamic run has a worktree of its own, and so its own forks.
+    for (n, route) in [
+        (1, &prompt[..]),
+        (2, &["exec", "workflow", "one.toml", "-n"]),
+        (1, &dynamic),
+    ] {
+        let out = run_leaving_a_fork(&w, route);
+        let text = format!("{}{}", out.stdout_text(), out.stderr_text());
+        assert!(text.contains(&kept(n, "")), "{route:?}: {text}");
+    }
+    // Another worktree has its own forks, and its line says how to get there.
+    let mut chosen = prompt.to_vec();
+    chosen.splice(2..2, ["--worktree", side.to_str().unwrap()]);
+    let out = run_leaving_a_fork(&w, &chosen);
+    let text = format!("{}{}", out.stdout_text(), out.stderr_text());
+    let flag = format!("--worktree '{}' ", side.display());
+    assert!(text.contains(&kept(1, &flag)), "{text}");
+    w.finish().await;
+}

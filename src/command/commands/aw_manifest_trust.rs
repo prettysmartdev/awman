@@ -84,12 +84,14 @@ fn review_with_access<F: AgentTrustFrontend + UserMessageSink + ?Sized>(
 }
 
 /// After a launch ended, on every route: keep the forks aw made in it for
-/// the worktree and say how to run each.
+/// the worktree and say how to run each, in the worktree the launch chose.
 pub(crate) fn keep_forks<F: UserMessageSink + ?Sized>(
     admitted: Option<&crate::engine::agent::aw::AdmittedAwManifest>,
+    worktree: Option<&std::path::Path>,
     frontend: &mut F,
 ) {
-    for text in admitted.into_iter().flat_map(|m| m.keep_forks()) {
+    let launch = super::session_worktree::worktree_flag(worktree);
+    for text in admitted.into_iter().flat_map(|m| m.keep_forks(&launch)) {
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text,

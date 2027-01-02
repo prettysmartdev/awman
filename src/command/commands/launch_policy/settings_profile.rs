@@ -681,7 +681,9 @@ fn full_session_id(
     }
 }
 /// What a finished run tells its user about the sessions it leaves.
-pub fn exit_notices(m: &ProfileManifest) -> Vec<UserMessage> {
+/// `worktree` is the one the launch chose, which a resume has to name again.
+pub fn exit_notices(m: &ProfileManifest, worktree: Option<&std::path::Path>) -> Vec<UserMessage> {
+    let worktree = crate::command::commands::session_worktree::worktree_flag(worktree);
     const SHOWN: usize = 20;
     let Some(report) = m.last_publication.as_ref().map(|p| &p.report) else {
         return Vec::new();
@@ -721,7 +723,7 @@ pub fn exit_notices(m: &ProfileManifest) -> Vec<UserMessage> {
         notice(
             MessageLevel::Info,
             format!(
-                "To resume this conversation: awman chat --agent {} --settings-profile {} --agent-session {id}",
+                "To resume this conversation: awman chat {worktree}--agent {} --settings-profile {} --agent-session {id}",
                 m.provider,
                 m.name.as_str()
             ),

@@ -2224,6 +2224,7 @@ impl ExecWorkflowCommand {
         drop(g);
         crate::command::commands::aw_manifest_trust::keep_forks(
             aw_manifest.as_deref(),
+            None,
             &mut shared.clone(),
         );
         waited.map_err(|error| CommandError::Other(format!("leader wait task failed: {error}")))?;

@@ -12,8 +12,9 @@ use std::path::Path;
 pub enum Refusal {
     #[error("aw has no manifest. awman looked for aw.toml in the working directory and manifests/default.toml in ~/.aw or ~/.config/aw, without what agents.hostSettings excludes. Write one, or create it with aw init: aw is needed on this host only for that.{0}")]
     Missing(String),
-    #[error("aw manifest {0}, selected by {1}, does not exist. It is a path in the container: select an existing mounted path or a named manifest.")]
-    NotFound(String, String),
+    /// The manifest, what selected it, and what to do instead.
+    #[error("aw manifest {0}, selected by {1}, does not exist. {2}")]
+    NotFound(String, String, &'static str),
     /// The input, and why: what follows "it".
     #[error("Cannot inspect aw input {0}: it {1}.")]
     Unsafe(String, String),

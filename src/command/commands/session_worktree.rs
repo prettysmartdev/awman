@@ -40,6 +40,15 @@ pub(crate) struct SessionWorktree {
     pub created: Option<CreatedWorktree>,
 }
 
+/// `--worktree PATH `, quoted for a shell, for a printed command that has to
+/// run in the worktree a launch chose; empty when it chose none.
+pub(crate) fn worktree_flag(worktree: Option<&Path>) -> String {
+    worktree.map_or_else(String::new, |path| {
+        let path = crate::command::project::actions::shell_quote(&path.to_string_lossy());
+        format!("--worktree {path} ")
+    })
+}
+
 struct BlockingMessageSink(tokio::sync::mpsc::UnboundedSender<UserMessage>);
 
 impl UserMessageSink for BlockingMessageSink {

@@ -943,6 +943,7 @@ impl AgentExecutionFactory for CommandLayerFactory {
             let kept = ended.and_then(|w| w.options.aw_manifest);
             crate::command::commands::aw_manifest_trust::keep_forks(
                 kept.as_deref(),
+                None,
                 &mut self.shared.clone(),
             );
         }
@@ -957,7 +958,9 @@ impl AgentExecutionFactory for CommandLayerFactory {
                 .turn_state();
                 let notices = match profile.leave(self.engines.runtime.clone(), turn).await {
                     Ok(m) => {
-                        crate::command::commands::launch_policy::settings_profile::exit_notices(&m)
+                        crate::command::commands::launch_policy::settings_profile::exit_notices(
+                            &m, None,
+                        )
                     }
                     Err(error) => vec![UserMessage {
                         level: MessageLevel::Warning,

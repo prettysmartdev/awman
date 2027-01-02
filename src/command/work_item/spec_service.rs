@@ -755,7 +755,7 @@ pub async fn run_remote_spec_edit_with_overlays(
     .await;
     frontend.wait_output_drained().await;
     frontend.finish_agent_session(outcome.exit_code());
-    crate::command::commands::aw_manifest_trust::keep_forks(aw_manifest.as_deref(), frontend);
+    crate::command::commands::aw_manifest_trust::keep_forks(aw_manifest.as_deref(), None, frontend);
 
     Ok(RemoteSpecEditEnd {
         execution: outcome.execution,

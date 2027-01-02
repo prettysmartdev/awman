@@ -512,6 +512,7 @@ tests = [
   "awman-cli::component command::aw_journeys::ready_warns_about_a_custom_definition_named_aw_and_uses_the_built_in",
   "awman-cli::component command::aw_journeys::ready_checks_the_manifest_a_launch_with_the_same_selectors_uses",
   "awman-cli::component command::aw_journeys::a_dynamic_run_reviews_aw_before_its_images_and_needs_no_explicit_yolo",
+  "awman-cli::component command::aw_journeys::a_fork_is_kept_and_announced_on_every_route",
   "awman-cli::component command::agent_permissions::the_dockerfile_audit_runs_for_agents_without_an_auto_mode",
   "awman-cli::component command::agent_permissions::api_cursor_force_follows_the_yolo_default_and_honors_opt_out",
   "awman-cli::component command::settings_profiles::recovery::a_lost_aw_run_that_waits_keeps_its_conversation_without_hook_state",

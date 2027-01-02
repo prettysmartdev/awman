@@ -3076,7 +3076,7 @@ async fn an_aw_run_ends_with_its_resume_line_and_resumes_by_prefix() {
         }
     };
     let texts = |m: &ProfileManifest| {
-        let notices = exit_notices(m).into_iter();
+        let notices = exit_notices(m, None).into_iter();
         notices.map(|n| n.text).collect::<Vec<_>>()
     };
     const A: &str = "0193f3c2-0000-7000-8000-00000000000a";
@@ -3106,6 +3106,14 @@ async fn an_aw_run_ends_with_its_resume_line_and_resumes_by_prefix() {
              --agent-session {id}"
         )
     };
+    // A launch that chose a worktree names it again, quoted for a shell.
+    let chosen = exit_notices(&m, Some(std::path::Path::new("/w/it's here")));
+    assert!(
+        chosen.last().unwrap().text.starts_with(
+            "To resume this conversation: awman chat --worktree '/w/it'\\''s here' --agent aw "
+        ),
+        "{chosen:?}"
+    );
     assert_eq!(
         texts(&m),
         [

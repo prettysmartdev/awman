@@ -175,6 +175,7 @@ impl LaunchTail {
         }
         crate::command::commands::aw_manifest_trust::keep_forks(
             self.aw_manifest.take().as_deref(),
+            self.worktree.as_ref().map(|w| w.path.as_path()),
             frontend,
         );
         let unconfirmed_resume =
@@ -239,7 +240,10 @@ impl LaunchTail {
                     );
                 }
                 Ok(m) if m.state.admits_writer() => {
-                    for notice in settings_profile::exit_notices(&m) {
+                    for notice in settings_profile::exit_notices(
+                        &m,
+                        self.worktree.as_ref().map(|w| w.path.as_path()),
+                    ) {
                         frontend.write_message(notice);
                     }
                 }

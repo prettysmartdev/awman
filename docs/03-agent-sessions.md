@@ -1543,6 +1543,7 @@ Pass the manifest in the same worktree to run the fork:
 awman chat --agent aw --agent-flag=--manifest=/opt/awman/aw-forks/workspace-fork-1.toml
 ```
 
+- A kept fork belongs to the worktree of the session that made it. If that session used `--worktree`, `--branch` or `--pr`, the printed line starts with `--worktree PATH`; keep it. In another worktree awman says that it has no such kept fork.
 - A kept fork runs only when you select it. `--fork` alone always starts from the original.
 - You review a kept fork like a repository manifest: an interactive launch asks once. For unattended runs, approve it first with `awman ready --agent aw` and the same `--agent-flag`.
 - Kept forks are read-only in the container. Add `--agent-flag=--fork` to save further changes to another fork.
@@ -1577,6 +1578,8 @@ When the session ends, awman prints the full command that resumes it:
 aw conversations were kept without hook state. These hooks start fresh on resume: gate, skills
 To resume this conversation: awman chat --agent aw --settings-profile work --agent-session 0197c3f2-5d1e-7a40-9c1b-2f6f0f3f9a11
 ```
+
+If the session ran in a worktree you chose with `--worktree`, `--branch` or `--pr`, the printed command includes `--worktree PATH`.
 
 `--agent-session` takes the full ID or its first 8 or more characters, if they match only one session of that profile. Resume does not repeat the earlier task. It uses the manifest recorded with the session, which must still exist and pass approval. An explicit `-m` must name the same manifest.
 

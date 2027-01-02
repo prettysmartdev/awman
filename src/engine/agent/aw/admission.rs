@@ -690,13 +690,26 @@ impl Plan {
     }
     fn select(&self) -> Result<(PathBuf, Vec<u8>, String), Refusal> {
         let path = self.selector_path()?;
-        if let Some(bytes) = self.read(&path, TEXT_LIMIT)? {
+        // A kept fork belongs to one worktree, which may have none to mount.
+        let fork = path.starts_with(aw_forks::GUEST);
+        let found = match self.read(&path, TEXT_LIMIT) {
+            Err(_) if fork && !self.maps.iter().any(|m| m.host == self.forks) => None,
+            read => read?,
+        };
+        if let Some(bytes) = found {
             return Ok((path, bytes, self.selected_by.clone()));
         }
         if self.selector != Selector::Discover {
             return Err(Refusal::NotFound(
                 format!("{path:?}"),
                 self.selected_by.clone(),
+                if fork {
+                    "This worktree has no such kept fork: repeat the --branch, --pr or \
+                     --worktree of the session that made it."
+                } else {
+                    "It is a path in the container: select an existing mounted path or a \
+                     named manifest."
+                },
             ));
         }
         let default = self.named("default");

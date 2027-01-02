@@ -1615,7 +1615,7 @@ fn a_fork_made_in_the_private_home_is_kept_and_runs_only_when_selected_and_appro
     fs::create_dir_all(home.join("state/trust")).unwrap();
     fs::write(home.join("state/trust/record.json"), "{}").unwrap();
     drop(opts);
-    let lines = admitted.keep_forks();
+    let lines = admitted.keep_forks("");
     assert_eq!(
         lines,
         [
@@ -1624,7 +1624,7 @@ fn a_fork_made_in_the_private_home_is_kept_and_runs_only_when_selected_and_appro
             "aw: fork workspace-fork-2 was not kept: it has no readable manifest and lock.",
         ]
     );
-    assert!(admitted.keep_forks().is_empty(), "kept once");
+    assert!(admitted.keep_forks("").is_empty(), "kept once");
     assert!(
         !home.exists(),
         "the private home is gone with everything else in it"
@@ -1678,7 +1678,7 @@ fn a_fork_made_in_the_private_home_is_kept_and_runs_only_when_selected_and_appro
     )
     .unwrap();
     drop(opts);
-    assert!(run.aw_manifest.as_ref().unwrap().keep_forks()[0]
+    assert!(run.aw_manifest.as_ref().unwrap().keep_forks("")[0]
         .starts_with("aw: kept fork workspace-fork-2 for this worktree."));
     assert_eq!(
         aw_forks::list(&store),
@@ -1698,6 +1698,25 @@ fn a_fork_is_kept_when_the_host_has_no_aw_home() {
     let e = engine(&s);
     let session = super::settings_profiles::session(&s);
     fs::write(s.work().join("aw.toml"), MINIMAL).unwrap();
+    // A kept fork this worktree lacks, with no store and with one.
+    let missing = || {
+        let run = AgentRunOptions {
+            agent_flags: Some(vec![
+                "--manifest=/opt/awman/aw-forks/other-fork-1.toml".into()
+            ]),
+            ..Default::default()
+        };
+        let error = e.inspect_aw(&session, &agent(), &run).err().unwrap();
+        assert_eq!(error.code(), "aw_manifest_not_found");
+        assert!(
+            error.to_string().ends_with(
+                "does not exist. This worktree has no such kept fork: repeat the --branch, \
+                 --pr or --worktree of the session that made it."
+            ),
+            "{error}"
+        );
+    };
+    missing();
     let mut run = AgentRunOptions::default();
     approve(&e, &session, &mut run);
     let opts = e
@@ -1719,12 +1738,13 @@ fn a_fork_is_kept_when_the_host_has_no_aw_home() {
     }
     drop(opts);
     assert_eq!(
-        run.aw_manifest.unwrap().keep_forks(),
+        run.aw_manifest.unwrap().keep_forks(""),
         [
             "aw: kept fork workspace-fork-1 for this worktree. Run it with \
           --agent-flag=--manifest=/opt/awman/aw-forks/workspace-fork-1.toml"
         ]
     );
+    missing();
     s.finish();
 }
 

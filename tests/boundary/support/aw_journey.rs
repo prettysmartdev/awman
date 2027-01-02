@@ -472,15 +472,9 @@ impl<'a> World<'a> {
         }
 
         // aw's own usage error, unmodified, with its exit code.
-        let config = self.repo.join(".awman/config.json");
-        let saved = std::fs::read_to_string(&config).unwrap();
-        let mut flagged: Value = serde_json::from_str(&saved).unwrap();
-        flagged["agents"] = json!({"flags": {"aw": ["--no-such-flag"]}});
-        std::fs::write(&config, flagged.to_string()).unwrap();
-        let out = self.one_shot(&[], "JOURNEY SAY never");
+        let out = self.one_shot(&["--agent-flag=--no-such-flag"], "JOURNEY SAY never");
         assert_eq!(out.exit, Exit::Code(2), "{out:?}");
         assert!(out.stderr_text().contains("AW0500"), "{out:?}");
-        std::fs::write(&config, saved).unwrap();
     }
 
     /// A seeded chat: follow-up, refused and allowed tools, a cancelled turn.
@@ -724,7 +718,7 @@ impl<'a> World<'a> {
         chat.expect("Approve these inputs");
         chat.aw.write_all(b"n\r");
         chat.expect("aw manifest approval declined");
-        assert_eq!(chat.aw.wait(TURN), Exit::Code(2));
+        assert_eq!(chat.aw.wait(TURN), Exit::Code(1));
         assert_eq!(self.requests().len(), before, "aw ran a declined manifest");
 
         // Without a terminal aw refuses the agent's own request, whatever
