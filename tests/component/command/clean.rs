@@ -45,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 use crate::support;
 
 const SOCKET: &str = "unix:///private/docker.sock";
-const CONTAINER_FORMAT: &str = r#"{"id":{{json .Id}},"name":{{json .Name}},"state":{{json .State.Status}},"finished":{{json .State.FinishedAt}},"image":{{json .Image}},"labels":{{json .Config.Labels}}}"#;
+const CONTAINER_FORMAT: &str = r#"{"id":{{json .Id}},"name":{{json .Name}},"state":{{json .State.Status}},"finished":{{json .State.FinishedAt}},"image":{{json .Image}},"labels":{{json .Config.Labels}},"networks":{{json .NetworkSettings.Networks}}}"#;
 const IMAGE_FORMAT: &str = r#"{"id":{{json .Id}},"tags":{{json .RepoTags}},"digests":{{json .RepoDigests}},"size":{{json .Size}},"labels":{{json .Config.Labels}}}"#;
 
 /// The repository label of a named project that no longer exists.
@@ -130,6 +130,7 @@ impl World {
         };
         self.on(&["ps"]).stdout(&ids(containers));
         self.on(&["image", "ls"]).stdout(&ids(images));
+        self.on(&["network", "ls"]);
         for (kind, format, rows) in [
             ("container", CONTAINER_FORMAT, containers),
             ("image", IMAGE_FORMAT, images),
@@ -366,6 +367,81 @@ fn assert_lines(text: &str, expected: &[&str]) {
     for part in expected {
         assert!(text.contains(part), "{part:?} is missing from:\n{text}");
     }
+}
+
+/// The network goes once every container on it is gone: with the stopped one
+/// that the same run removes, but not while another one is left on it, by ID
+/// or by name, running or not.
+#[tokio::test]
+async fn the_docker_network_is_removed_only_when_no_container_is_on_it() {
+    let w = world!("the_docker_network_is_removed_only_when_no_container_is_on_it");
+    let awman = json!({"awman": "true"});
+    let network = id('f');
+    let on = |row: String, networks: serde_json::Value| {
+        let mut row: serde_json::Value = serde_json::from_str(&row).unwrap();
+        row["networks"] = networks;
+        row.to_string()
+    };
+    let by_id = json!({"awman-agents": {"NetworkID": network}});
+    let elsewhere = container('1', "other", "running", json!(null));
+    let stopped = on(
+        container('2', "awman-2-2", "exited", awman.clone()),
+        by_id.clone(),
+    );
+    let describe = |labels: &serde_json::Value| {
+        let row = json!({"id": network, "name": "awman-agents", "labels": labels});
+        w.on(&["network", "ls"]).stdout(&format!("{network}\n"));
+        w.on(&["network", "inspect"]).stdout(&format!("{row}\n"));
+    };
+    w.on(&["container", "rm"]);
+    w.on(&["network", "rm"]);
+    describe(&awman);
+
+    let preview = || async {
+        let flags = CleanFlags {
+            dry_run: true,
+            ..Default::default()
+        };
+        let (frontend, _) = scripted(never);
+        let outcome = w.command(flags).run_with_frontend(frontend).await.unwrap();
+        state_of(&outcome, "awman-agents")
+    };
+    let created = json!({(network.as_str()): {"NetworkID": ""}});
+    for holder in [
+        container('3', "awman-3-3", "running", awman.clone()),
+        container('3', "someone-elses", "exited", json!(null)),
+    ] {
+        for networks in [&by_id, &created] {
+            let holder = on(holder.clone(), networks.clone());
+            w.store(&[elsewhere.clone(), stopped.clone(), holder], &[]);
+            describe(&awman);
+            let (state, reason) = preview().await;
+            assert_eq!(state, CleanupState::Retained);
+            assert!(reason.contains("a container still uses it"), "{reason}");
+        }
+    }
+
+    // Only the stopped container is on it. The fake goes on listing that one
+    // after its removal, as Docker does when a launch came in between.
+    w.store(&[elsewhere.clone(), stopped], &[]);
+    describe(&awman);
+    assert_eq!(preview().await.0, CleanupState::Eligible);
+    let (exit, stdout, stderr) = w.cli(&["--yes"]);
+    assert_eq!(exit, Exit::Code(0), "{stdout}{stderr}");
+    assert!(w.removals().iter().all(|argv| argv[0] != "network"));
+
+    w.store(&[elsewhere], &[]);
+    describe(&awman);
+    let (exit, stdout, stderr) = w.cli(&["--yes"]);
+    assert_eq!(exit, Exit::Code(0), "{stdout}{stderr}");
+    let removed = vec!["network".to_string(), "rm".into(), network.clone()];
+    assert_eq!(w.removals().last(), Some(&removed));
+
+    // Somebody else's network of that name is listed and kept.
+    describe(&json!({}));
+    let (state, reason) = preview().await;
+    assert_eq!(state, CleanupState::Retained);
+    assert!(reason.contains("no awman ownership label"), "{reason}");
 }
 
 #[tokio::test]

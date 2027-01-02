@@ -90,6 +90,7 @@ fn docker_and_apple_background_translate_every_project_mount_and_cwd() {
     };
     for program in ["docker", "container"] {
         let fake = s.install_fake(crate::support::fake_cli_exe(), program);
+        awman_test_support::fakes::docker_network(&fake);
         fake.on(&["run"]).stdout("awman-project-fixture\n");
         fake.on(&["stop"]);
         fake.on(&["rm"]);
@@ -254,6 +255,7 @@ fn teardown_publication_grants_reach_phase_containers_as_literals() {
         .into_iter()
         .map(|program| {
             let fake = s.install_fake(crate::support::fake_cli_exe(), program);
+            awman_test_support::fakes::docker_network(&fake);
             fake.on(&["run"]).stdout("awman-grant-fixture\n");
             fake.on(&["stop"]);
             fake.on(&["rm"]);

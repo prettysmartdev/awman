@@ -404,6 +404,7 @@ fn fixture(id: &'static str) -> (TestSandbox, Session) {
         s.env_mut().set(key, &root);
     }
     let docker = s.install_fake(crate::support::fake_cli_exe(), "docker");
+    awman_test_support::fakes::docker_network(&docker);
     docker.on(&["image", "inspect"]).stdout("[]\n");
     docker.on(&["run"]).stdout("completed\n");
     docker.on(&["rm"]);
@@ -578,6 +579,7 @@ async fn scheduled_verdict_run(test: &'static str, proceed: bool, close: bool) {
         s.env_mut().set(key, &root);
     }
     let docker = s.install_fake(crate::support::fake_cli_exe(), "docker");
+    awman_test_support::fakes::docker_network(&docker);
     docker.on(&["image", "inspect"]).stdout("[]\n");
     if close {
         docker.on(&["run"]).hold_until_released();

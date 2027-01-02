@@ -30,6 +30,8 @@ pub enum CleanupCategory {
     BuilderCache,
     /// An awman-created runtime volume.
     RuntimeVolume,
+    /// The network awman's Docker containers join.
+    RuntimeNetwork,
     /// An image built for a pulled worker lease.
     LeaseImage,
     /// A registration in the builtin image catalogue.
@@ -57,11 +59,12 @@ pub enum CleanupCategory {
 
 impl CleanupCategory {
     /// Every known category, in presentation order.
-    pub const ALL: [CleanupCategory; 14] = [
+    pub const ALL: [CleanupCategory; 15] = [
         Self::StoppedRuntimeObject,
         Self::RuntimeImage,
         Self::BuilderCache,
         Self::RuntimeVolume,
+        Self::RuntimeNetwork,
         Self::LeaseImage,
         Self::BuiltinImageRegistration,
         Self::BuiltinLayer,
@@ -78,6 +81,7 @@ impl CleanupCategory {
     pub fn stage(self) -> DeletionStage {
         match self {
             Self::StoppedRuntimeObject => DeletionStage::StoppedObjects,
+            Self::RuntimeNetwork => DeletionStage::Networks,
             Self::RuntimeImage | Self::LeaseImage => DeletionStage::Images,
             Self::BuiltinImageRegistration => DeletionStage::Registrations,
             Self::BuiltinLayer => DeletionStage::Layers,
@@ -100,6 +104,7 @@ impl CleanupCategory {
             Self::RuntimeImage => "Runtime images",
             Self::BuilderCache => "Builder cache",
             Self::RuntimeVolume => "Runtime volumes",
+            Self::RuntimeNetwork => "Runtime networks",
             Self::LeaseImage => "Lease images",
             Self::BuiltinImageRegistration => "Builtin image registrations",
             Self::BuiltinLayer => "Builtin extracted layers",
@@ -115,12 +120,14 @@ impl CleanupCategory {
     }
 }
 
-/// Removal order. Dependents go first: stopped objects before images, images
-/// and registrations before the layers they leave unreferenced, files last.
+/// Removal order. Dependents go first: stopped objects before the networks and
+/// images they use, images and registrations before the layers they leave
+/// unreferenced, files last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeletionStage {
     StoppedObjects,
+    Networks,
     Images,
     Registrations,
     Layers,

@@ -49,6 +49,7 @@ Totals count shared storage once and report reclaimable and logical sizes separa
 | Category | Removed when | Kept, for example, when |
 |---|---|---|
 | Stopped Docker containers and builtin sessions (with their disks) | awman created them and nothing needs them again | running, belongs to a resumable workflow, an open API session or an unfinished settings profile, or carries no awman ownership label |
+| The [Docker network](11-runtimes.md#docker-network) `awman-agents` | no container is on it, running or stopped. awman creates it again when it needs it. A container that starts at that very moment can fail with `network … not found`; start it again | a container still uses it, or awman did not create it |
 | Docker images and builtin image registrations | awman built them for a [project](07-configuration.md#the-project-folder-build-context) you have since deleted, and nothing uses them | see [Images](#images) |
 | Docker worker [lease images](17-workers-and-work-servers.md) | no active lease or other work uses them | in use by a lease |
 | Builtin extracted layers and downloaded archives | nothing refers to them, and no image is being built or imported | in use by a sandbox, snapshot, retained image or build |

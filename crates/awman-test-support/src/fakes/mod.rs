@@ -14,6 +14,25 @@ pub use git_http::{FakeGitHttp, GitHttpBuilder, GitHttpFault, GitHttpRequest};
 pub use registry::FakeRegistry;
 pub use work_server::FakeWorkServer;
 
+/// awman's own Docker network exists already, so a launch creates none.
+pub fn docker_network(docker: &FakeCli) {
+    let network = "a9".repeat(32);
+    docker
+        .on(&["network", "ls"])
+        .stdout(&format!("{network}\n"));
+    docker
+        .on(&["network", "inspect", "--format"])
+        .stdout(&format!(
+            concat!(
+                r#"{{"id":"{}","driver":"bridge","created":"2026-01-01T00:00:00Z","#,
+                r#""options":{{"com.docker.network.bridge.enable_icc":"false"}},"#,
+                r#""labels":{{"awman":"true"}}}}"#,
+                "\n"
+            ),
+            network
+        ));
+}
+
 /// Install the rules a fake `docker` needs to pass
 /// [`crate::conformance::docker_cli`]. Engine tests add their own rules on
 /// top (a longer argument prefix wins).
@@ -32,6 +51,7 @@ pub fn docker_cli_baseline(docker: &FakeCli) {
     docker
         .on(&["network", "inspect", "bridge"])
         .stdout("172.17.0.1\n\n");
+    docker_network(docker);
     docker
         .on(&["image", "inspect"])
         .stderr("Error response from daemon: No such image: awman-conformance-missing:none\n")

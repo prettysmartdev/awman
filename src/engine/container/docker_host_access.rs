@@ -2,7 +2,8 @@
 //! `host.awman.internal`.
 //!
 //! awman maps the name with `--add-host <name>:host-gateway`, which Docker
-//! resolves to the gateway of its default bridge. That address is only useful
+//! resolves to the gateway of its default bridge, also for a container on
+//! another network such as awman's own. That address is only useful
 //! to a process on this machine when the Docker daemon runs directly on this
 //! machine: with Docker Desktop, a rootless daemon or a remote `DOCKER_HOST`,
 //! the bridge belongs to another network namespace or another host.

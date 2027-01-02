@@ -254,7 +254,13 @@ async fn containers(id: &'static str, config: Value) -> [Call; 2] {
     phases.retain(|call| call.argv[0] == "run" && call.argv.iter().any(|arg| arg == "-d"));
     assert_eq!((agents.len(), phases.len()), (1, 1), "{phases:#?}");
     host.finish(|_, _| {}).await;
-    [agents.remove(0), phases.remove(0)]
+    let containers = [agents.remove(0), phases.remove(0)];
+    // Both join awman's own network, with or without host access.
+    for call in &containers {
+        let at = call.argv.iter().position(|arg| arg == "--network");
+        assert_eq!(call.argv[at.expect("a network") + 1], "a9".repeat(32));
+    }
+    containers
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

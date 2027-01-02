@@ -44,6 +44,7 @@ async fn cli_backends_keep_ordered_phase_transcripts_and_propagate_failed_stop()
         .collect::<String>();
     for program in ["docker", "container"] {
         let fake = s.install_fake(crate::support::fake_cli_exe(), program);
+        awman_test_support::fakes::docker_network(&fake);
         fake.on(&["run"]).stdout(&expected).exit(37);
         fake.on(&["stop"]).exit(9);
         fake.on(&["rm"]);
@@ -145,6 +146,7 @@ async fn runtime_create_rechecks_the_mount_identity_after_build() {
     );
     s.env_mut().set("AWMAN_TEST_DOCKER", "1");
     let fake = s.install_fake(crate::support::fake_cli_exe(), "docker");
+    awman_test_support::fakes::docker_network(&fake);
     fake.on(&["run"]);
     let root = s.work();
     let authority = awman::data::mount_authority::MountAuthority::exact_workdir(&root).unwrap();

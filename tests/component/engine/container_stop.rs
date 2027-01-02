@@ -359,6 +359,7 @@ async fn cancel_a_run(test: &'static str, before_the_container_exists: bool) {
         let mut s = crate::support::sandbox(test);
         opt_in(&mut s);
         let fake = s.install_fake(crate::support::fake_cli_exe(), bin);
+        awman_test_support::fakes::docker_network(&fake);
         fake.on(&["run"]).hold_until_released();
         // The stop ends the held `run`, as stopping a real container does.
         let exists = {

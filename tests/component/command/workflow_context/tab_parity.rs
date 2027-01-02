@@ -475,6 +475,7 @@ async fn run(
         s.env_mut().set(key, &root);
     }
     let docker = s.install_fake(crate::support::fake_cli_exe(), "docker");
+    awman_test_support::fakes::docker_network(&docker);
     docker.on(&["image", "inspect"]).stdout("[]\n");
     docker
         .on(&["run", "--rm", "--network", "none"])

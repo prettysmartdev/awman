@@ -57,6 +57,44 @@ See [Security & Isolation](04-security-and-isolation.md) for overlay mounts, the
 
 ---
 
+<a id="docker-network"></a>
+### The awman network
+
+Every container that awman starts on Docker with network access joins one network,
+`awman-agents`: agents, setup and teardown steps, and squad tasks. awman creates it when
+it is first needed and then reuses it, also across several awman processes. Containers
+that run without a network (`--network none`) don't join it.
+
+- **Between containers:** Docker passes no traffic between containers on this network, so
+  an agent can't open a port of another agent. Docker does this with the host's firewall
+  rules; a daemon configured with `"iptables": false` doesn't set them. Use Docker
+  Engine 26 or later: earlier versions also give containers link-local IPv6 addresses,
+  which these rules don't cover.
+- **Internet and DNS** work as on Docker's default network, including the daemon's `dns`
+  and `mtu` settings. awman takes over the `mtu` when it creates the network, so after
+  you change it, remove the network with `docker network rm awman-agents`. Docker
+  answers DNS in the container at `127.0.0.11` and forwards the queries. If you turned on
+  IPv6 for Docker's default network, that doesn't carry over: containers on this network
+  use IPv4.
+- **Your machine:** see [Services on the host](#services-on-the-host).
+- **Your other containers**, those on Docker's default network included, can't be reached
+  at their own address. An agent reaches the ports they publish, through your machine.
+- **Containers an agent starts itself** with the [`docker()` overlay](08-overlays.md#docker)
+  join the network the agent names, by default Docker's. To talk to them directly, the
+  agent can create a network and connect its own container and the others to it.
+
+awman checks the network before every launch. If it can't use the network, it stops with an
+error and doesn't start the container on another one:
+
+| Message | What to do |
+|---|---|
+| ``the Docker network `awman-agents` was not created by awman`` | Another network has the name. Stop the containers that use it and remove it with the command in the message. |
+| ``the Docker network `awman-agents` allows traffic between containers`` | The network has awman's label but other settings. Remove it the same way; awman creates it again. |
+| ``could not create the Docker network `awman-agents` `` | Docker's reason follows, for example that it has no free address range. |
+
+[`awman clean`](13-cleaning-up.md) lists the network and removes it when no container is
+on it.
+
 ## Apple Containers
 
 Apple Containers is a macOS-native runtime that runs each agent in a lightweight virtual machine. It uses the native `container` CLI rather than Docker.
@@ -808,10 +846,13 @@ container gets the name.
   Docker writes the container's `/etc/hosts` itself, so an `/etc/hosts` from your image is
   not used, with or without this setting. A service that listens on `127.0.0.1` can't be
   reached from a container; one that listens on the bridge address can be reached by every
-  container on that bridge, so it must authenticate its callers. awman applies no egress
+  container on this machine, so it must authenticate its callers. awman applies no egress
   policy on Docker: agents can reach every port of your machine that listens there, listed
   or not. If your Docker daemon sets its own `host-gateway-ip`, the name leads to that
-  address instead of the bridge.
+  address instead of the bridge. This address stays the same although the containers are
+  on [awman's own network](#docker-network): Docker always takes it from its default
+  bridge. A host firewall that admits containers by interface or address range needs a
+  rule for that network; `docker network inspect awman-agents` shows its range.
 - **Docker Desktop, rootless and remote Docker.** The name exists in containers, but the
   bridge is not on your machine, so awman can't tell where a service must listen.
 - **Apple Containers.** Its `container run` has no option that gives a container such a

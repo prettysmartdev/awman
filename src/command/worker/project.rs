@@ -143,6 +143,8 @@ impl AdmittedProjectJob {
             tmpfs_bare_paths: _,
             // A name for the host, not a mount.
             host_access: _,
+            // awman's own network, which the launch path sets.
+            network: _,
             working_dir: _,
             agent_add_dirs: _,
             read_only_workspace: _,

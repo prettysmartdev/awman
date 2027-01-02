@@ -180,7 +180,8 @@ pub fn producer_lock(category: CleanupCategory) -> CleanupLock {
         CleanupCategory::StoppedRuntimeObject
         | CleanupCategory::RuntimeImage
         | CleanupCategory::BuilderCache
-        | CleanupCategory::RuntimeVolume => CleanupLock::RuntimeAtomic,
+        | CleanupCategory::RuntimeVolume
+        | CleanupCategory::RuntimeNetwork => CleanupLock::RuntimeAtomic,
         // The image build lock, then the lease-image lock.
         CleanupCategory::LeaseImage => CleanupLock::ImageBuild,
         CleanupCategory::BuiltinImageRegistration | CleanupCategory::BuiltinLayer => {

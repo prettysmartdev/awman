@@ -116,6 +116,9 @@ pub(super) struct ContainerCli {
     /// Whether a container with this id or name exists in any state, asked
     /// within the given timeout. An error means the runtime gave no answer.
     pub exists: fn(&ContainerCli, &str, Duration) -> Result<bool, EngineError>,
+    /// The network a container with network access must join, made ready now;
+    /// `None` for the runtime's own default.
+    pub network: fn(&ContainerCli) -> Result<Option<String>, EngineError>,
 }
 
 impl std::fmt::Debug for ContainerCli {
@@ -166,6 +169,7 @@ impl ContainerCli {
         build_env: &[("DOCKER_BUILDKIT", "1")],
         stop_grace: Duration::from_secs(10),
         exists: super::docker::container_exists,
+        network: super::docker_network::ensure,
     };
 
     pub(super) const APPLE: ContainerCli = ContainerCli {
@@ -177,6 +181,7 @@ impl ContainerCli {
         build_env: &[],
         stop_grace: Duration::from_secs(5),
         exists: super::apple::container_exists,
+        network: |_| Ok(None),
     };
 }
 
@@ -299,11 +304,12 @@ impl AgentInstance for ContainerInstance {
     }
 
     fn run_with_frontend(
-        self: Box<Self>,
+        mut self: Box<Self>,
         mut frontend: Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend>,
     ) -> Result<AgentExecution, EngineError> {
         let cli = self.cli.clone();
         let post_bridge = self.post_bridge;
+        self.options.network = (cli.network)(&cli)?;
         let argv = super::docker::build_run_argv(&self.name, &self.image, &self.options)?;
         let started_at = chrono::Utc::now();
         let seeded = if self.options.headless_prompt_in_argv && !self.options.interactive {

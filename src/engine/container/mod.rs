@@ -25,6 +25,7 @@ mod deferred;
 pub mod display;
 pub(crate) mod docker;
 mod docker_host_access;
+pub(crate) mod docker_network;
 mod exclusion_mounts;
 pub use docker::validate_attach_git_protection;
 pub(crate) mod host_cli_backend;

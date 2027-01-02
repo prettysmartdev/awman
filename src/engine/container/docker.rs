@@ -1342,6 +1342,12 @@ pub(super) fn build_run_argv(
         args.push(format!("{key}={value}"));
     }
 
+    // awman's own Docker network; see `docker_network`.
+    if let Some(network) = &options.network {
+        args.push("--network".into());
+        args.push(network.clone());
+    }
+
     // The host by name. Docker writes the entry into the /etc/hosts it mounts
     // over the image's own, so an image cannot replace it.
     if options.host_access {
