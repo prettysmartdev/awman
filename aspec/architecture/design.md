@@ -981,6 +981,13 @@ modes whose transport cannot carry the section (argv delivery over ACP,
    and never to host stderr. Its two input methods (`request_permission`,
    `next_prompt`) are async, so a frontend waiting for the user never blocks
    the executor and the launch's cancellation still fires.
+
+   Runtime execution waits for registered output readers after child exit,
+   including launches without a mirrored terminal, before returning the captured
+   tail for failure classification. Capture and terminal draining share the
+   existing two-second post-exit budget. An unfinished capture is an explicit
+   wait failure, never a complete transcript or evidence for authentication
+   recovery; an earlier backend wait error remains the first error.
 5. **Finish** (`LaunchTail`). Settles prelaunch worktrees, confirms the
    native session, records the profile turn state by the one rule
    (`launch::turn_state`, which workflow steps use too) and leaves the

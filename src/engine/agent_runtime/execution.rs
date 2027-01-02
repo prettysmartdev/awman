@@ -636,14 +636,24 @@ impl AgentExecution {
                 let _frontend_guard = backend.frontend_for_wait();
                 let mut cancellation = WaitCancellation(Some(backend.cancel_handle()));
                 let terminal = self.terminal.clone();
+                let output_tail = self.output_tail.clone();
                 let info = tokio::task::spawn_blocking(move || {
                     let info = backend.wait_blocking();
+                    // Child exit can precede the bridge's final read even
+                    // without a mirrored terminal. Failure classification
+                    // must see those bytes, including authentication errors.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    let output_drained = output_tail.is_none_or(|tail| {
+                        tail.wait_for_writers(
+                            deadline.saturating_duration_since(std::time::Instant::now()),
+                        )
+                    });
                     if let Some(launch) = terminal {
                         // The child can exit before its last PTY read. Preserve
                         // final output/status before closing the mirror.
-                        launch
-                            .drain
-                            .wait_for_writers(std::time::Duration::from_secs(2));
+                        launch.drain.wait_for_writers(
+                            deadline.saturating_duration_since(std::time::Instant::now()),
+                        );
                         if let Some(terminal) = launch
                             .handle
                             .lock()
@@ -652,6 +662,12 @@ impl AgentExecution {
                         {
                             terminal.exit(info.as_ref().map_or(-1, |info| info.exit_code));
                         }
+                    }
+                    if info.is_ok() && !output_drained {
+                        return Err(EngineError::Other(
+                            "agent exited but its final output did not drain within two seconds"
+                                .into(),
+                        ));
                     }
                     info
                 })
@@ -956,6 +972,69 @@ impl AgentInstance for RedactedInstance {
 #[cfg(test)]
 mod output_redaction_tests {
     use super::*;
+
+    struct ExitedBeforeOutput(tokio::sync::oneshot::Sender<()>);
+
+    impl ExecutionBackend for ExitedBeforeOutput {
+        fn wait_blocking(self: Box<Self>) -> Result<AgentExitInfo, EngineError> {
+            let _ = self.0.send(());
+            Ok(AgentExitInfo {
+                exit_code: 1,
+                signal: None,
+                started_at: Utc::now(),
+                ended_at: Utc::now(),
+            })
+        }
+
+        fn cancel(&self) -> Result<(), EngineError> {
+            Ok(())
+        }
+
+        fn cancel_handle(&self) -> CancelHandle {
+            CancelHandle::new(|| Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_keeps_the_final_output_before_reporting_a_nonterminal_exit() {
+        let tail = Arc::new(OutputTail::with_default_capacity());
+        // A registered reader still owns bytes after the child is reaped.
+        // Keep it held until the test has observed that wait is pending.
+        let writer = tail.writer();
+        let (exited, child_exited) = tokio::sync::oneshot::channel();
+        let (events, _) = tokio::sync::broadcast::channel(1);
+        let mut execution = AgentExecution::new(
+            AgentHandle {
+                id: "output-before-exit".into(),
+                name: "output-before-exit".into(),
+                image_tag: "fixture".into(),
+                started_at: Utc::now(),
+            },
+            Box::new(ExitedBeforeOutput(exited)),
+            Arc::new(events),
+            Some(tail.clone()),
+        );
+        assert!(execution.terminal.is_none());
+        let mut wait = Box::pin(execution.wait());
+        tokio::select! {
+            result = &mut wait => panic!("exit preceded the held output reader: {result:?}"),
+            result = child_exited => result.unwrap(),
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut wait)
+                .await
+                .is_err(),
+            "a reaped child must not outrun its registered output reader"
+        );
+        writer.push_bytes("Not logged in · Please run /login\n".as_bytes());
+        drop(writer);
+        let info = tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.exit_code, 1);
+        assert_eq!(tail.snapshot_text(), "Not logged in · Please run /login\n");
+    }
 
     struct Stub;
     impl AgentInstance for Stub {
