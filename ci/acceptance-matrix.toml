@@ -510,6 +510,16 @@ tests = [
   "awman-cli::component command::aw_manifest::awman_directory_is_named_once_from_the_final_mounts",
   "awman-cli::component command::aw_journeys::one_shot_output_errors_and_exit_codes_are_forwarded_unchanged",
   "awman-cli::component command::aw_journeys::ready_warns_about_a_custom_definition_named_aw_and_uses_the_built_in",
+  "awman-cli::component command::aw_journeys::ready_checks_the_manifest_a_launch_with_the_same_selectors_uses",
+  "awman-cli::component command::aw_journeys::a_dynamic_run_reviews_aw_before_its_images_and_needs_no_explicit_yolo",
+  "awman-cli::component command::aw_journeys::a_fork_is_kept_and_announced_on_every_route",
+  "awman-cli::component command::agent_permissions::the_dockerfile_audit_runs_for_agents_without_an_auto_mode",
+  "awman-cli::component command::agent_permissions::api_cursor_force_follows_the_yolo_default_and_honors_opt_out",
+  "awman-cli::component command::settings_profiles::recovery::a_lost_aw_run_that_waits_keeps_its_conversation_without_hook_state",
+  "awman::awman command::commands::workflow_admission::contracts::an_implied_yolo_is_admitted_for_every_step_agent",
+  "awman::awman engine::ready::contracts::an_aw_host_check_that_cannot_run_is_skipped_and_a_failed_one_names_its_code",
+  "awman-cli::component command::aw_manifest::host_selectors_that_are_not_passed_are_mentioned_once",
+  "awman-cli::component command::aw_manifest::launches_warn_about_an_incomplete_lock_also_in_a_read_only_workspace",
 ]
 
 # aw-trust-*: selection, dependency inventory, review and delivery.
@@ -525,16 +535,31 @@ gate = "pr"
 tests = [
   "awman::awman data::aw_manifest::tests::selector_precedence_and_duplicates",
   "awman::awman data::aw_manifest::tests::references_are_shapes_and_process_files_follow_grants",
+  "awman::awman data::aw_manifest::tests::reviews_list_access_first_and_escape_each_line",
+  "awman::awman data::aw_manifest::tests::changes_show_what_differs_with_a_little_context",
+  "awman::awman data::aw_manifest::tests::toml_errors_give_the_position_and_no_content",
+  "awman::awman data::aw_manifest::tests::only_fork_mode_and_directories_extend_a_launch",
   "awman::awman data::fs::safe_tree::aw_manifest_concurrent_edit_is_not_retried",
-  "awman-cli::component command::aw_manifest::delivery_uses_reviewed_record_across_replacements",
+  "awman-cli::component command::aw_manifest::delivery_passes_reviewed_path_across_replacements",
   "awman-cli::component command::aw_manifest::sibling_lock_and_process_config_presence_are_bound",
   "awman-cli::component command::aw_manifest::plugin_tree_binds_executable_bits_and_file_changes",
+  "awman-cli::component command::aw_manifest::a_fork_made_in_the_private_home_is_kept_and_runs_only_when_selected_and_approved",
+  "awman-cli::component command::aw_manifest::removing_a_worktree_removes_its_kept_forks",
+  "awman-cli::component command::aw_manifest::a_fork_is_kept_when_the_host_has_no_aw_home",
+  "awman-cli::component command::aw_manifest::parent_directories_resolve_inside_the_mounts",
+  "awman-cli::component command::aw_manifest::option_values_are_never_read_as_subcommands",
+  "awman::awman data::fs::aw_forks::tests::names_are_assigned_per_base_and_the_oldest_is_dropped_at_the_cap",
   "awman-cli::component command::aw_manifest::actual_pr_worktree_and_cancellation_never_fall_back",
   "awman-cli::component command::aw_manifest::unpinned_and_unsafe_inputs_are_refused",
   "awman-cli::component command::aw_manifest::trust_store_isolation_and_newer_records_are_preserved",
   "awman-cli::component command::aw_manifest::overlay_masks_workspace_and_fifo_process_file_is_never_opened",
-  "awman-cli::component command::aw_manifest::compiled_code_and_trust_carrier_have_no_guest_alias",
+  "awman-cli::component command::aw_manifest::compiled_code_has_no_guest_alias",
   "awman-cli::component command::aw_manifest::approval_stores_cannot_be_mounted_into_an_agent",
+  "awman-cli::component command::aw_manifest::a_later_review_shows_what_changed_since_the_approval",
+  "awman-cli::component command::aw_manifest::the_approval_store_migrates_and_stays_within_its_bounds",
+  "awman-cli::component command::aw_manifest::uninspectable_inputs_say_why",
+  "awman-cli::component command::aw_manifest::refusals_name_the_manifest_its_selector_and_the_remedy",
+  "awman-cli::component command::aw_manifest::repository_agent_flags_are_part_of_the_approval",
   "awman-cli::component command::aw_journeys::a_step_that_changes_the_reviewed_setup_stops_the_next_step",
 ]
 
@@ -570,10 +595,10 @@ status = "covered"
 gate = "pr"
 tests = [
   "awman-cli::component data::agent_profiles::aw_profile_metadata_is_bounded_and_never_confers_approval",
-  "awman-cli::component command::settings_profiles::aw_discovery_validation_and_hook_qualification_are_independent",
+  "awman-cli::component command::settings_profiles::aw_discovery_validates_sessions_and_never_keeps_hook_state",
   "awman-cli::component command::settings_profiles::aw_refuses_one_session_and_purges_the_rest_of_a_stopped_run",
   "awman-cli::component command::settings_profiles::an_aw_run_that_cannot_be_reduced_is_not_left_in_a_closing_profile",
-  "awman-cli::component command::aw_manifest::only_aws_own_plugin_skills_hook_qualifies",
+  "awman-cli::component command::settings_profiles::an_aw_run_ends_with_its_resume_line_and_resumes_by_prefix",
   "awman-cli::component command::native_resume::aw_fresh_container_resumes_owned_uuid_using_recorded_settings",
 ]
 
@@ -592,6 +617,8 @@ tests = [
   "awman-cli::component command::automation_admission::aw_guarded_turns_follow_recorded_status_and_never_claim_a_verified_result",
   "awman-cli::component command::automation_admission::suppressed_aw_status_never_admits_a_guarded_task",
   "awman-cli::component command::automation_admission::aw_refuses_full_and_headless_automation_from_its_definition",
+  "awman-cli::component command::automation_admission::aw_takes_a_second_task_after_done",
+  "awman::awman command::automation::admission::tests::a_second_task_is_admitted_after_done_when_the_adapter_says_so",
   "awman-cli::component command::automation_observers::aw_status_crosses_the_terminal_wrapper_and_ctrl_c_is_cancellation",
   "awman-cli::component command::workflow::aw_status::aw_done_after_work_completes_the_step_through_its_countdown",
   "awman-cli::component command::workflow::aw_status::aw_blocked_or_error_fails_the_step_whatever_its_exit_code",
@@ -650,9 +677,9 @@ runtime = "docker"
 platform = "linux-x64"
 feature = "default"
 status = "blocked"
-reason = "boundary-aw-docker is in no hosted gate; its five journeys passed once by hand against the published aw v0.3.0 on linux-x64 with a granted Docker engine"
+reason = "boundary-aw-docker is in no hosted gate; its earlier journeys passed once by hand against the published aw v0.3.0 on linux-x64 with a granted Docker engine, but not since awman hands the manifest over with -m; docker_kept_fork and docker_widening_change have not been run"
 owner = "maintainer"
-release_impact = "real one-shot, interactive, reviewed-setup and resumed aw sessions are not qualified on Docker"
+release_impact = "real one-shot, interactive, reviewed-setup and resumed aw sessions, kept forks and widening manifest changes are not qualified on Docker"
 
 [[cell]]
 subsystem = "aw-launch"
@@ -662,9 +689,9 @@ runtime = "docker"
 platform = "linux-arm64"
 feature = "default"
 status = "blocked"
-reason = "boundary-aw-docker is in no hosted gate and has not been run against the published aw v0.3.0 on linux-arm64; it needs a granted Docker engine"
+reason = "boundary-aw-docker, with docker_kept_fork and docker_widening_change, is in no hosted gate and has not been run against the published aw v0.3.0 on linux-arm64; it needs a granted Docker engine"
 owner = "maintainer"
-release_impact = "real one-shot, interactive, reviewed-setup and resumed aw sessions are not qualified on Docker"
+release_impact = "real one-shot, interactive, reviewed-setup and resumed aw sessions, kept forks and widening manifest changes are not qualified on Docker"
 
 [[cell]]
 subsystem = "aw-launch"
@@ -674,9 +701,9 @@ runtime = "apple-containers"
 platform = "macos-arm64"
 feature = "default"
 status = "blocked"
-reason = "boundary-aw-apple has not been run against the published aw v0.3.0; it needs a granted Apple container service"
+reason = "boundary-aw-apple, with apple_kept_fork and apple_widening_change, has not been run against the published aw v0.3.0; it needs a granted Apple container service"
 owner = "maintainer"
-release_impact = "real aw sessions are not qualified on Apple Containers"
+release_impact = "real aw sessions, kept forks and widening manifest changes are not qualified on Apple Containers"
 
 [[cell]]
 subsystem = "aw-launch"
@@ -686,9 +713,9 @@ runtime = "builtin"
 platform = "macos-arm64"
 feature = "builtin"
 status = "blocked"
-reason = "guest-aw has not been run against the published aw v0.3.0; it needs a hypervisor and a granted container store to build the image"
+reason = "guest-aw, with builtin_kept_fork and builtin_widening_change, has not been run against the published aw v0.3.0; it needs a hypervisor and a granted container store to build the image"
 owner = "maintainer"
-release_impact = "real aw sessions are not qualified in the builtin runtime"
+release_impact = "real aw sessions, kept forks and widening manifest changes are not qualified in the builtin runtime"
 
 [[cell]]
 subsystem = "aw-launch"
@@ -698,9 +725,9 @@ runtime = "builtin"
 platform = "linux-x64"
 feature = "builtin"
 status = "blocked"
-reason = "guest-aw has not been run against the published aw v0.3.0; it needs a hypervisor and a granted container store to build the image"
+reason = "guest-aw, with builtin_kept_fork and builtin_widening_change, has not been run against the published aw v0.3.0; it needs a hypervisor and a granted container store to build the image"
 owner = "maintainer"
-release_impact = "real aw sessions are not qualified in the builtin runtime"
+release_impact = "real aw sessions, kept forks and widening manifest changes are not qualified in the builtin runtime"
 
 [[cell]]
 subsystem = "aw-launch"
@@ -710,6 +737,6 @@ runtime = "builtin"
 platform = "linux-arm64"
 feature = "builtin"
 status = "blocked"
-reason = "guest-aw has not been run against the published aw v0.3.0; it needs a hypervisor and a granted container store to build the image"
+reason = "guest-aw, with builtin_kept_fork and builtin_widening_change, has not been run against the published aw v0.3.0; it needs a hypervisor and a granted container store to build the image"
 owner = "maintainer"
-release_impact = "real aw sessions are not qualified in the builtin runtime"
+release_impact = "real aw sessions, kept forks and widening manifest changes are not qualified in the builtin runtime"

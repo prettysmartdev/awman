@@ -381,6 +381,8 @@ Credential `kind` is `bearer`, `basic`, or `none`, with optional `token`,
 `username`, and `expires_at`. `exec` has `dynamic`, optional `leader`,
 `workflow_toml`, `agent`, and `model`, plus `read_only`, `overlays`, optional
 `interaction` (`interactive` or `headless`), `yolo`, and optional `timeout_ms`.
+The worker always passes `yolo` on, as `--yolo` or `--yolo=false`, so its own
+defaults never change it.
 `leader` uses `agent::model` syntax.
 
 The `exec` object may also include `secrets`, `prerequisites`, and

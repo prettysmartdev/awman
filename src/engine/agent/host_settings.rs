@@ -103,7 +103,7 @@ impl SeedRequest<'_> {
     fn selects_root(&self) -> Result<bool, EngineError> {
         if self.definition.settings_mount == super::SettingsMount::Aw {
             if let Some(home) = self.home {
-                if super::aw::home::active(home)?.0 != self.relative {
+                if super::aw::home::active(home)? != self.relative {
                     return Ok(false);
                 }
             }

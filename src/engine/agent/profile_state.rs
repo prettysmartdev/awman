@@ -2,6 +2,7 @@
 //! untrusted input; only allowlisted settings and provider history are retained.
 mod aw;
 use super::session_seed::{copy_profile_tree, Selection};
+use crate::data::fs::agent_profiles::SessionReport;
 use crate::data::fs::path_guard::TrustedBase;
 use crate::data::fs::private_files::{create_private_dir, write_private_json_atomic};
 use crate::data::settings_profile::NativeSessionId;
@@ -74,7 +75,7 @@ pub struct ProfileRunState {
 pub struct ExportedSnapshot {
     pub sessions: Vec<NativeSessionId>,
     pub history_unavailable: Option<String>,
-    pub refused: std::collections::BTreeMap<String, String>,
+    pub report: SessionReport,
 }
 impl ProfileStateSpec {
     pub fn fresh_settings(&self) -> bool {
@@ -106,16 +107,15 @@ impl ProfileStateSpec {
     /// remain behind in a closing profile. The tree is never traversed through
     /// symlinks by remove_tree.
     ///
-    /// For aw, whose hook state decides whether a session may be kept, this
-    /// also removes the sessions that may not and returns why.
+    /// For aw this also removes the sessions that may not be kept, and the hook
+    /// state of the others, and returns both.
     pub fn purge_excluded(
         &self,
         run: &Path,
         redaction: Option<&crate::engine::auth::redaction::RedactionSet>,
-        hooks: &std::collections::BTreeMap<String, String>,
-    ) -> Result<std::collections::BTreeMap<String, String>, EngineError> {
+    ) -> Result<SessionReport, EngineError> {
         if self.identity == HistoryIdentity::Aw {
-            return aw::purge(run, redaction, hooks);
+            return aw::purge(run, redaction);
         }
         for path in &self.exclude {
             crate::data::fs::agent_profiles::remove_tree(&run.join(path))?;
@@ -270,27 +270,17 @@ impl ProfileStateSpec {
         staging: &Path,
         redaction: Option<&crate::engine::auth::redaction::RedactionSet>,
     ) -> Result<ExportedSnapshot, EngineError> {
-        self.export_qualified(run, staging, redaction, &Default::default())
-    }
-
-    pub fn export_qualified(
-        &self,
-        run: &Path,
-        staging: &Path,
-        redaction: Option<&crate::engine::auth::redaction::RedactionSet>,
-        hooks: &std::collections::BTreeMap<String, String>,
-    ) -> Result<ExportedSnapshot, EngineError> {
         if redaction.is_some_and(|r| r.is_retired()) {
             return Err(EngineError::Config("output_incomplete".into()));
         }
         let tree = staging.join("tree");
         if self.identity == HistoryIdentity::Aw {
-            let refused = aw::export(run, &tree, redaction, hooks)?;
+            let report = aw::export(run, &tree, redaction)?;
             let mut snapshot = self.snapshot(&tree, staging)?;
             if redaction.is_some_and(|r| r.is_retired()) {
                 return Err(EngineError::Config("output_incomplete".into()));
             }
-            snapshot.refused = refused;
+            snapshot.report = report;
             return Ok(snapshot);
         }
         super::session_seed::copy_run_tree(run, &tree, &|p| self.selected(p), &|p, b| {
@@ -343,7 +333,7 @@ impl ProfileStateSpec {
             || Ok(()),
         )?;
         Ok(ExportedSnapshot {
-            refused: Default::default(),
+            report: Default::default(),
             sessions,
             history_unavailable: self
                 .database_history

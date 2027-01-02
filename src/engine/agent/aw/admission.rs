@@ -1,11 +1,11 @@
 use super::{
     home::{relocation, Home, CONFIG_ROOTS, GUEST_HOME},
-    unsafe_input, Refusal,
+    layout, refused, unsafe_input, Refusal,
 };
 use crate::data::{
     aw_manifest::{
-        digest, tree_digest, Inventory, Lock, Manifest, Plugin, PluginTree, Record, Selector,
-        COMPONENT_LIMIT, CONFIG_LIMIT, TEXT_LIMIT,
+        access, digest, missing_variables, only_extends, parse, Inventory, Lock, Manifest,
+        Selector, COMPONENT_LIMIT, CONFIG_LIMIT, TEXT_LIMIT,
     },
     config::{
         effective::Layer,
@@ -14,8 +14,9 @@ use crate::data::{
     },
     fs::{
         agent_trust::{AwManifestTrustStore, TrustKey},
-        aw_inputs,
+        aw_forks, aw_inputs,
         data_paths::data_home,
+        overlay_paths::OverlayPathResolver,
         safe_tree::{host_copy_skips, TreeTrust},
     },
     session::{AgentName, Session},
@@ -26,7 +27,6 @@ use crate::engine::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -48,8 +48,8 @@ pub(super) const FORBIDDEN: &[&str] = &[
     "XDG_DATA_HOME",
     "XDG_CACHE_HOME",
 ];
-/// Role locations awman sets itself for every launch.
-const OWNED: &[&str] = &["AW_STATE_DIR", "AW_CACHE_DIR", "AW_DATA_DIR"];
+/// aw's own long options that take no value.
+const SWITCHES: &[&str] = &["--fork", "--stdio", "--verbose", "--help", "--version"];
 
 #[derive(Clone)]
 pub(super) struct Mapping {
@@ -71,6 +71,8 @@ pub(super) struct Plan {
     pub maps: Vec<Mapping>,
     excluded: Vec<PathBuf>,
     pub store: PathBuf,
+    /// Where this worktree's forks are kept.
+    pub(super) forks: PathBuf,
     pub(super) staged: bool,
     policy: Arc<HostCopyPolicy>,
     pub(super) profile: Option<PathBuf>,
@@ -79,20 +81,27 @@ pub(super) struct Plan {
     selector: Selector,
     pub(super) flags: Vec<String>,
     selected_by: String,
+    /// What repository-level configuration contributes to the selection.
     configured: Vec<String>,
+    /// Whether any of it makes a host-owned manifest need approval.
+    needs_review: bool,
     workspace: PathBuf,
 }
 
 pub(super) struct Snapshot {
-    pub record: Record,
+    /// The selected manifest's guest path, passed to aw with `-m`.
+    pub path: PathBuf,
+    /// Guest paths of the present files a process hook reads.
+    pub files: Vec<PathBuf>,
     pub hash: String,
     pub key: Option<TrustKey>,
+    pub inventory: Inventory,
     pub review: String,
-    pub names: BTreeSet<String>,
-    /// A workspace manifest whose sibling lock is absent or misses a hook.
+    /// Each variable the manifest names, with the first hook that does.
+    names: BTreeMap<String, String>,
+    /// The sibling lock is absent or misses a hook.
     unlocked: bool,
     pub inputs: Vec<PathBuf>,
-    pub hooks: BTreeMap<String, String>,
     pub relocated: bool,
 }
 
@@ -102,7 +111,11 @@ pub struct Review {
     pub(super) plan: Plan,
     pub(super) snapshot: Snapshot,
 }
-pub struct AdmittedAwManifest(pub(super) Review);
+pub struct AdmittedAwManifest(
+    pub(super) Review,
+    /// The private aw homes of this admission's launches, until they end.
+    pub(super) std::sync::Mutex<Vec<super::delivery::PrivateHome>>,
+);
 impl std::fmt::Debug for AdmittedAwManifest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdmittedAwManifest")
@@ -124,9 +137,12 @@ impl Review {
     }
     pub fn admit(self) -> Result<Arc<AdmittedAwManifest>, EngineError> {
         if self.pending().is_some() {
-            return Err(Refusal::Untrusted.into());
+            return Err(self.untrusted().into());
         }
-        Ok(Arc::new(AdmittedAwManifest(self)))
+        Ok(Arc::new(AdmittedAwManifest(self, Default::default())))
+    }
+    pub fn untrusted(&self) -> Refusal {
+        Refusal::Untrusted(format!(" {:?}", self.snapshot.path))
     }
     pub fn warnings(&self, session: &Session, run: &AgentRunOptions) -> Vec<String> {
         let requested = run.env_passthrough.as_deref().unwrap_or_default();
@@ -148,47 +164,70 @@ impl Review {
             "HOME",
             "PATH",
         ]);
-        self.snapshot
-            .names
-            .iter()
-            .filter(|n| !delivered.contains(n.as_str()))
-            .map(|n| {
-                let why = if requested.contains(n) {
-                    "selected variable is unset"
-                } else {
-                    "no overlay names it"
-                };
-                format!("aw hook references {n:?}, but it will not be delivered ({why}).")
-            })
+        let unused = ["AW_MANIFEST", "AW_FORK"].into_iter().filter(|name| {
+            session.env().get(name).is_some_and(|v| !v.is_empty())
+                && !requested.iter().any(|n| n == name)
+                && (*name == "AW_FORK" || self.plan.selector == Selector::Discover)
+        });
+        let names = &self.snapshot.names;
+        missing_variables(names, &delivered, requested)
+            .chain(unused.map(|name| {
+                format!(
+                    "{name} is set on this host, but this launch does not use it. Add --overlay \
+                     \"env({name})\" to pass it."
+                )
+            }))
             .chain(self.plan.relocation.clone())
-            .chain((self.plan.read_only && self.snapshot.unlocked).then(|| {
-                "The aw manifest's lock is missing or incomplete, and aw cannot write it in a \
-                 read-only workspace. Run aw update -m <manifest> and commit the lock."
-                    .to_owned()
+            .chain(self.snapshot.unlocked.then(|| {
+                let path = self.plan.host_path(&self.snapshot.path);
+                let fix = match self.plan.read_only {
+                    true => "aw cannot write it in a read-only workspace. ",
+                    false => "",
+                };
+                format!(
+                    "aw manifest {path:?} has no complete lock. {fix}Run aw update -m {path:?}."
+                )
             }))
             .collect()
     }
 }
 
+/// `path` without `.` and `..`, before any check against the mounts.
 fn normalized(path: &Path) -> Result<PathBuf, Refusal> {
     if !path.is_absolute()
         || path
             .to_str()
             .is_none_or(|s| s.contains(['\0', '\\']) || s.len() > 4096)
-        || path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
     {
         return Err(unsafe_input(path));
     }
-    Ok(path.components().collect())
+    Ok(OverlayPathResolver::normalize_lexically(path))
+}
+
+/// `base` joined with a manifest's own reference, which aw resolves itself.
+/// `..` may only lead it: after a directory name aw would follow a link there
+/// and read another file than the one reviewed. (The selector needs no such
+/// rule: aw is started with the resolved path.)
+fn joined(base: &Path, reference: &str) -> Result<PathBuf, Refusal> {
+    let path = base.join(reference);
+    let mut named = false;
+    for part in Path::new(reference).components() {
+        match part {
+            std::path::Component::ParentDir if named => {
+                return Err(refused(&path, "is written with .. after a directory name"))
+            }
+            std::path::Component::Normal(_) => named = true,
+            _ => {}
+        }
+    }
+    normalized(&path)
 }
 
 fn selectors(
     session: &Session,
     agent: &AgentName,
     run: &AgentRunOptions,
-) -> Result<(Selector, String, Vec<String>), EngineError> {
+) -> Result<(Selector, String, Vec<String>, bool), EngineError> {
     let flags = resolve_agent_flags(session, agent, run);
     let requested = run.env_passthrough.as_deref().unwrap_or_default();
     let value = |k: &str| {
@@ -212,69 +251,53 @@ fn selectors(
             ));
         }
     }
-    for name in OWNED {
-        if requested.iter().any(|s| s == name) {
-            return Err(conflict(
-                name,
-                "awman sets this location for every launch. Remove the env() overlay",
-            ));
+    let (selector, remaining) = Selector::parse(&flags, value("AW_MANIFEST"))
+        .map_err(|reason| conflict("--manifest", &reason))?;
+    // One rule for a role location, whether an env() overlay or a flag moves it.
+    let moved = |env: &str, flag: &str| {
+        requested.iter().any(|name| name == env)
+            || remaining.iter().any(|f| f.split('=').next() == Some(flag))
+    };
+    if moved("AW_CACHE_DIR", "--cache-dir") {
+        return Err(conflict(
+            "AW_CACHE_DIR",
+            "aw runs precompiled code from its cache, so awman sets this location for every \
+             launch. Remove the env() overlay or --cache-dir",
+        ));
+    }
+    if run.profile_state.is_some() || run.settings_profile_name.is_some() {
+        for (env, flag) in [
+            ("AW_STATE_DIR", "--state-dir"),
+            ("AW_DATA_DIR", "--data-dir"),
+        ] {
+            if moved(env, flag) {
+                return Err(conflict(
+                    env,
+                    &format!(
+                        "a settings profile keeps aw's sessions. Remove the env() overlay or {flag}"
+                    ),
+                ));
+            }
         }
     }
-    let (selector, remaining) = Selector::parse(&flags, value("AW_MANIFEST"))
-        .map_err(|reason| conflict("--manifest", reason))?;
-    if remaining
-        .iter()
-        .any(|f| f.split('=').next() == Some("--cache-dir"))
-    {
-        return Err(conflict(
-            "--cache-dir",
-            "aw runs precompiled code from its cache, so awman sets this location for every launch",
-        ));
-    }
-    if (run.profile_state.is_some() || run.settings_profile_name.is_some())
-        && remaining
-            .iter()
-            .any(|f| matches!(f.split('=').next(), Some("--state-dir" | "--data-dir")))
-    {
-        return Err(conflict(
-            "--state-dir",
-            "remove state and data overrides when using a profile",
-        ));
-    }
-    // A directory or log file can itself be called "test" or "run".
-    // Only consume core options. Hook arity depends on the selected manifest.
-    // Never consume a switch as a value, including the end-of-options marker.
+    // A long option takes the word after it, which can itself be called "run"
+    // or "test". Only the manifest tells which hook options are switches, so a
+    // word that is left over is refused whatever it says: after a switch, aw
+    // could read `run NAME` as another manifest than the reviewed one.
     let mut args = remaining.iter().peekable();
     while let Some(f) = args.next() {
-        if matches!(
-            f.as_str(),
-            "--add-dir" | "--log-file" | "--state-dir" | "--data-dir"
-        ) {
-            args.next_if(|value| !value.starts_with('-'));
-            continue;
-        }
-        if matches!(
-            f.as_str(),
-            "init"
-                | "add"
-                | "check"
-                | "ls"
-                | "new"
-                | "test"
-                | "inspect"
-                | "update"
-                | "trust"
-                | "cache"
-                | "explain"
-                | "run"
-                | "--"
-                | "--home"
-        ) || f.starts_with("--home=")
-        {
+        let home = f.split('=').next() == Some("--home");
+        if home || f == "--" || !f.starts_with('-') {
             return Err(conflict(
                 "agent flags",
-                "use --manifest for a path or AW_MANIFEST for a name",
+                &format!(
+                    "{f:?} is not an option or its value. Use --manifest for a path or \
+                     AW_MANIFEST for a name"
+                ),
             ));
+        }
+        if f.starts_with("--") && !f.contains('=') && !SWITCHES.contains(&f.as_str()) {
+            args.next_if(|value| !value.starts_with('-'));
         }
     }
     let config = session.effective_config();
@@ -285,27 +308,15 @@ fn selectors(
             config.source_of("agents.flags.aw")
         }
     });
-    let origin = layer.as_str();
+    let by_flag = match layer {
+        Layer::Flag => "--agent-flag".into(),
+        layer => format!("agents.flags.aw ({})", layer.as_str()),
+    };
     let mut facts = Vec::new();
-    if matches!(layer, Layer::Repo | Layer::Project | Layer::Task) {
-        for (i, flag) in flags.iter().enumerate() {
-            let key = flag.split('=').next().unwrap_or_default();
-            if matches!(
-                key,
-                "--manifest" | "-m" | "--state-dir" | "--data-dir" | "--fork" | "--add-dir"
-            ) || flag.starts_with("-m")
-            {
-                let arg = if matches!(
-                    flag.as_str(),
-                    "--manifest" | "-m" | "--state-dir" | "--data-dir" | "--add-dir"
-                ) {
-                    flags.get(i + 1).map(String::as_str)
-                } else {
-                    None
-                };
-                facts.push(format!("{origin} agents.flags.aw {flag:?} {arg:?}"));
-            }
-        }
+    let mut needs_review = false;
+    if matches!(layer, Layer::Repo | Layer::Project | Layer::Task) && !flags.is_empty() {
+        facts.push(format!("{} agents.flags.aw {flags:?}", layer.as_str()));
+        needs_review = !only_extends(&flags);
     }
     let mut env_origin = String::new();
     for entry in &run.overlay_declarations {
@@ -313,7 +324,7 @@ fn selectors(
             if matches!(k.as_str(), "AW_MANIFEST" | "AW_FORK") {
                 for source in &entry.sources {
                     if k == "AW_MANIFEST" {
-                        env_origin = format!(" ({:?})", source.source);
+                        env_origin = format!(" ({})", source.source.label());
                     }
                     if matches!(
                         source.source,
@@ -326,16 +337,17 @@ fn selectors(
                     }
                     let hash = value(k).map(|v| digest(v.as_bytes()));
                     facts.push(format!("{:?} env({k}) {hash:?}", source.source));
+                    needs_review = true;
                 }
             }
         }
     }
     let by = match &selector {
-        Selector::Flag(_) => format!("manifest flag ({origin})"),
+        Selector::Flag(_) => by_flag,
         Selector::Name(_) | Selector::EnvironmentPath(_) => format!("AW_MANIFEST{env_origin}"),
-        Selector::Discover => "discovery".into(),
+        Selector::Discover => "guest working directory".into(),
     };
-    Ok((selector, by, facts))
+    Ok((selector, by, facts, needs_review))
 }
 
 impl AgentEngine {
@@ -345,7 +357,7 @@ impl AgentEngine {
         agent: &AgentName,
         run: &AgentRunOptions,
     ) -> Result<Review, EngineError> {
-        let (selector, selected_by, configured) =
+        let (selector, selected_by, configured, needs_review) =
             selectors(self.workspace_exclusion_session(session), agent, run)?;
         let home = Home::resolve(session.env())?;
         let relocation = relocation(session.env());
@@ -353,7 +365,7 @@ impl AgentEngine {
         let workspace = session
             .definition_root()
             .canonicalize()
-            .map_err(|_| unsafe_input(session.definition_root()))?;
+            .map_err(|_| refused(session.definition_root(), "cannot be read"))?;
         let mut maps = Vec::new();
         let cwd = if let Some(view) = self.project_view_for(session, agent, run)? {
             for repo in view.plan().repos() {
@@ -376,6 +388,19 @@ impl AgentEngine {
             });
             guest
         };
+        let store = data_home(session.env())?.into_path_buf();
+        // Forks kept for this worktree, read-only outside every add-dir. One is
+        // only ever selected explicitly, and reviewed like a workspace manifest.
+        let worktree = maps.iter().find(|m| cwd.starts_with(&m.guest));
+        let forks = aw_forks::dir(&store, &worktree.unwrap_or(&maps[0]).host);
+        if !aw_forks::list(&forks).is_empty() {
+            maps.push(Mapping {
+                guest: aw_forks::GUEST.into(),
+                host: forks.clone(),
+                identity: workspace.clone(),
+                settings: false,
+            });
+        }
         let resolution = self.agent_workspace_exclusions(session, agent, run)?;
         self.require_workspace_exclusions(&resolution)?;
         let mut directories = run.directory_overlays.clone();
@@ -403,7 +428,12 @@ impl AgentEngine {
                 || guest_home.starts_with(&guest)
                 || maps.iter().any(|m| m.guest.starts_with(&guest))
             {
-                return Err(unsafe_input(&guest).into());
+                return Err(refused(
+                    &guest,
+                    "is a mount over the container's aw home, state or cache, or over the \
+                     workspace. Mount it somewhere else",
+                )
+                .into());
             }
             maps.push(Mapping {
                 guest,
@@ -427,7 +457,6 @@ impl AgentEngine {
                 &*self.resolve_definition(session, agent)?,
             )?,
         };
-        let store = data_home(session.env())?.into_path_buf();
         #[cfg(all(unix, not(target_os = "linux")))]
         if !store.exists() {
             crate::data::fs::private_files::create_private_dir(&store)?;
@@ -447,12 +476,14 @@ impl AgentEngine {
             maps,
             excluded,
             store,
+            forks,
             policy,
             staged: false,
             flags: resolve_agent_flags(self.workspace_exclusion_session(session), agent, run),
             selector,
             selected_by,
             configured,
+            needs_review,
             workspace,
         };
         if let Some(id) = &run.native_session {
@@ -475,6 +506,7 @@ impl AgentEngine {
             if !plan.maps.iter().any(|m| {
                 recorded.starts_with(&m.guest)
                     && (m.settings
+                        || m.guest == Path::new(aw_forks::GUEST)
                         || m.guest
                             .starts_with(crate::data::workspace::WORKSPACE_GUEST_PATH))
             }) || plan.mapping(&recorded).is_err()
@@ -493,17 +525,8 @@ impl AgentEngine {
             plan.selected_by = "validated profile record".into();
         }
         let snapshot = match plan.snapshot() {
-            Err(Refusal::NotFound(_)) if plan.resume.is_some() => return Err(resume_error(
-                "the recorded manifest is missing, possibly a fork discarded with its private copy",
-            )),
-            Err(Refusal::Missing(_)) => {
-                return Err(Refusal::Missing(
-                    plan.relocation
-                        .as_ref()
-                        .map(|note| format!(" {note}"))
-                        .unwrap_or_default(),
-                )
-                .into())
+            Err(Refusal::NotFound(..)) if plan.resume.is_some() => {
+                return Err(resume_error("the recorded manifest is missing"))
             }
             other => other?,
         };
@@ -555,66 +578,7 @@ fn resume_error(why: &str) -> EngineError {
     }
 }
 
-fn qualified_components(m: &Manifest) -> BTreeMap<String, String> {
-    let mut hooks = BTreeMap::new();
-    // The defaults are first-party only while the admitted manifest
-    // actually retains them. An explicit hook always overrides a default.
-    let removed = m.aw.get("remove").and_then(toml::Value::as_array);
-    if m.aw.get("defaults").and_then(toml::Value::as_bool) != Some(false)
-        && !removed.is_some_and(|names| names.iter().any(|v| v.as_str() == Some("gate")))
-    {
-        hooks.insert("gate".into(), "gate-ask".into());
-    }
-    let mut explicit = BTreeSet::new();
-    for hook in &m.hook {
-        hooks.remove(&hook.name);
-        if !explicit.insert(&hook.name) {
-            continue;
-        }
-        if hook.path.is_some() {
-            continue;
-        }
-        if let Some((component, version)) = hook
-            .source
-            .as_deref()
-            .and_then(|s| s.strip_prefix("aw:"))
-            .and_then(|s| s.split_once('@'))
-        {
-            if matches!(component, "gate-ask" | "skills" | "context-system")
-                && matches!(version, "0.3" | "0.3.0")
-            {
-                hooks.insert(hook.name.clone(), component.to_owned());
-            }
-        }
-    }
-    hooks
-}
-
-/// Whether aw itself supplies the plugin's `<name>:skills` hook. A plugin can
-/// ship its own component under that name, whose state awman does not know.
-fn builtin_skills(plugin: &Plugin, metadata: &serde_json::Value, tree: &PluginTree) -> bool {
-    let ships_one = metadata
-        .pointer("/extensions/dev.prettysmart.aw/hooks")
-        .is_some_and(|hooks| {
-            hooks
-                .as_array()
-                .is_none_or(|hooks| hooks.iter().any(|h| h["name"] == "skills"))
-        });
-    plugin.skills != Some(false)
-        && !plugin.hooks.contains_key("skills")
-        && !ships_one
-        && tree.keys().any(|path| {
-            path.strip_prefix("skills/")
-                .and_then(|rest| rest.split_once('/'))
-                .is_some_and(|(_, file)| file == "SKILL.md")
-        })
-}
-
 impl AdmittedAwManifest {
-    /// State qualification comes from exactly the bytes in the approved inventory.
-    pub fn history_hooks(&self) -> &BTreeMap<String, String> {
-        &self.0.snapshot.hooks
-    }
     pub(crate) fn check_profile(&self, run: &AgentRunOptions) -> Result<(), EngineError> {
         let plan = &self.0.plan;
         if plan.profiled != run.profile_state.is_some()
@@ -626,13 +590,13 @@ impl AdmittedAwManifest {
                         .as_ref()
                         .map(|p| p.run_dir.join(".local/state/aw")))
         {
-            return Err(Refusal::Changed.into());
+            return Err(layout(&self.0.snapshot.path, "the settings profile or session").into());
         }
         if let (Some(id), Some(state)) = (&run.native_session, &run.profile_state) {
             if super::super::profile_state::resume_manifest(&state.run_dir, id)?
-                != self.0.snapshot.record.path
+                != self.0.snapshot.path
             {
-                return Err(Refusal::Changed.into());
+                return Err(layout(&self.0.snapshot.path, "the session's manifest").into());
             }
         }
         Ok(())
@@ -652,21 +616,39 @@ impl Plan {
         if self.excluded.iter().any(|p| path.starts_with(p))
             || path.components().any(|c| c.as_os_str() == ".git")
         {
-            return Err(unsafe_input(&path));
+            return Err(refused(
+                &path,
+                "is hidden from the container or inside .git",
+            ));
         }
         let map = self
             .maps
             .iter()
             .filter(|m| path.starts_with(&m.guest))
             .max_by_key(|m| m.guest.components().count())
-            .ok_or_else(|| unsafe_input(&path))?;
+            .ok_or_else(|| {
+                refused(
+                    &path,
+                    "is outside this launch's mounts. Keep it in the workspace or the aw home, \
+                     or mount it with a dir() overlay",
+                )
+            })?;
         let rel = path.strip_prefix(&map.guest).unwrap().to_owned();
         if rel.as_os_str().is_empty()
             || map.settings && !(rel.starts_with("manifests") || rel.starts_with("plugins"))
         {
-            return Err(unsafe_input(&path));
+            return Err(refused(
+                &path,
+                "is a mounted directory itself, or not below manifests/ or plugins/ of the aw home",
+            ));
         }
         Ok((map, rel))
+    }
+
+    /// Where a mapped guest path is on the host, for a command the user runs.
+    fn host_path(&self, guest: &Path) -> PathBuf {
+        self.mapping(guest)
+            .map_or_else(|_| guest.to_owned(), |(map, rel)| map.host.join(rel))
     }
 
     fn trust(&self, map: &Mapping) -> TreeTrust {
@@ -691,81 +673,90 @@ impl Plan {
         {
             return Ok(None);
         }
-        aw_inputs::file(&m.host, &rel, &self.trust(m), limit).map_err(|_| unsafe_input(path))
+        aw_inputs::file(&m.host, &rel, &self.trust(m), limit)
+            .map_err(|e| refused(path, aw_inputs::cause(&e)))
     }
 
+    fn named(&self, name: &str) -> PathBuf {
+        let manifests = self.guest_home.join(self.home.config).join("manifests");
+        manifests.join(format!("{name}.toml"))
+    }
     fn selector_path(&self) -> Result<PathBuf, Refusal> {
         match &self.selector {
             Selector::Flag(s) | Selector::EnvironmentPath(s) => normalized(&self.cwd.join(s)),
-            Selector::Name(n) => Ok(self
-                .guest_home
-                .join(self.home.config)
-                .join("manifests")
-                .join(format!("{n}.toml"))),
-            Selector::Discover => Err(Refusal::Changed),
+            Selector::Name(name) => Ok(self.named(name)),
+            Selector::Discover => Ok(self.cwd.join("aw.toml")),
         }
     }
     fn select(&self) -> Result<(PathBuf, Vec<u8>, String), Refusal> {
-        let named = |name: &str| {
-            self.guest_home
-                .join(self.home.config)
-                .join("manifests")
-                .join(format!("{name}.toml"))
+        let path = self.selector_path()?;
+        // A kept fork belongs to one worktree, which may have none to mount.
+        let fork = path.starts_with(aw_forks::GUEST);
+        let found = match self.read(&path, TEXT_LIMIT) {
+            Err(_) if fork && !self.maps.iter().any(|m| m.host == self.forks) => None,
+            read => read?,
         };
-        let path = match &self.selector {
-            Selector::Flag(_) | Selector::EnvironmentPath(_) | Selector::Name(_) => {
-                self.selector_path()?
+        if let Some(bytes) = found {
+            return Ok((path, bytes, self.selected_by.clone()));
+        }
+        if self.selector != Selector::Discover {
+            return Err(Refusal::NotFound(
+                format!("{path:?}"),
+                self.selected_by.clone(),
+                if fork {
+                    "This worktree has no such kept fork: repeat the --branch, --pr or \
+                     --worktree of the session that made it."
+                } else {
+                    "It is a path in the container: select an existing mounted path or a \
+                     named manifest."
+                },
+            ));
+        }
+        let default = self.named("default");
+        let Some(bytes) = self.read(&default, TEXT_LIMIT)? else {
+            let mut notes = String::new();
+            let other = self.home.root.join(".config/aw/manifests/default.toml");
+            if self.home.config == ".aw" && other.exists() {
+                notes.push_str(" ~/.aw exists without one and takes precedence over ~/.config/aw.");
             }
-            Selector::Discover => {
-                let local = self.cwd.join("aw.toml");
-                if let Some(bytes) = self.read(&local, TEXT_LIMIT)? {
-                    return Ok((local, bytes, "guest working directory".into()));
-                }
-                let default = named("default");
-                let bytes = self
-                    .read(&default, TEXT_LIMIT)?
-                    .ok_or_else(|| Refusal::Missing(String::new()))?;
-                return Ok((default, bytes, "host default".into()));
+            if let Some(note) = &self.relocation {
+                notes.push_str(&format!(" {note}"));
             }
+            return Err(Refusal::Missing(notes));
         };
-        let bytes = self
-            .read(&path, TEXT_LIMIT)?
-            .ok_or_else(|| Refusal::NotFound(format!("{path:?}")))?;
-        Ok((path, bytes, self.selected_by.clone()))
+        Ok((default, bytes, "host default".into()))
     }
 
     pub(super) fn snapshot(&self) -> Result<Snapshot, Refusal> {
         let (path, bytes, origin) = self.select()?;
-        let text = String::from_utf8(bytes).map_err(|_| unsafe_input(&path))?;
-        let manifest: Manifest = toml::from_str(&text).map_err(|_| unsafe_input(&path))?;
+        let utf8 =
+            |bytes, path| String::from_utf8(bytes).map_err(|_| refused(path, "is not UTF-8 text"));
+        let text = utf8(bytes, &path)?;
+        let manifest: Manifest = parse(&text).map_err(|e| refused(&path, e))?;
         if manifest.hook.len() > 64 || manifest.plugin.len() > 32 {
-            return Err(unsafe_input(&path));
+            return Err(refused(&path, "has more than 64 hooks or 32 plugins"));
         }
-        let mut hooks = qualified_components(&manifest);
-        let explicit: BTreeSet<_> = manifest.hook.iter().map(|h| h.name.clone()).collect();
         let relocated = manifest.aw.contains_key("paths");
         let lock_path = path.with_extension("lock");
         let lock_text = self
             .read(&lock_path, TEXT_LIMIT)?
-            .map(String::from_utf8)
-            .transpose()
-            .map_err(|_| unsafe_input(&lock_path))?;
-        let lock: Lock = lock_text
-            .as_deref()
-            .map(toml::from_str)
-            .transpose()
-            .map_err(|_| unsafe_input(&lock_path))?
-            .unwrap_or_default();
+            .map(|bytes| utf8(bytes, &lock_path))
+            .transpose()?;
+        let lock: Lock =
+            parse(lock_text.as_deref().unwrap_or_default()).map_err(|e| refused(&lock_path, e))?;
         let covered = lock_text.is_some() && lock.covers(&manifest.hook);
         let mut inventory = Inventory::default();
-        let mut review = format!("aw manifest {path:?} via {origin}\n");
         let mut inputs = vec![path.clone(), lock_path.clone()];
-        let mut names = BTreeSet::new();
-        let mut files = BTreeMap::new();
-        let mut plugins = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for hook in access(&text) {
+            for name in hook.names {
+                names.entry(name).or_insert_with(|| hook.owner.clone());
+            }
+        }
+        let mut files = Vec::new();
+        let mut plugins = BTreeSet::new();
         for fact in &self.configured {
             inventory.add("selector", fact, "", Some(&digest(fact.as_bytes())));
-            writeln!(review, "{fact}").unwrap();
         }
         for (kind, p, value) in [
             ("manifest", &path, Some(&text)),
@@ -773,63 +764,51 @@ impl Plan {
         ] {
             let sum = value.map(|s| digest(s.as_bytes()));
             inventory.add(kind, &p.to_string_lossy(), "", sum.as_deref());
-            writeln!(
-                review,
-                "{kind} {p:?} {}",
-                sum.as_deref().unwrap_or("absent")
-            )
-            .unwrap();
         }
         let dir = path.parent().ok_or_else(|| unsafe_input(&path))?;
         for hook in manifest.hook {
-            for name in hook.secret_names() {
-                writeln!(review, "hook {:?} references {name:?}", hook.name).unwrap();
-                names.insert(name);
-            }
             if let Some(local) = &hook.path {
-                let p = normalized(&dir.join(local))?;
+                let p = joined(dir, local)?;
                 let pinned = lock.pinned(&hook, local);
                 if !pinned && !self.mapping(&p)?.0.settings {
-                    return Err(Refusal::Unpinned(format!("{:?} {p:?}", hook.name)));
+                    return Err(Refusal::Unpinned(
+                        format!("{:?} {p:?}", hook.name),
+                        self.host_path(&path),
+                    ));
                 }
                 let hash = self.read(&p, COMPONENT_LIMIT)?.map(|b| digest(&b));
                 let mode = if pinned { "pinned" } else { "private" };
                 inventory.add("component", &p.to_string_lossy(), mode, hash.as_deref());
-                writeln!(
-                    review,
-                    "component {p:?} {mode} {}",
-                    hash.as_deref().unwrap_or("absent")
-                )
-                .unwrap();
                 inputs.push(p);
             }
             if let Some(file) = hook.process_file() {
                 if hook.permissions.fs.iter().any(|g| g.host == "{add-dir}") {
-                    return Err(unsafe_input(&path));
+                    return Err(refused(
+                        &path,
+                        "has a hook with config.file and an {add-dir} grant, so the file it \
+                         reads is not known",
+                    ));
                 }
                 if let Some(p) = hook.referenced_host(file, dir, &self.cwd, &self.guest_home) {
+                    // aw follows links in a grant's host before it applies a `..`.
+                    if p.components().any(|c| c == std::path::Component::ParentDir) {
+                        return Err(refused(&p, "is reached through a grant written with .."));
+                    }
                     let p = normalized(&p)?;
                     let hash = self.read(&p, CONFIG_LIMIT)?.map(|b| digest(&b));
                     inventory.add("process-config", &p.to_string_lossy(), "", hash.as_deref());
-                    writeln!(
-                        review,
-                        "process config {p:?} {}",
-                        hash.as_deref().unwrap_or("absent")
-                    )
-                    .unwrap();
-                    if let Some(hash) = hash {
-                        files.insert(p.clone(), hash);
+                    if hash.is_some() && !files.contains(&p) {
+                        files.push(p.clone());
                     }
                     inputs.push(p);
                 } else {
                     inventory.add("process-config", file, "unreadable", None);
-                    writeln!(review, "process config {file:?} unreadable").unwrap();
                 }
             }
         }
         for plugin in manifest.plugin {
             let root = match (&plugin.path, &plugin.name) {
-                (Some(s), None) => normalized(&dir.join(s))?,
+                (Some(s), None) => joined(dir, s)?,
                 (None, Some(s)) if !s.contains('/') => normalized(
                     &self
                         .guest_home
@@ -837,7 +816,12 @@ impl Plan {
                         .join("plugins")
                         .join(s),
                 )?,
-                _ => return Err(unsafe_input(&path)),
+                _ => {
+                    return Err(refused(
+                        &path,
+                        "has a [[plugin]] without exactly one path or plain name",
+                    ))
+                }
             };
             let (m, rel) = self.mapping(&root)?;
             if self.maps.iter().any(|map| map.guest.starts_with(&root))
@@ -847,25 +831,23 @@ impl Plan {
                         .policy
                         .has_exclusion_below(&Path::new(self.home.config).join(&rel))
             {
-                return Err(unsafe_input(&root));
+                return Err(refused(
+                    &root,
+                    "is a plugin with another mount or an excluded path in it",
+                ));
             }
             inputs.push(root.clone());
             let tree = aw_inputs::plugin(&m.host, &rel, &self.trust(m))
-                .map_err(|_| unsafe_input(&root))?;
+                .map_err(|e| refused(&root, aw_inputs::cause(&e)))?;
             let Some(tree) = tree else {
                 inventory.add("plugin", &root.to_string_lossy(), "", None);
-                writeln!(review, "plugin {root:?} absent").unwrap();
                 continue;
             };
             let metadata: serde_json::Value =
-                serde_json::from_slice(&tree.metadata).map_err(|_| unsafe_input(&root))?;
+                serde_json::from_slice(&tree.metadata).unwrap_or_default();
             let name = metadata["name"]
                 .as_str()
-                .ok_or_else(|| unsafe_input(&root))?;
-            let skills = format!("{name}:skills");
-            if builtin_skills(&plugin, &metadata, &tree.entries) && !explicit.contains(&skills) {
-                hooks.insert(skills, "skills".into());
-            }
+                .ok_or_else(|| refused(&root, "has no plugin.json that is JSON with a name"))?;
             // Plugin process-file overrides would require resolving a second
             // (plugin-private) namespace. Don't claim coverage for it.
             if plugin
@@ -877,33 +859,22 @@ impl Plan {
                     .and_then(|v| v.as_array())
                     .is_some_and(|hooks| hooks.iter().any(|h| h.pointer("/config/file").is_some()))
             {
-                return Err(unsafe_input(&root));
+                return Err(refused(
+                    &root,
+                    "has a plugin hook that sets config.file, which awman cannot review",
+                ));
             }
             if plugin.mcp.unwrap_or(true)
                 && !plugin.permissions.process.is_empty()
                 && tree.has_servers
             {
-                files.insert(root.join("mcp.json"), tree.entries["mcp.json"].1.clone());
+                files.push(root.join("mcp.json"));
             }
-            let sum = tree_digest(&tree.entries);
-            writeln!(
-                review,
-                "plugin {name:?} {root:?} {sum} ({} entries)",
-                tree.entries.len()
-            )
-            .unwrap();
-            if plugins.insert(name.to_owned(), sum).is_some() {
-                return Err(unsafe_input(&root));
+            if !plugins.insert(name.to_owned()) {
+                let cause = format!("has the plugin name {name:?}, which another plugin has too");
+                return Err(refused(&root, cause));
             }
-            for (entry, (mode, hash)) in tree.entries {
-                inventory.add(
-                    "plugin-entry",
-                    &root.join(&entry).to_string_lossy(),
-                    mode,
-                    Some(&hash),
-                );
-                writeln!(review, "  {mode} {entry:?} {hash}").unwrap();
-            }
+            inventory.plugin(name, &root, &tree.entries);
         }
         let (source, rel) = self.mapping(&path)?;
         let workspace = if source.settings {
@@ -921,7 +892,7 @@ impl Plan {
         } else {
             format!("mount:{}", path.display())
         };
-        let mut needs_review = !self.configured.is_empty();
+        let mut needs_review = self.needs_review;
         for p in &inputs {
             let (map, _) = self.mapping(p)?;
             needs_review |= !map.settings;
@@ -931,22 +902,25 @@ impl Plan {
             manifest: manifest.clone(),
         });
         let hash = inventory.digest();
-        writeln!(review,"workspace {workspace:?} input {manifest:?}\nManifest text (escaped)\n{text:?}\nInventory SHA-256 {hash}").unwrap();
+        let mut header = format!(
+            "aw manifest {path:?} via {origin}\nApproval is for {manifest:?} in {workspace:?}\n"
+        );
+        if lock_text.is_none() && !source.settings && !self.read_only {
+            header.push_str(
+                "It has no lock: the first run writes one, and the next launch asks once more.\n",
+            );
+        }
+        let review = inventory.review(&header, &text);
         Ok(Snapshot {
-            hooks,
             relocated,
-            record: Record {
-                path,
-                manifest: text,
-                lock: lock_text,
-                plugins,
-                files,
-            },
+            path,
+            files,
             hash,
             key,
             review,
             names,
-            unlocked: !source.settings && !covered,
+            inventory,
+            unlocked: !covered,
             inputs,
         })
     }

@@ -348,7 +348,7 @@ fn workflow_flags(allow_docker: bool, dynamic: bool) -> ExecWorkflowCommandFlags
         allow_docker,
         worktree: false,
         yolo: false,
-        yolo_authorized: false,
+        yolo_explicit: false,
         auto: true,
         auto_explicit: false,
         agent: Some("claude".into()),

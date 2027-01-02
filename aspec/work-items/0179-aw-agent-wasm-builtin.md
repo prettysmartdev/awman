@@ -1,5 +1,9 @@
 # Work Item: Feature
 
+> Superseded in part by [WI 0236](0236-aw-manifest-handoff-kept-forks-and-fewer-refusals.md):
+> delivery through an aw approval record (D1), hook-state qualification (D2) and the
+> explicit-`--yolo` rule described below are no longer current.
+
 Title: Fully support aw (agent-wasm) as a built-in agent
 Issue: https://github.com/prettysmartdev/awman/issues/179
 

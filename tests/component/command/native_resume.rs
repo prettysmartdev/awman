@@ -363,7 +363,7 @@ async fn aw_fresh_container_resumes_owned_uuid_using_recorded_settings() {
         ]),
         ..Default::default()
     };
-    let mut first = enter(
+    let first = enter(
         &session,
         &agent,
         &ProfileRequest::parse(Some("review"), None).unwrap(),
@@ -376,9 +376,6 @@ async fn aw_fresh_container_resumes_owned_uuid_using_recorded_settings() {
     .unwrap();
     launch.profile_state = Some(first.run_state());
     super::aw_manifest::approve(&engine, &session, &mut launch);
-    first
-        .bind_aw_manifest(launch.aw_manifest.as_ref().unwrap())
-        .unwrap();
     let options = engine
         .resolve_agent_options(&session, &agent, &launch, &Default::default())
         .unwrap();
@@ -411,7 +408,7 @@ async fn aw_fresh_container_resumes_owned_uuid_using_recorded_settings() {
     assert!(!state.exists());
     fs::write(&manifest, "[aw]\nmanifest=1\n# fresh host setup").unwrap();
     fs::write(s.work().join("aw.toml"), "invalid decoy").unwrap();
-    for bad in ["last", &ID[..8], "0193f3c2-0000-7000-8000-000000000099"] {
+    for bad in ["last", &ID[..7], "0193f3c2-0000-7000-8000-000000000099"] {
         assert!(enter(
             &session,
             &agent,
@@ -449,8 +446,35 @@ async fn aw_fresh_container_resumes_owned_uuid_using_recorded_settings() {
         moved.agent_flags = Some(vec!["--state-dir=/workspace/escape".into()]);
         assert!(engine.inspect_aw(&session, &agent, &moved).is_err());
         moved.agent_flags = None;
-        moved.env_passthrough = Some(vec!["AW_STATE_DIR".into()]);
-        assert!(engine.inspect_aw(&session, &agent, &moved).is_err());
+        for name in ["AW_STATE_DIR", "AW_DATA_DIR"] {
+            moved.env_passthrough = Some(vec![name.into()]);
+            let error = engine.inspect_aw(&session, &agent, &moved).err().unwrap();
+            assert_eq!(error.code(), "agent_mode_conflict");
+            assert!(error.to_string().contains(name), "{error}");
+        }
+        // The record is the guest's word: only this launch's own mounts and
+        // guest home say which manifest it may name.
+        let record = run
+            .profile_state
+            .as_ref()
+            .unwrap()
+            .run_dir
+            .join(format!(".local/state/aw/sessions/{ID}/session.json"));
+        let sound = fs::read_to_string(&record).unwrap();
+        for path in [
+            "/Users/someone/.ssh/aw.toml",
+            "/root/.aw/manifests/team.toml",
+        ] {
+            let forged = sound.replace("/home/awman/.aw/manifests/team.toml", path);
+            assert_ne!(forged, sound);
+            fs::write(&record, forged).unwrap();
+            let error = engine.inspect_aw(&session, &agent, &run).err().unwrap();
+            assert!(
+                error.to_string().contains("outside this launch's mounts"),
+                "{error}"
+            );
+        }
+        fs::write(&record, sound).unwrap();
         fs::remove_file(&manifest).unwrap();
         let missing = engine.inspect_aw(&session, &agent, &run).err().unwrap();
         assert!(matches!(
@@ -490,11 +514,15 @@ paths={state="/workspace/history"}"#,
             .contains("\"chosen\":false"));
         assert!(!opts.env_literal.iter().any(|v| v.key == "AW_MANIFEST"));
         let argv = opts.agent_argv().unwrap();
+        // aw refuses a resume without a selector (AW0152), so the recorded
+        // manifest is named explicitly, as for a new session.
         assert_eq!(&argv[..3], ["aw", "--resume", ID]);
+        let selector = ["-m", "/home/awman/.aw/manifests/team.toml"];
         if headless {
-            assert_eq!(&argv[3..], ["-p", "follow up"])
+            assert_eq!(&argv[3..5], selector);
+            assert_eq!(&argv[5..], ["-p", "follow up"])
         } else {
-            assert_eq!(argv.len(), 3)
+            assert_eq!(&argv[3..], selector)
         }
         drop(opts);
         p.leave(runtime.clone(), TurnStateAtExit::Complete)

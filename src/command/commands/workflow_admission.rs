@@ -937,7 +937,7 @@ fn policy_request<'r>(
         plan: flags.plan,
         yolo: ModeRequest {
             value: flags.yolo,
-            explicit: flags.yolo_authorized,
+            explicit: flags.yolo_explicit,
         },
         auto: ModeRequest {
             value: flags.auto,

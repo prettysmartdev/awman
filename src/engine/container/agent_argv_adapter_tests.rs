@@ -31,7 +31,6 @@ fn run(shape: Shape) -> AgentRunOptions {
         initial_prompt: shape.seed.then(|| SEED.to_string()),
         model: shape.model.map(str::to_string),
         yolo: shape.yolo.then_some(YoloMode::Enabled),
-        yolo_authorized: true,
         auto: shape.auto.then_some(AutoMode::Enabled),
         plan: shape.plan.then_some(PlanMode::Enabled),
         structured_output: shape.structured,
@@ -151,8 +150,8 @@ fn opencode_v1_argv_is_pinned() {
         ),
         s(&["opencode", "acp"])
     );
-    // OpenCode 1.x has no --yolo: an explicit one is refused, a default one
-    // launches without it (the launch notices warn).
+    // OpenCode 1.x has no --yolo: admission drops a default one with a
+    // warning, so one that reaches the launch is refused.
     let yolo = Shape {
         yolo: true,
         seed: true,
@@ -162,12 +161,6 @@ fn opencode_v1_argv_is_pinned() {
         refusal(a, yolo),
         EngineError::AgentModeUnsupported { mode: "yolo", .. }
     ));
-    let mut defaulted = run(yolo);
-    defaulted.yolo_authorized = false;
-    assert_eq!(
-        launch(a, &defaulted).unwrap().0,
-        s(&["opencode", "--prompt", SEED])
-    );
     // WI 0070: the built-in Plan agent on both routes.
     assert_eq!(
         argv(
@@ -637,7 +630,7 @@ fn cursor_refusals() {
             .contains("no verified equivalent of --auto"),
         "{auto}"
     );
-    // WI 0070: `--mode plan` on --print; --force stays explicit-yolo only.
+    // WI 0070: `--mode plan` on --print; --force stays yolo only.
     assert_eq!(
         argv(
             a,
@@ -679,7 +672,7 @@ fn cursor_refusals() {
 }
 
 #[test]
-fn cursor_force_appears_only_on_an_explicit_yolo() {
+fn cursor_force_appears_only_on_yolo() {
     let forced = |argv: &[String]| {
         argv.iter()
             .any(|a| a == "--force" || a == "-f" || a == "--yolo")
@@ -857,6 +850,21 @@ fn aw_refuses_inexpressible_modes_tools_and_owned_flags() {
             "{flag}"
         );
     }
+    // The user may choose how aw asks. Only --yolo allows everything.
+    let yolo = AgentRunOptions {
+        yolo: Some(YoloMode::Enabled),
+        ..Default::default()
+    };
+    for (flags, run, accepted) in [
+        (s(&["--approval", "ask"]), &request, true),
+        (s(&["--approval=allowlist"]), &request, true),
+        (s(&["--approval", "allow-all"]), &request, false),
+        (s(&["--approval"]), &request, false),
+        (s(&["--approval=ask"]), &yolo, false),
+    ] {
+        let result = def.reconcile_agent_flags_for_plan(run, flags.clone(), "agents.flags");
+        assert_eq!(result.is_ok(), accepted, "{flags:?}");
+    }
     let flags = s(&[
         "--manifest=/workspace/aw.toml",
         "--append-system=keep --stdio literal",
@@ -973,36 +981,7 @@ fn gemini_is_not_a_built_in_definition_and_antigravity_is_unchanged() {
         agy.credential_source,
         crate::engine::agent::CredentialSource::AntigravityKeychainFile
     );
-    assert!(agy.cli_version.is_none() && !agy.strict_modes);
-}
-
-#[test]
-fn legacy_lenient_agents_keep_lenient_modes() {
-    // Strict refusal is opt-in per definition; existing agents keep their
-    // silent-no-op behaviour for flagless modes.
-    for agent in [
-        "claude",
-        "codex",
-        "opencode",
-        "copilot",
-        "cline",
-        "antigravity",
-    ] {
-        assert!(!first_party(agent).unwrap().strict_modes, "{agent}");
-    }
-}
-
-#[test]
-fn automation_defaults_do_not_authorize_strict_agent_yolo() {
-    for agent in ["cursor", "opencode-v2", "aw"] {
-        let def = first_party(agent).unwrap();
-        let run = AgentRunOptions {
-            yolo: Some(YoloMode::Enabled),
-            non_interactive: true,
-            ..Default::default()
-        };
-        assert!(def.validate_run(&run).is_err(), "{agent}");
-    }
+    assert!(agy.cli_version.is_none());
 }
 
 #[test]

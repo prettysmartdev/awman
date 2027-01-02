@@ -766,7 +766,7 @@ impl ExecWorkflowCommand {
                 &preflight.definitions,
             )
             .await?;
-        self.check_aw_before_images(
+        self.finish_deferred_images(
             &preflight,
             &mut prerequisites,
             can_ask,
@@ -1841,8 +1841,8 @@ impl ExecWorkflowCommand {
         // steps it designs. SSH directories are left out: it only writes
         // `workflow.toml` and never needs push credentials.
         // The leader's modes by the policy step workflow admission already ran
-        // for it (`--dynamic` implies yolo; only an explicit one authorizes a
-        // strict agent, and an undeliverable default is not in effect).
+        // for it (`--dynamic` implies yolo, and an undeliverable default is
+        // not in effect).
         let outcome = admission.policy(definition, admitted)?;
         for note in &outcome.notices {
             shared.lock().unwrap().write_message(note.clone());
@@ -1863,7 +1863,6 @@ impl ExecWorkflowCommand {
             named_skills: collected.named_skills,
             env_passthrough: (!collected.env_passthrough.is_empty())
                 .then_some(collected.env_passthrough),
-            yolo_authorized: self.flags.yolo_authorized,
             model: model.map(|m| m.to_string()),
             allow_docker: self.flags.allow_docker,
             non_interactive: self.flags.non_interactive,
@@ -1925,26 +1924,20 @@ impl ExecWorkflowCommand {
 
         let mut run_opts = prepared.options.clone();
         run_opts.initial_prompt = Some(prompt.to_string());
-        if agent.as_str() == "aw" {
-            let engine = crate::command::commands::workspace_access::agent_engine_for(
+        let can_ask = !shared.with(|f| self.unattended(f));
+        crate::command::commands::aw_manifest_trust::check_with_access(
+            &crate::command::commands::workspace_access::agent_engine_for(
                 prepared.policy.workspace_access,
                 &self.engines.agent_engine,
-            );
-            let inspection = crate::command::commands::aw_manifest_trust::inspect(
-                &engine, session, agent, &run_opts,
-            )
-            .await?;
-            shared.with(|f| {
-                let can_ask = !self.unattended(f);
-                crate::command::commands::aw_manifest_trust::review_with_access(
-                    inspection,
-                    session,
-                    &mut run_opts,
-                    f,
-                    can_ask,
-                )
-            })?;
-        }
+            ),
+            session,
+            agent,
+            &mut run_opts,
+            &mut shared.clone(),
+            can_ask,
+        )
+        .await?;
+        let aw_manifest = run_opts.aw_manifest.clone();
         // The credentials step every launch shares (never a host refresh:
         // only a workflow step runs the pre-step guard).
         let credentials = crate::command::launch::credentials::resolve(
@@ -2228,6 +2221,12 @@ impl ExecWorkflowCommand {
         let mut g = shared.lock().unwrap();
         g.set_pty_active(false);
         g.replay_queued();
+        drop(g);
+        crate::command::commands::aw_manifest_trust::keep_forks(
+            aw_manifest.as_deref(),
+            None,
+            &mut shared.clone(),
+        );
         waited.map_err(|error| CommandError::Other(format!("leader wait task failed: {error}")))?;
         if matches!(outcome, Ok(LeaderDriveOutcome::Exited(code)) if code != 0) {
             if let (Some(credential), Some(tail), Some(spec)) = (

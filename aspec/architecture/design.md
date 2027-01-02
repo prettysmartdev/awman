@@ -828,7 +828,7 @@ Every agent launch is assembled from the same Layer 2 steps in
   its trust question, and it is the only place a launch's access is
   decided; the policy step reports its result.
 - **Policy** (`LaunchPolicy::resolve_agent_policy`): the native start mode,
-  effective yolo/auto, strict-mode authorization, modes the agent cannot
+  effective yolo/auto, modes the agent cannot
   deliver and transport, with the admitted mount access. It has no side
   effects and is the only place those are decided.
 - **Credentials** (`launch::credentials::resolve`, async): resolve the
@@ -1164,8 +1164,9 @@ mount genuinely differs:
   `AuditLauncher` (`launch::audit::CommandAuditLauncher`) through their
   options, as it hands them the image builder. It runs the policy step (the
   definition's `auto` mode as a default, so the agent can edit its
-  Dockerfile; never yolo), the credentials step (resolution only, off the
-  async executor) and the build step; the engine
+  Dockerfile; a definition without one launches with a warning; never yolo), the
+  credentials step (resolution only, off the async executor) and the build step;
+  the engine
   runs the built agent with `session::run`. The frontend binds the audit's
   I/O and session lifecycle with one required method,
   `AgentImageFrontend::audit_session`: terminal frontends return the same
@@ -1195,16 +1196,15 @@ mount genuinely differs:
 Every agent launch therefore runs the same policy, credentials and build
 steps, and no code outside `launch::build_agent` builds an agent container.
 
-Strict-mode agents (OpenCode 2, Cursor) need an explicit `--yolo`; an implied
-yolo (API/worker defaults, `--dynamic`, squad) never authorizes them. The
-policy step refuses such a launch at admission: for a workflow, before its
-worktree exists.
+An implied yolo (API/worker defaults, `--dynamic`, squad) has the effect of an
+explicit `--yolo` for every agent; no definition asks for more.
 
-A permission mode the agent has no flags for is never silently dropped: an
-explicit `--yolo`/`--auto` is refused at admission (and an explicit `--yolo`
-again in the engine, as defense in depth: every launch has a policy step). A defaulted one is
-not in effect: no flag is passed, ACP permissions are not auto-approved, and
-the user is warned.
+A permission mode the agent has no flags for, or that this launch cannot deliver
+(an interactive OpenCode 2.x session with a model; `AgentDefinition::mode_gap`),
+is never silently dropped: an explicit `--yolo`/`--auto` is refused at admission
+(and an explicit `--yolo` again in the engine, as defense in depth: every launch
+has a policy step). A defaulted one is not in effect: no flag is passed, ACP
+permissions are not auto-approved, and the user is warned.
 
 Workflow steps cannot run over ACP: the workflow engine owns each step's
 execution, which ACP's driver would need to own. Workflow admission decides
@@ -1623,15 +1623,16 @@ and never widens a grant.
 | Output | `Text`: answer on stdout, tool activity on stderr, no structured step activity. |
 | Model | `--model NAME` (`SpaceArg`). |
 | Yolo | `--approval allow-all`. |
-| Auto, plan | No equivalent: strict refusal (`agent_mode_unsupported`); the plan refusal names `--read-only-workspace`. |
+| Auto, plan | No equivalent. `--plan` and an explicit `--auto` are refused (`agent_mode_unsupported`; the plan refusal names `--read-only-workspace`); a defaulted auto is not applied, with the shared warning. |
 | Tool restrictions | No allowed/disallowed-tools flag. The existing fail-closed rule applies, including `agents.yolo.disallowedTools`. |
 | System prompt | Append-as-one-flag-value: one argv element `--append-system=TEXT`. |
 | Additional directories | `AdditionalDirsMode::Flag("--add-dir")`, repeatable. |
-| State | Private per-launch `.local/state/aw`, selected with `AW_STATE_DIR`; `AW_CACHE_DIR=/home/awman/.cache/aw` and `AW_DATA_DIR=/home/awman/.local/share/aw` are pinned. |
+| Manifest | One `-m <admitted guest path>` on every launch and resume. |
+| State | Private per-launch `.local/state/aw`, selected with `AW_STATE_DIR`, and `AW_DATA_DIR=<guest home>/.local/share/aw`, unless a launch without a profile names its own; `AW_CACHE_DIR=<guest home>/.cache/aw` is pinned. |
 | Skills | Delivered at `~/.agents/skills`; repository discovery `.agents/skills`, `skills`. |
 | Credentials | No credential file and no implicit `auth_env`; the `ApiKey`/`Env`/`Caller` route. |
 | Host ping | `["aw", "-p"]` through `HostAgentPinger` with the aw environment policy. |
-| Resume | `--resume ID` (`Separate`, `Options`, `no_auto_continue`), exact ID only. |
+| Resume | `--resume ID` (`Separate`, `Options`, `no_auto_continue`), always the full ID. |
 | Automation, history | `AutomationAdapterKind::Aw`, `HistoryIdentity::Aw`. |
 | `cli_version`, ACP | `None`, `false`. |
 
@@ -1683,10 +1684,10 @@ and the remedy; it is never treated as approved. For a **resume** the recorded
 manifest is used instead (see "aw profiles and resume").
 
 With no manifest for a new session, every launch route refuses before image
-preparation or agent creation (`aw_setup_missing`, exit 2), naming `aw init` on
-the owning host, both supported homes and that `~/.aw` wins. `ready` reports the
-same finding but keeps its preparation behaviour; `ready --prepare-only` runs
-none of these checks.
+preparation or agent creation (`aw_setup_missing`, exit 2), naming the places it
+looked and `aw init`, and that `~/.aw` wins when it hides a manifest in
+`~/.config/aw`. `ready` reports the same finding but keeps its preparation
+behaviour; `ready --prepare-only` runs none of these checks.
 
 Admission (`engine::agent::aw`) takes one bounded, no-follow snapshot of the
 manifest, its sibling lock (`<stem>.lock`, or its absence), local components,
@@ -1694,21 +1695,28 @@ local plugin trees and process-hook config files, and produces a sealed
 `AdmittedAwManifest`. Launch requires that value, so a later change of flags,
 environment or overlays cannot select another manifest. Layering:
 
-- Layer 0 (`data::aw_manifest`, `data::fs::aw_inputs`, `data::fs::agent_trust`):
-  selector grammar, manifest shape, inventory, digest, the aw approval-record
-  encoding, the bounded reader, the manifest trust store.
-- Layer 1 (`engine::agent::aw`): mapping, snapshot, admission, staging of the
-  record carrier, launch environment and mounts. It never prompts.
+- Layer 0 (`data::aw_manifest`, `data::fs::aw_inputs`, `data::fs::agent_trust`,
+  the kept-fork store): selector grammar, manifest shape, inventory, digest, review
+  text and its comparison, the bounded reader, the manifest trust store, and the
+  fork pairs with their names and lock.
+- Layer 1 (`engine::agent::aw`): mapping, snapshot, admission, the `-m` argument,
+  the read-only mounts of referenced process-config files and of the worktree's
+  kept forks, and keeping new forks when a launch ends. It never prompts.
 - Layer 2 (`command::commands::aw_manifest_trust`): the one review and approval
-  flow, called by chat, `exec prompt`, every workflow step and retry, `ready`, and
-  the daemon, worker and squad launch paths.
+  flow, one call that inspects and reviews, used by chat, `exec prompt`, every
+  workflow step and retry, `ready`, and the daemon, worker and squad launch paths.
+  The check before images are built is `exec workflow`'s
+  (`check_aw_before_images`); Squad calls the same one before it builds its images.
 
-Delivery uses awman-owned `AW_MANIFEST=<absolute guest path>` and never `-m`;
-user-supplied selectors are consumed by selection and not forwarded. Why, and the
-approval rules, are in `security.md` ("aw manifests").
+Delivery passes one `-m <absolute guest path>`; user-supplied selectors are
+consumed by selection and not forwarded, and awman writes no aw approval record.
+The approval rules and the store of kept forks are in `security.md` ("aw
+manifests"). A kept fork is a manifest selected with `-m` at the store's guest
+path; selection has no rule of its own for it.
 
 Secret references are recognised by shape, recursively in hook config: a table of
-exactly `env = "NAME"` and optionally `format`. Their **names** are compared with
+exactly `env = "NAME"` and optionally `format`. Plugin hook config is read the same
+way, and the names in `permissions.env` are added. Their **names** are compared with
 the environment that will actually reach the launch after overlay resolution. An
 undelivered name is a warning that distinguishes "no overlay names it" from
 "selected but unset on the host"; the launch continues, and aw's AW0114 remains
@@ -1734,8 +1742,10 @@ runs no component and never reads or logs a value.
   (`AW_STATE_DIR`); profiles use the same guest location. Cache
   (`.cache/aw`) and data (`.local/share/aw`) are pinned the same way
   (`home_env`), so a `.aw` mount cannot hide the image's warmed cache. An
-  `env()` overlay naming one of the three variables, a directory overlay over
-  the state, configuration or cache home, or `--cache-dir` is refused.
+  `env()` overlay naming `AW_CACHE_DIR`, a directory overlay over the state,
+  configuration or cache home, or `--cache-dir` is refused. `AW_STATE_DIR`,
+  `AW_DATA_DIR` and the matching flags are refused, in one place, only with a
+  settings profile.
 - **Guest home.** All of these paths are below the image's own HOME. Admission
   reads it from the image, or assumes the shipped template's when the image does
   not exist yet; it is read again once the image is prepared, and a difference
@@ -1756,9 +1766,13 @@ runs no component and never reads or logs a value.
   the run. Repository `aw.toml`/lock edits are workspace edits and need approval
   again at the next launch or unattended step. `--fork`/`AW_FORK=true` creates a
   named manifest in the private config only at the first accepted manifest write;
-  until then the session uses the original. A read-only repository needs a
-  complete, current sibling lock (pinned with `aw update`); a missing or
-  incomplete one is a warning before the launch, and aw's own error stands.
+  until then the session uses the original. awman keeps the new fork for the
+  worktree when the session ends, and it runs only when selected with `-m`
+  (`security.md`, "Kept aw forks"). In a read-only
+  repository aw cannot write a lock; a missing or incomplete one is the same
+  warning before the launch as elsewhere, and aw's own error stands.
+- **Links.** Inspection refuses links in the aw home, as the settings copier that
+  all agents share has no support for them.
 
 ### aw image
 
@@ -1801,18 +1815,20 @@ the variable).
   refusals follow from the definition and precede any automation record.
 - Guarded automation accepts root states only from `app=aw`, plus the nameless
   clear, so another program in the terminal cannot ready or complete a turn. A
-  completed turn is `completed_unverified`. aw writes no `idle` after `done`, so
-  a further guarded turn is refused `agent_not_ready` until aw reports `idle`.
+  completed turn is `completed_unverified`. aw writes no `idle` after `done`; the
+  adapter declares `done` as ready, so a further guarded turn is admitted.
 - Capability declarations separate plain exact-ID text resume (`-p --resume ID`)
   from structured headless turns, so aw's resume is truthful without claiming a
   structured or native event channel. Other adapters' declarations are unchanged.
 
 ### aw profiles and resume
 
-`--agent-session ID --settings-profile NAME` resumes an exact, profile-owned
-session with `--resume ID` and no task replay. The retained profile holds
-conversation history only; manifests and plugins are delivered fresh from the
-host on every run through the ordinary host-settings selection
+`--agent-session ID --settings-profile NAME` resumes one profile-owned session
+with `--resume ID` and no task replay. For a provider whose profile holds history
+only (aw), a unique prefix of eight or more characters is resolved to the full ID
+in the profile lookup. The retained profile holds conversation history only, and
+hook state is dropped with a message; manifests and plugins are delivered fresh
+from the host on every run through the ordinary host-settings selection
 (`profile_settings_overlays` is definition-selected for this), inside the same
 budgets, exclusions, ownership checks, cleanup and queued-job admission. The
 recorded manifest is resolved through the current launch's mapping and admitted

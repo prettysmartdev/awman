@@ -37,6 +37,25 @@ pub struct SessionLaunchFlags {
     pub cancel: CancellationToken,
 }
 
+impl SessionWorktreeTarget {
+    pub(crate) fn from_context(ctx: &BuildContext) -> Option<Self> {
+        let value = |flag| ctx.flags.string(flag);
+        value("branch")
+            .map(Self::Branch)
+            .or_else(|| value("pr").map(Self::PullRequest))
+            .or_else(|| value("worktree").map(Self::Existing))
+    }
+
+    /// The flag this target was given with.
+    pub(crate) fn flag(&self) -> &'static str {
+        match self {
+            Self::Branch(_) => "branch",
+            Self::PullRequest(_) => "pr",
+            Self::Existing(_) => "worktree",
+        }
+    }
+}
+
 impl SessionLaunchFlags {
     /// Read the shared flags from the catalogue-resolved input. A named
     /// project's job is only ever run from the queue, never directly.
@@ -59,20 +78,7 @@ impl SessionLaunchFlags {
                 ctx.flags.strs("agent-flag"),
                 &ctx.path(),
             )?,
-            session_worktree: ctx
-                .flags
-                .string("branch")
-                .map(SessionWorktreeTarget::Branch)
-                .or_else(|| {
-                    ctx.flags
-                        .string("pr")
-                        .map(SessionWorktreeTarget::PullRequest)
-                })
-                .or_else(|| {
-                    ctx.flags
-                        .string("worktree")
-                        .map(SessionWorktreeTarget::Existing)
-                }),
+            session_worktree: SessionWorktreeTarget::from_context(ctx),
             automation: ctx
                 .flags
                 .r#enum(crate::data::automation::AUTOMATION_FLAG)

@@ -206,8 +206,27 @@ pub(super) const READY: CommandSpec = CommandSpec {
             optional: true,
         },
         FlagSpec {
-            help: "Only 'docker()' is accepted. It grants the audit agent host Docker access in Default.",
+            help: "'docker()' grants the audit agent host Docker access in Default. With \
+                   --agent aw, any overlay of a launch: the manifest check uses it. Repeatable.",
             ..AGENT_RUN_FLAGS_NO_WORKTREE[6]
+        },
+        FlagSpec {
+            help: "With --agent aw: the launch's extra agent arguments, for the manifest check. \
+                   Repeatable (pass as --agent-flag=--verbose).",
+            ..AGENT_RUN_FLAGS_NO_WORKTREE[7]
+        },
+        FlagSpec {
+            help: "With --agent aw: check the manifest in the worktree for this branch.",
+            ..SESSION_WORKTREE_FLAGS[0]
+        },
+        FlagSpec {
+            help: "With --agent aw: check the manifest in the worktree for this GitHub pull \
+                   request.",
+            ..SESSION_WORKTREE_FLAGS[1]
+        },
+        FlagSpec {
+            help: "With --agent aw: check the manifest in this existing worktree.",
+            ..SESSION_WORKTREE_FLAGS[2]
         },
         PROJECT_SELECTOR_FLAG_SPEC[0],
     ],

@@ -330,6 +330,7 @@ async fn run(
             json: matches!(mode, Mode::Json),
             agent: selected.map(str::to_string),
             prepare_only: false,
+            ..Default::default()
         },
         engines,
         session,

@@ -1,66 +1,13 @@
-//! A session is history only after both its record and its state keys qualify.
+//! A session is its record, its conversation and its blobs. Hook state is
+//! dropped: awman cannot tell what a component keeps there.
 use super::{canonical_uuid, EngineError, NativeSessionId, Selection, TrustedBase};
-use crate::data::fs::{aw_inputs, safe_tree::TreeTrust};
+use crate::data::fs::{agent_profiles::SessionReport, aw_inputs, safe_tree::TreeTrust};
 use crate::engine::auth::redaction::RedactionSet;
 use serde::{Deserialize, Serialize};
 
-/// Consume even extension fields through a duplicate-key check. Serde's
-/// derived struct reader already rejects duplicate known fields but skips
-/// unknown ones. Extensions are thrown away when writing the approved shape.
-struct Unique;
-impl<'de> Deserialize<'de> for Unique {
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        struct Check;
-        impl<'de> serde::de::Visitor<'de> for Check {
-            type Value = Unique;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("JSON without duplicate keys")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Unique, A::Error> {
-                let mut keys = std::collections::BTreeSet::new();
-                while let Some(k) = map.next_key::<String>()? {
-                    if !keys.insert(k) {
-                        return Err(serde::de::Error::custom("duplicate key"));
-                    }
-                    map.next_value::<Unique>()?;
-                }
-                Ok(Unique)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Unique, A::Error> {
-                while seq.next_element::<Unique>()?.is_some() {}
-                Ok(Unique)
-            }
-            fn visit_str<E>(self, _: &str) -> Result<Unique, E> {
-                Ok(Unique)
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Unique, E> {
-                Ok(Unique)
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Unique, E> {
-                Ok(Unique)
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Unique, E> {
-                Ok(Unique)
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Unique, E> {
-                Ok(Unique)
-            }
-            fn visit_unit<E>(self) -> Result<Unique, E> {
-                Ok(Unique)
-            }
-        }
-        de.deserialize_any(Check)
-    }
-}
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     path::{Path, PathBuf},
 };
 
@@ -68,7 +15,7 @@ const SESSIONS: &str = ".local/state/aw/sessions";
 const LIMIT: u64 = 16 * 1024;
 /// Most bytes one conversation or blob may hold.
 const PAYLOAD_LIMIT: u64 = 512 * 1024 * 1024;
-/// Most hook-state and blob entries inspected in one session.
+/// Most hook and blob entries inspected in one session.
 #[cfg(unix)]
 const ENTRY_LIMIT: usize = 16 * 1024;
 /// A manifest's `env()` values all join the run's redaction set, and many are
@@ -169,7 +116,6 @@ fn record(id: &str, b: &[u8]) -> Result<Record, EngineError> {
     if b.len() > LIMIT as usize || !canonical_uuid(id) {
         return Err(invalid("size or id"));
     }
-    serde_json::from_slice::<Unique>(b).map_err(|_| invalid("schema"))?;
     let mut r: Record = serde_json::from_slice(b).map_err(|_| invalid("schema"))?;
     if r.version != 1 || r.id != id {
         return Err(invalid("version or id"));
@@ -186,16 +132,9 @@ fn record(id: &str, b: &[u8]) -> Result<Record, EngineError> {
         return Err(invalid("cwd"));
     }
     let m = &mut r.manifest;
-    if !guest(&m.path)
-        || !m.path.ends_with(".toml")
-        || ![
-            crate::data::workspace::WORKSPACE_GUEST_PATH,
-            "/home/awman/.aw",
-            "/home/awman/.config/aw",
-        ]
-        .iter()
-        .any(|root| Path::new(&m.path).starts_with(root))
-    {
+    // Admission holds this path against the mounts and guest home of the
+    // launch that resumes the session.
+    if !guest(&m.path) || !m.path.ends_with(".toml") {
         return Err(invalid("manifest.path"));
     }
     if m.name.is_empty()
@@ -230,17 +169,11 @@ pub(crate) fn resume_selection(
     run: &Path,
     id: &NativeSessionId,
 ) -> Result<(PathBuf, PathBuf), EngineError> {
-    if !canonical_uuid(id.as_str()) {
-        return Err(invalid("id (use an exact lowercase UUID)"));
-    }
     let path = Path::new(SESSIONS).join(id.as_str()).join("session.json");
     let bytes = aw_inputs::file(run, &path, &TreeTrust::HostOwned, LIMIT)
         .map_err(|_| invalid("record"))?
         .ok_or_else(|| invalid("record"))?;
     let record = record(id.as_str(), &bytes)?;
-    if record.manifest.chosen {
-        return Err(invalid("unverified manifest choice"));
-    }
     Ok((record.manifest.path.into(), record.cwd.into()))
 }
 
@@ -356,66 +289,44 @@ fn check_payloads(tree: &Path, redaction: Option<&RedactionSet>) -> Result<(), E
     Ok(())
 }
 
-#[cfg(unix)]
-fn qualified(hooks: &BTreeMap<String, String>, hook: &str, key: &str) -> bool {
-    let name = hook.replace("%3A", ":");
-    if name.replace(':', "%3A") != hook {
-        return false;
-    }
-    matches!(
-        (hooks.get(&name).map(String::as_str), key),
-        (Some("gate-ask"), "always-by-origin")
-            | (Some("skills"), "active" | "allowed" | "pending")
-            | (Some("context-system"), "warned")
-    )
-}
-
 fn header(line: &[u8]) -> bool {
     line.len() <= 128
-        && serde_json::from_slice::<Unique>(line).is_ok()
         && serde_json::from_slice::<serde_json::Value>(line).ok()
             == Some(serde_json::json!({"version":1}))
 }
 
-/// The sessions a stopped run may keep, and why the others may not be. Every
-/// session is judged alone, so a bad one never costs the good ones.
+/// The sessions a stopped run may keep, and what it loses. Every session
+/// is judged alone, so a bad one never costs the good ones.
 #[derive(Default)]
 struct Verdict {
     kept: BTreeSet<String>,
-    refused: BTreeMap<String, String>,
+    report: SessionReport,
 }
 
 #[cfg(unix)]
-fn judge(
-    run: &Path,
-    redaction: Option<&RedactionSet>,
-    hooks: &BTreeMap<String, String>,
-) -> Result<Verdict, EngineError> {
+fn judge(run: &Path, redaction: Option<&RedactionSet>) -> Result<Verdict, EngineError> {
     let mut verdict = Verdict::default();
     for id in discover(run)? {
         let id = id.as_str();
-        match inspect::session(run, id, redaction, hooks) {
-            Ok(()) => {
+        match inspect::session(run, id, redaction) {
+            Ok(hooks) => {
                 verdict.kept.insert(id.to_owned());
+                verdict.report.hooks.extend(hooks);
             }
             Err(reason) => {
-                verdict.refused.insert(id.to_owned(), reason);
+                verdict.report.refused.insert(id.to_owned(), reason);
             }
         }
     }
     Ok(verdict)
 }
 #[cfg(not(unix))]
-fn judge(
-    _: &Path,
-    _: Option<&RedactionSet>,
-    _: &BTreeMap<String, String>,
-) -> Result<Verdict, EngineError> {
+fn judge(_: &Path, _: Option<&RedactionSet>) -> Result<Verdict, EngineError> {
     Err(invalid("platform"))
 }
 
 /// Descriptor-relative checks of one session in a stopped, guest-written run.
-/// Refusals name a field, or a hook and key; never a value.
+/// Refusals name a field, never a value.
 #[cfg(unix)]
 mod inspect {
     use super::*;
@@ -476,17 +387,17 @@ mod inspect {
         Ok(Some((child, names)))
     }
 
+    /// The hooks whose state the kept session loses, or why it is refused.
     pub(super) fn session(
         run: &Path,
         id: &str,
         redaction: Option<&RedactionSet>,
-        hooks: &BTreeMap<String, String>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         let dir = context_root(&run.join(SESSIONS).join(id), false)
             .map_err(|_| unsafe_part("directory"))?;
         metadata(run, &dir, id, redaction)?;
         payloads(&dir)?;
-        hook_state(&dir, redaction, hooks)
+        Ok(hook_names(&dir, redaction))
     }
 
     fn metadata(
@@ -546,50 +457,19 @@ mod inspect {
         Ok(())
     }
 
-    fn hook_state(
-        dir: &OwnedFd,
-        redaction: Option<&RedactionSet>,
-        qualified_hooks: &BTreeMap<String, String>,
-    ) -> Result<(), String> {
-        // A name, unlike a value, can explain the refusal. Cap, redact and
-        // escape even these untrusted segments.
-        let display = |name: &OsStr| {
-            let name = name.to_string_lossy();
-            let clean = redaction.map_or_else(|| name.to_string(), |r| r.redact(&name));
-            clean.escape_debug().take(96).collect::<String>()
+    /// The guest wrote these names: cap, redact and escape them. What cannot
+    /// be listed is still named, because its state is dropped all the same.
+    fn hook_names(dir: &OwnedFd, redaction: Option<&RedactionSet>) -> Vec<String> {
+        let names = match children(dir, "hooks".as_ref(), &mut ENTRY_LIMIT.min(256)) {
+            Ok(found) => found.map(|(_, names)| names).unwrap_or_default(),
+            Err(_) => vec!["(unreadable)".into()],
         };
-        let refuse = |what: String| {
-            format!(
-                "aw_hook_state_unqualified '{what}'. Start a new session with supported \
-                 first-party hooks"
-            )
+        let display = |name: std::ffi::OsString| {
+            let name = name.to_string_lossy().replace("%3A", ":");
+            let clean = redaction.map_or_else(|| name.clone(), |r| r.redact(&name));
+            clean.escape_debug().take(96).collect()
         };
-        let layout = |_| refuse("hooks".into());
-        let mut budget = ENTRY_LIMIT;
-        let Some((root, names)) = children(dir, "hooks".as_ref(), &mut budget).map_err(layout)?
-        else {
-            return Ok(());
-        };
-        for hook in names {
-            let Some((state, keys)) =
-                children(&root, &hook, &mut budget).map_err(|_| refuse(display(&hook)))?
-            else {
-                return Err(refuse(display(&hook)));
-            };
-            for key in keys {
-                let known = hook
-                    .to_str()
-                    .zip(key.to_str())
-                    .is_some_and(|(hook, key)| qualified(qualified_hooks, hook, key));
-                if !known
-                    || !stat(&state, &key)
-                        .is_ok_and(|found| found.is_some_and(|found| plain_file(&found)))
-                {
-                    return Err(refuse(format!("{}/{}", display(&hook), display(&key))));
-                }
-            }
-        }
-        Ok(())
+        names.into_iter().map(display).collect()
     }
 }
 
@@ -598,8 +478,7 @@ mod inspect {
 pub(super) fn purge(
     run: &Path,
     redaction: Option<&RedactionSet>,
-    hooks: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>, EngineError> {
+) -> Result<SessionReport, EngineError> {
     use crate::data::fs::agent_profiles::remove_tree;
     // The guest wrote these names. Never list or delete through a link.
     fn prune(dir: &Path, keep: &dyn Fn(&str) -> bool) -> Result<(), EngineError> {
@@ -617,7 +496,7 @@ pub(super) fn purge(
         }
         Ok(())
     }
-    let verdict = judge(run, redaction, hooks)?;
+    let verdict = judge(run, redaction)?;
     let mut dir = run.to_path_buf();
     for part in Path::new(SESSIONS).iter() {
         prune(&dir, &|name| part == name)?;
@@ -625,7 +504,7 @@ pub(super) fn purge(
     }
     // Without its record a session cannot be kept, so an interrupted removal
     // never leaves one that has only lost the state it was refused for.
-    for id in verdict.refused.keys() {
+    for id in verdict.report.refused.keys() {
         remove_tree(&dir.join(id).join("session.json"))?;
     }
     prune(&dir, &|id| verdict.kept.contains(id))?;
@@ -634,16 +513,15 @@ pub(super) fn purge(
             matches!(name, "session.json" | "conversation.jsonl" | "blobs")
         })?;
     }
-    Ok(verdict.refused)
+    Ok(verdict.report)
 }
 
 pub(super) fn export(
     run: &Path,
     tree: &Path,
     redaction: Option<&RedactionSet>,
-    hooks: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>, EngineError> {
-    let verdict = judge(run, redaction, hooks)?;
+) -> Result<SessionReport, EngineError> {
+    let verdict = judge(run, redaction)?;
     let record_set = redaction.map(|r| r.at_least(RECORD_SECRET_MIN));
     super::super::session_seed::copy_run_tree(
         run,
@@ -684,5 +562,5 @@ pub(super) fn export(
     }) {
         return Err(invalid("generation"));
     }
-    Ok(verdict.refused)
+    Ok(verdict.report)
 }

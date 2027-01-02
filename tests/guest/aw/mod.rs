@@ -87,3 +87,13 @@ fn builtin_reviewed_workspace() {
         w.reviewed_workspace_journey()
     });
 }
+
+#[test]
+fn builtin_kept_fork() {
+    journey("aw::builtin_kept_fork", |w| w.fork_journey());
+}
+
+#[test]
+fn builtin_widening_change() {
+    journey("aw::builtin_widening_change", |w| w.widening_journey());
+}

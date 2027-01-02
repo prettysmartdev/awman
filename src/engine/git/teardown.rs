@@ -113,6 +113,9 @@ impl GitEngine {
             Err(e) => return Err(EngineError::io(path, e)),
         };
         let was_registered = self.registers_worktree(repo, path)?;
+        // Named while the path can still be resolved.
+        let kept_forks = crate::data::fs::data_paths::data_home(self.env())
+            .map(|home| crate::data::fs::aw_forks::dir(&home, path));
 
         let text = path
             .to_str()
@@ -168,6 +171,12 @@ impl GitEngine {
                 TeardownStore::from_env(self.env()).and_then(|s| s.remove(&trusted(path)))
             {
                 tracing::debug!(%error, "could not forget a worktree teardown record");
+            }
+            // Forks kept for a worktree are of no use once it is gone.
+            if let Err(error) =
+                kept_forks.and_then(|store| crate::data::fs::aw_forks::remove(&store))
+            {
+                tracing::debug!(%error, "could not remove a removed worktree's kept aw forks");
             }
         }
         Ok(outcome)

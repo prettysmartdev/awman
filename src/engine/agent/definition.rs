@@ -142,20 +142,21 @@ pub struct InteractiveModelFallback {
     pub allows_mode_flags: bool,
 }
 
-/// Why a requested permission mode is refused for an agent whose
-/// `strict_modes` is set and which declares no flags for it. The text is shown
-/// verbatim as [`EngineError::AgentModeUnsupported`].
+/// Why a requested mode is refused for an agent which declares no delivery
+/// for it. The text is shown verbatim as
+/// [`EngineError::AgentModeUnsupported`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModeRefusal {
     pub mode: PermissionMode,
     pub reason: String,
 }
 
-/// One of awman's permission-mode flags (`--yolo`, `--auto`).
+/// One of awman's mode flags (`--yolo`, `--auto`, `--plan`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionMode {
     Yolo,
     Auto,
+    Plan,
 }
 
 impl PermissionMode {
@@ -163,6 +164,7 @@ impl PermissionMode {
         match self {
             Self::Yolo => "yolo",
             Self::Auto => "auto",
+            Self::Plan => "plan",
         }
     }
 }
@@ -346,8 +348,6 @@ pub struct LaunchCapabilities {
     pub plan: bool,
     pub yolo: bool,
     pub auto: bool,
-    /// The caller supplied `--yolo` itself (a default never authorizes).
-    pub yolo_authorized: bool,
     pub allow_docker: bool,
     pub workspace_access: crate::data::workspace::WorkspaceAccess,
 }
@@ -365,7 +365,6 @@ impl LaunchCapabilities {
             plan: matches!(run.plan, Some(PlanMode::Enabled)),
             yolo: matches!(run.yolo, Some(YoloMode::Enabled)),
             auto: matches!(run.auto, Some(AutoMode::Enabled)),
-            yolo_authorized: run.yolo_authorized,
             allow_docker: run.allow_docker,
             workspace_access: crate::data::workspace::WorkspaceAccess::ReadWrite,
         }
@@ -452,11 +451,11 @@ pub struct AgentDefinition {
     /// (copilot `-p`), so mode flags never land between the flag and its
     /// value.
     pub headless_prompt_flag: Option<String>,
-    /// Yolo flags (e.g. `--dangerously-skip-permissions`). Empty means yolo
-    /// silently equates to no permission flags, unless `strict_modes` is set.
+    /// Yolo flags (e.g. `--dangerously-skip-permissions`). Empty means the
+    /// agent has no equivalent ([`Self::mode_gap`]).
     pub yolo_flags: Vec<String>,
-    /// Auto flags (e.g. `--permission-mode auto`). Empty is a silent no-op,
-    /// unless `strict_modes` is set.
+    /// Auto flags (e.g. `--permission-mode auto`). Empty means the agent has
+    /// no equivalent ([`Self::mode_gap`]).
     pub auto_flags: Vec<String>,
     /// Disallowed-tools flag name (e.g. `--disallowedTools`).
     pub disallowed_tools_flag: Option<String>,
@@ -541,12 +540,12 @@ pub struct AgentDefinition {
     /// Warning surfaced once per launch for an agent its vendor has
     /// deprecated. `None` for every supported agent.
     pub deprecation_note: Option<String>,
-    /// A requested `--yolo` or `--auto` with no flags is
-    /// [`EngineError::AgentModeUnsupported`] rather than a silent no-op.
-    pub strict_modes: bool,
     /// Selectors owned exclusively by the shared launch builder.
     pub reserved_flags: &'static [&'static str],
-    /// Agent-specific refusal text for a strict mode it has no flags for.
+    /// Values of a reserved flag that the user may still choose, as long as
+    /// no `--yolo` makes awman choose one.
+    pub reserved_flag_choices: &'static [(&'static str, &'static [&'static str])],
+    /// Agent-specific refusal text for a mode it has no flags for.
     /// A mode without an entry gets a generic sentence.
     pub mode_refusals: Vec<ModeRefusal>,
     /// Appended right after the headless form on every headless, non-ACP
@@ -708,7 +707,7 @@ impl AgentDefinition {
     /// nothing but its arguments.
     pub fn validate_capabilities(&self, req: &LaunchCapabilities) -> Result<(), EngineError> {
         if req.plan && self.native_plan.is_none() {
-            return Err(self.unsupported_plan());
+            return Err(self.mode_refusal(PermissionMode::Plan));
         }
         // Every launch path funnels through admission and an option builder,
         // so this guard keeps an agent that does not speak ACP out of a
@@ -723,45 +722,20 @@ impl AgentDefinition {
                 "plan and yolo modes are mutually exclusive".into(),
             ));
         }
-        let (yolo, auto, plan) = (req.yolo, req.auto, req.plan);
-        if self.strict_modes && yolo && !req.yolo_authorized {
-            return Err(EngineError::Config(format!("agent '{}' requires explicit --yolo authorization; unattended defaults do not authorize this mode", self.name)));
-        }
-        // A strict agent refuses a mode it has no flags for instead of
-        // launching with weaker (or stronger) permissions than requested.
-        // When both yolo and auto are requested yolo wins, as documented, so
-        // auto is only checked on its own.
-        // An explicit --yolo is never silently dropped, on any launch path.
-        if yolo && req.yolo_authorized && self.yolo_flags.is_empty() {
-            return Err(self.mode_refusal(PermissionMode::Yolo));
-        }
-        if self.strict_modes {
-            if yolo && self.yolo_flags.is_empty() {
-                return Err(self.mode_refusal(PermissionMode::Yolo));
-            }
-            if !yolo && auto && self.auto_flags.is_empty() {
-                return Err(self.mode_refusal(PermissionMode::Auto));
-            }
-        }
-        // An interactive launch with `--model` takes the model fallback
-        // subcommand, which may have no mode flags (interactive OpenCode v2
-        // with an explicit --yolo).
-        if !req.non_interactive && req.launch_mode != LaunchMode::Acp {
-            if let (true, Some(fallback)) = (req.model_requested, &self.interactive_model_fallback)
-            {
-                let mode = if yolo {
-                    Some("yolo")
-                } else if auto {
-                    Some("auto")
-                } else if plan {
-                    Some("plan")
-                } else {
-                    None
-                };
-                if let (Some(mode), false) = (mode, fallback.allows_mode_flags) {
-                    return Err(self.model_fallback_refusal(mode, fallback));
-                }
-            }
+        // Admission already dropped a defaulted mode this launch cannot
+        // deliver, so one that gets here was asked for and is refused, never
+        // silently dropped. Yolo wins over auto, as documented.
+        let interactive = !req.non_interactive && req.launch_mode != LaunchMode::Acp;
+        let mode = match (req.yolo, req.auto, req.plan) {
+            (true, _, _) => Some(PermissionMode::Yolo),
+            (_, true, _) => Some(PermissionMode::Auto),
+            (_, _, true) => Some(PermissionMode::Plan),
+            _ => None,
+        };
+        if let Some(refusal) =
+            mode.and_then(|mode| self.mode_gap(mode, interactive, req.model_requested))
+        {
+            return Err(refusal);
         }
         // Each route proves its own delivery; a requested plan that this
         // route cannot deliver is refused here, before anything is prepared.
@@ -774,10 +748,10 @@ impl AgentDefinition {
     /// anchor.
     fn model_fallback_refusal(
         &self,
-        mode: &'static str,
+        mode: PermissionMode,
         fallback: &InteractiveModelFallback,
     ) -> EngineError {
-        let lacks = if mode == "plan" {
+        let lacks = if mode == PermissionMode::Plan {
             "has no plan option"
         } else {
             "has no auto-approve option"
@@ -789,7 +763,7 @@ impl AgentDefinition {
             .unwrap_or(self.name.as_str());
         EngineError::AgentModeUnsupported {
             agent: self.name.clone(),
-            mode,
+            mode: mode.as_str(),
             reason: format!(
                 "agent '{}' cannot combine --model with --{mode} in an interactive \
                  session: the interface that accepts a model ({binary} {}) {lacks}. \
@@ -824,20 +798,6 @@ impl AgentDefinition {
             .unwrap_or_default()
     }
 
-    /// Report the same refusal at admission and delivery.
-    pub(crate) fn unsupported_plan(&self) -> EngineError {
-        if self.strict_modes {
-            return EngineError::AgentModeUnsupported {
-                agent: self.name.clone(),
-                mode: "plan",
-                reason: format!("agent '{}' has no --plan mode. Use --read-only-workspace to protect the workspace", self.name),
-            };
-        }
-        EngineError::PlanModeUnsupported {
-            agent: self.name.clone(),
-        }
-    }
-
     /// What this run must do to start in the native plan mode, or why its
     /// route cannot. `Ok(None)` when `--plan` is not requested. Pure.
     pub fn native_plan_delivery(
@@ -848,7 +808,7 @@ impl AgentDefinition {
             return Ok(None);
         }
         let Some(spec) = &self.native_plan else {
-            return Err(self.unsupported_plan());
+            return Err(self.mode_refusal(PermissionMode::Plan));
         };
         let route = self.plan_route(run);
         let refuse = |reason: &str| EngineError::NativePlanRouteUnsupported {
@@ -893,7 +853,7 @@ impl AgentDefinition {
                     .as_ref()
                     .expect("model fallback route has a fallback");
                 if !fallback.allows_mode_flags {
-                    return Err(self.model_fallback_refusal("plan", fallback));
+                    return Err(self.model_fallback_refusal(PermissionMode::Plan, fallback));
                 }
                 stdio(false)?
             }
@@ -921,8 +881,24 @@ impl AgentDefinition {
             origin,
             reason: reason.to_string(),
         };
-        for token in &agent_flags {
-            let selector = token.split('=').next().unwrap_or(token);
+        for (i, token) in agent_flags.iter().enumerate() {
+            let (selector, value) = match token.split_once('=') {
+                Some((selector, value)) => (selector, Some(value)),
+                None => (token.as_str(), agent_flags.get(i + 1).map(String::as_str)),
+            };
+            let choice = self.reserved_flag_choices.iter().find(|c| c.0 == selector);
+            if let Some((flag, values)) = choice {
+                if run.yolo.is_none() && value.is_some_and(|value| values.contains(&value)) {
+                    continue;
+                }
+                return Err(conflict(
+                    (*flag).into(),
+                    &format!(
+                        "choose {} here, and not together with --yolo. Only --yolo allows everything",
+                        values.join(" or ")
+                    ),
+                ));
+            }
             if let Some(flag) = self.reserved_flags.iter().find(|&&flag| {
                 selector == flag || (flag.len() == 2 && flag != "--" && selector.starts_with(flag))
             }) {
@@ -1030,29 +1006,45 @@ impl AgentDefinition {
         Ok(kept)
     }
 
-    /// For a non-strict agent with no flags for `mode`, why it cannot be
-    /// delivered; `None` when it can, or when the agent is strict (strict
-    /// agents refuse in [`Self::validate_run`] instead).
-    pub fn mode_gap(&self, mode: PermissionMode) -> Option<String> {
-        let flags = match mode {
-            PermissionMode::Yolo => &self.yolo_flags,
-            PermissionMode::Auto => &self.auto_flags,
+    /// Why this launch cannot deliver `mode`: the agent has no flags for it,
+    /// or an interactive launch with a model takes an interface that accepts
+    /// none. `None` when it can.
+    pub fn mode_gap(
+        &self,
+        mode: PermissionMode,
+        interactive: bool,
+        model_requested: bool,
+    ) -> Option<EngineError> {
+        let missing = match mode {
+            PermissionMode::Yolo => self.yolo_flags.is_empty(),
+            PermissionMode::Auto => self.auto_flags.is_empty(),
+            PermissionMode::Plan => self.native_plan.is_none(),
         };
-        (!self.strict_modes && flags.is_empty()).then(|| self.mode_refusal(mode).to_string())
+        if missing {
+            return Some(self.mode_refusal(mode));
+        }
+        self.interactive_model_fallback
+            .as_ref()
+            .filter(|f| interactive && model_requested && !f.allows_mode_flags)
+            .map(|fallback| self.model_fallback_refusal(mode, fallback))
     }
 
-    fn mode_refusal(&self, mode: PermissionMode) -> EngineError {
-        let reason = self
-            .mode_refusals
-            .iter()
-            .find(|r| r.mode == mode)
-            .map(|r| r.reason.clone())
-            .unwrap_or_else(|| {
-                format!(
-                    "agent '{}' has no equivalent of --{mode}; launch without it",
-                    self.name
-                )
-            });
+    /// The refusal of a mode the agent has no delivery for, the same at
+    /// admission and at launch.
+    pub(crate) fn mode_refusal(&self, mode: PermissionMode) -> EngineError {
+        let specific = self.mode_refusals.iter().find(|r| r.mode == mode);
+        let reason = match (specific, mode) {
+            (Some(refusal), _) => refusal.reason.clone(),
+            (None, PermissionMode::Plan) => {
+                return EngineError::PlanModeUnsupported {
+                    agent: self.name.clone(),
+                }
+            }
+            (None, _) => format!(
+                "agent '{}' has no equivalent of --{mode}; launch without it",
+                self.name
+            ),
+        };
         EngineError::AgentModeUnsupported {
             agent: self.name.clone(),
             mode: mode.as_str(),
@@ -1447,33 +1439,32 @@ mod native_plan_tests {
     }
 
     #[test]
-    fn a_mode_without_flags_is_a_gap_only_for_non_strict_agents() {
-        assert!(def("copilot")
-            .mode_gap(PermissionMode::Auto)
-            .unwrap()
-            .contains("--yolo to approve"));
-        assert!(def("opencode")
-            .mode_gap(PermissionMode::Yolo)
-            .unwrap()
-            .contains("Use --auto"));
-        assert!(def("copilot").mode_gap(PermissionMode::Yolo).is_none());
-        assert!(def("opencode").mode_gap(PermissionMode::Auto).is_none());
-        // Strict agents refuse in validate_run instead.
-        assert!(def("cursor").mode_gap(PermissionMode::Auto).is_none());
-    }
-
-    #[test]
-    fn an_explicit_yolo_without_flags_is_refused_and_a_default_one_is_not() {
-        let mut run = AgentRunOptions {
-            yolo: Some(YoloMode::Enabled),
-            ..Default::default()
-        };
-        def("opencode").validate_run(&run).unwrap();
-        run.yolo_authorized = true;
-        assert!(matches!(
-            def("opencode").validate_run(&run),
-            Err(EngineError::AgentModeUnsupported { mode: "yolo", .. })
-        ));
+    fn a_mode_without_flags_is_a_gap_and_is_refused_at_the_runtime_boundary() {
+        for (agent, mode, hint) in [
+            ("copilot", PermissionMode::Auto, "--yolo to approve"),
+            ("cursor", PermissionMode::Auto, "use --yolo"),
+            ("aw", PermissionMode::Auto, "no equivalent of --auto"),
+            ("opencode-v2", PermissionMode::Auto, "Use --yolo"),
+            ("opencode", PermissionMode::Yolo, "Use --auto"),
+        ] {
+            let d = def(agent);
+            let gap = d.mode_gap(mode, false, false).unwrap().to_string();
+            assert!(gap.contains(hint), "{agent}: {gap}");
+            // The other mode is deliverable (aw, cursor and opencode-v2
+            // authorize yolo like every other agent).
+            let other = match mode {
+                PermissionMode::Yolo => PermissionMode::Auto,
+                _ => PermissionMode::Yolo,
+            };
+            assert!(d.mode_gap(other, false, false).is_none(), "{agent}");
+            let run = |mode| AgentRunOptions {
+                yolo: (mode == PermissionMode::Yolo).then_some(YoloMode::Enabled),
+                auto: (mode == PermissionMode::Auto).then_some(AutoMode::Enabled),
+                ..Default::default()
+            };
+            assert_eq!(d.validate_run(&run(mode)).unwrap_err().to_string(), gap);
+            d.validate_run(&run(other)).unwrap();
+        }
     }
 
     #[test]
@@ -1499,7 +1490,6 @@ mod native_plan_tests {
         // plan + yolo stays a conflict.
         let mut both = plan_run(false);
         both.yolo = Some(YoloMode::Enabled);
-        both.yolo_authorized = true;
         assert!(matches!(
             def("claude").validate_run(&both),
             Err(EngineError::ConflictingOptions(_))
@@ -2241,7 +2231,6 @@ mod capability_tests {
             plan: false,
             yolo: false,
             auto: false,
-            yolo_authorized: false,
             allow_docker: false,
             workspace_access: crate::data::workspace::WorkspaceAccess::ReadWrite,
         }
@@ -2253,7 +2242,6 @@ mod capability_tests {
         let req = LaunchCapabilities {
             model_requested: true,
             yolo: true,
-            yolo_authorized: true,
             ..caps()
         };
         let error = def.validate_capabilities(&req).unwrap_err();
@@ -2268,7 +2256,6 @@ mod capability_tests {
         let run = AgentRunOptions {
             model: Some("provider/model".into()),
             yolo: Some(YoloMode::Enabled),
-            yolo_authorized: true,
             ..Default::default()
         };
         assert_eq!(

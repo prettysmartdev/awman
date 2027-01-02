@@ -496,7 +496,6 @@ pub(crate) fn run_options(flags: &EditCommonFlags) -> AgentRunOptions {
     AgentRunOptions {
         // The effective yolo/auto come from the policy step
         // (`PreparedAuthoring::apply`).
-        yolo_authorized: flags.yolo.explicit,
         allow_docker: flags.allow_docker,
         non_interactive: flags.headless,
         model: flags.model.clone(),

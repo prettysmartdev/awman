@@ -125,13 +125,32 @@ impl ReadyEngine {
                         == crate::engine::agent::definition::PingEnvironment::AwHostSetup;
                     let status = match &result {
                         LocalAgentPingResult::Ok { .. } => StepStatus::Done,
-                        LocalAgentPingResult::Error if isolated => StepStatus::Failed(
-                            "aw: error (run aw on this machine to see why)".into(),
-                        ),
+                        // Containers bring their own copy of the agent.
+                        LocalAgentPingResult::Declined(why) => {
+                            skipped = Some(format!(
+                                "{agent_name}: host check skipped ({why}). This does not affect \
+                                 containers."
+                            ));
+                            StepStatus::Skipped
+                        }
+                        LocalAgentPingResult::NotInstalled if isolated => {
+                            skipped = Some(format!(
+                                "{agent_name}: not installed on this machine. This does not \
+                                 affect containers."
+                            ));
+                            StepStatus::Skipped
+                        }
+                        LocalAgentPingResult::Error { code } if isolated => {
+                            let code = code.as_deref().map(|c| format!(" {c}")).unwrap_or_default();
+                            StepStatus::Failed(format!(
+                                "{agent_name}: error{code} (run {agent_name} on this machine to \
+                                 see why)"
+                            ))
+                        }
                         LocalAgentPingResult::CouldNotRun if isolated => StepStatus::Warn(
                             "aw: host check unavailable (could not validate host setup)".into(),
                         ),
-                        LocalAgentPingResult::Error => {
+                        LocalAgentPingResult::Error { .. } => {
                             StepStatus::Failed(format!("{agent_name}: error (check auth)"))
                         }
                         LocalAgentPingResult::NotInstalled => {

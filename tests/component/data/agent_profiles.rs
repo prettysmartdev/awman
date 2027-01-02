@@ -323,6 +323,9 @@ fn aw_profile_metadata_is_bounded_and_never_confers_approval() {
             fs::remove_file(&clean).unwrap();
             symlink(&path, &clean).unwrap();
             assert!(resume_manifest(&stage.join("tree"), id).is_err());
+        } else if case.ends_with("host-path-manifest") {
+            // Well formed. Admission refuses it: no launch mounts that path.
+            assert!(resume_manifest(&tree, &ids[0]).is_ok());
         } else {
             for id in ids {
                 assert!(resume_manifest(&tree, &id).is_err(), "{case:?}");

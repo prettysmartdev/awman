@@ -17,9 +17,6 @@ while [ ! -e "$ready" ]; do
     [ "$tries" -le 100 ] || { echo "journey: the model did not start" >&2; exit 97; }
     sleep 0.1
 done
-# A test may replace the workspace manifest at the last moment: awman has made
-# its last check by now, and aw has not read the manifest yet.
-if [ -e /journey/replace-manifest ]; then
-    cat /journey/replace-manifest > aw.toml
-fi
+# What awman started aw with, one argument a line, so that a test can prove it.
+printf '%s\n' "$@" > /journey-log/arguments
 exec "$aw" "$@"

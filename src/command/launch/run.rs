@@ -135,7 +135,7 @@ fn start_request<'a>(
         profile,
         policy: &route.admitted.policy.policy,
         mode,
-        requested_native: route.intent.flags.profile.agent_session.clone(),
+        requested_native: tail.native_session(),
         runtime: route.engines.runtime.runtime_name().to_string(),
         host,
         // The guarded first turn leads with the project context of a

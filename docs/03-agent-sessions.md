@@ -568,12 +568,12 @@ Enable the agent's intermediate automatic approval mode. The exact permissions v
 | `claude` | `--permission-mode auto` |
 | `codex` | `--sandbox workspace-write --config approval_policy="on-request"` |
 | `opencode` | `--auto` |
-| `opencode-v2` | *(not supported — refused)* |
-| `cursor` | *(not supported — refused)* |
+| `opencode-v2` | *(no equivalent — explicit `--auto` refused; a default is not applied, with a warning)* |
+| `cursor` | *(no equivalent — explicit `--auto` refused; a default is not applied, with a warning)* |
 | `antigravity` | `--mode accept-edits` |
 | `copilot` | *(no equivalent — explicit `--auto` refused; a default is not applied, with a warning)* |
 | `cline` | `--auto-approve true` |
-| `aw` | *(no equivalent — explicit `--auto` refused)* |
+| `aw` | *(no equivalent — explicit `--auto` refused; a default is not applied, with a warning)* |
 
 Combined with `exec workflow`, `--auto` implies `--worktree`, but it does **not** auto-advance stuck steps — that countdown is `--yolo`-only.
 
@@ -602,7 +602,9 @@ Yolo mode is a good fit when you have a well-specified work item you trust the a
 | `antigravity` | `--dangerously-skip-permissions` |
 | `copilot` | `--yolo` (allow all permissions) |
 | `cline` | `--yolo` |
-| `aw` | `--approval allow-all` (explicit `--yolo` only; see [aw permission modes](#aw-permission-modes)) |
+| `aw` | `--approval allow-all` (see [aw permission modes](#aw-permission-modes)) |
+
+An implied `--yolo` (the HTTP API default, `--dynamic` and Squad runs) has the same effect as one you pass yourself, for every agent. The one difference is a mode the launch cannot deliver: when you passed it, the launch is refused; when it is only implied, awman leaves it out and warns.
 
 **2. Implies `--worktree` for workflow execution.** Running a workflow with `--yolo` automatically creates an isolated Git worktree, and prints:
 
@@ -641,7 +643,7 @@ To run such an agent with `--yolo` in one repo, clear the list there with `awman
 
 ### Yolo through the HTTP API
 
-Commands submitted through the API (`POST /v1/worker/commands`) run with `--yolo` applied **by default** for `chat`, `exec prompt`, and `exec workflow` — the server assumes unattended execution unless your request specifies the flag itself. The response's `flags_applied` field confirms which defaults were used; see [Submit a command](09-api-and-remote-mode.md#submit-a-command).
+Commands submitted through the API (`POST /v1/worker/commands`) run with `--yolo` applied **by default** for `chat`, `exec prompt`, and `exec workflow` — the server assumes unattended execution unless your request specifies the flag itself. Pass `--yolo=false` to run without it. Jobs that a worker [pulls from a work server](17-workers-and-work-servers.md) never rely on this default: the job's `exec.yolo` decides, and the worker always passes `--yolo` or `--yolo=false`. The response's `flags_applied` field confirms which defaults were used; see [Submit a command](09-api-and-remote-mode.md#submit-a-command).
 
 ### Security considerations
 
@@ -1346,13 +1348,18 @@ Your original files are never modified. The copies are created in a temporary di
 
 ## aw (agent-wasm)
 
-[aw](https://github.com/prettysmartdev/aw) is a built-in agent named `aw`. It runs like any other: `awman chat --agent aw`, TUI tabs, `exec prompt`, and workflow steps with `agent = "aw"`. It differs from the other built-ins in one important way: aw has no login and no default setup. What it can do comes from a **manifest** that you write on your host. A manifest lists the model, the tools, and other components ("hooks"), with the permissions each one gets.
+[aw](https://github.com/prettysmartdev/aw) is a built-in agent named `aw`. It runs like any other: `awman chat --agent aw`, TUI tabs, `exec prompt`, and workflow steps with `agent = "aw"`. It differs from the other built-ins in one important way: aw has no login and no default setup. What it can do comes from a **manifest** that you write. A manifest lists the model, the tools, and other components ("hooks"), with the permissions each one gets.
 
 awman ships no manifest, never runs `aw init` for you, and never rewrites your manifest.
 
 ### Set up aw
 
-1. **Install aw on your host and run `aw init`.** The bundled image recipe currently installs aw v0.3.0; you choose the container's version through `.awman/Dockerfile.aw`, and awman imposes no version gate. `aw init` writes your manifest to `~/.aw/manifests/default.toml` or `~/.config/aw/manifests/default.toml`. If `~/.aw` exists, it wins, even when it is empty.
+1. **Create a manifest.** Put it in one of these places:
+
+   - `~/.aw/manifests/default.toml` or `~/.config/aw/manifests/default.toml` on your host, for all your repositories. If `~/.aw` exists, it wins, even when it is empty.
+   - `aw.toml` in your repository.
+
+   The easiest way is `aw init`, which writes the host manifest. It needs aw on your host, but only for this: sessions use the aw in the container image. You can also write the file yourself or copy one from another machine. The bundled image recipe currently installs aw v0.3.0; you choose the container's version through `.awman/Dockerfile.aw`, and awman imposes no version gate.
 
 2. **Choose the tools you want.** `aw init` asks before it adds anything that touches files:
 
@@ -1391,7 +1398,13 @@ awman ships no manifest, never runs `aw init` for you, and never rewrites your m
    awman chat --agent aw
    ```
 
-awman warns when a manifest names a variable that the launch will not deliver, and says whether no overlay names it or the variable is unset on your host. The launch continues; if a hook needs the value, aw fails with `AW0114`. Values are never printed.
+awman warns when a manifest names a variable that the launch will not deliver. This covers hooks, plugin hook configuration and `permissions.env`. The warning names the hook and the fix:
+
+```
+aw hook "model" needs ANTHROPIC_API_KEY, which this launch does not pass. Add --overlay "env(ANTHROPIC_API_KEY)".
+```
+
+If an overlay names the variable but it is unset on your host, the warning says that instead. A workflow run shows each warning once. The launch continues; if a hook needs the value, aw fails with `AW0114`. Values are never printed.
 
 For API, worker and Squad-managed hosts, the manifest and variables must be available to the process that executes the job, on that machine.
 
@@ -1409,13 +1422,15 @@ As in aw itself, a seed that is a known `/command` runs that command, and an unk
 |---|---|
 | *(none)* | aw asks for approval according to the manifest |
 | `--yolo` | `--approval allow-all`: tool calls are approved. It does not approve manifest changes that widen access, or answer every question |
-| `--auto` | Refused: aw has no equivalent |
+| `--auto` | Refused when you pass it: aw has no equivalent. A default is not applied, with a warning |
 | `--plan` | Refused: aw has no plan mode. Use [`--read-only-workspace`](#--read-only-workspace) to protect files |
 | `agents.yolo.disallowedTools` | A `--yolo` launch is refused while a list is set |
 
-You must pass `--yolo` explicitly. An implied `--yolo` (the HTTP API and worker default, `--dynamic`, and Squad runs) does not authorize aw, and the launch is refused. So API requests for aw need `--yolo` in `args`, dynamic workflows that use aw need `--yolo`, and Squad tasks cannot use aw. A headless run has nobody to answer an approval question, so pass `--yolo` if the task must use tools without asking.
+An implied `--yolo` (the HTTP API default, `--dynamic` and Squad runs) works as for every other agent. A headless run has nobody to answer an approval question, so pass `--yolo` if the task must use tools without asking.
 
-`--agent-flag` and `agents.flags` cannot override what awman controls: `-s`/`--stdio`, `-p`/`--prompt`, `--message`, `--resume`, `--approval`, `--` and aw subcommands such as `run` or `init`. Write combined short flags separately.
+Without `--yolo` you can choose how aw asks with `--agent-flag=--approval=ask` or `--agent-flag=--approval=allowlist`. Together with `--yolo`, also an implied one, they are refused; for an API command, add `--yolo=false`.
+
+`--agent-flag` and `agents.flags` cannot override what awman controls: `-s`/`--stdio`, `-p`/`--prompt`, `--message`, `--resume`, any other `--approval` value, `--`, and aw subcommands such as `run` or `init`. A word that is not an option or an option's value is refused, whatever it says. Write combined short flags separately.
 
 ### Which manifest is used
 
@@ -1426,29 +1441,57 @@ For a new session, awman takes the first of:
 3. `aw.toml` in the agent's working directory (parent directories are not searched)
 4. `manifests/default.toml` in your host aw home
 
-Paths are **container paths**, such as `/workspace/tools/aw.toml`. A selected path that does not exist is an error; awman does not fall back to another manifest. If there is no manifest at all, the launch stops before any image is prepared and tells you to run `aw init`.
+Paths are **container paths**, such as `/workspace/tools/aw.toml`, or relative to the working directory, such as `../aw.toml`. A selected path that does not exist is an error; awman does not fall back to another manifest. If there is no manifest at all, the launch stops before any image is prepared and lists the places awman looked.
+
+```sh
+awman chat --agent aw --agent-flag=--manifest=tools/aw.toml
+```
+
+`AW_MANIFEST` and `AW_FORK` on your host reach aw only through an `env()` overlay. If one is set and no overlay names it, awman tells you that the launch does not use it.
+
+However the manifest was selected, awman starts aw with `-m` and the full container path of that one manifest. aw then loads it without asking again.
 
 ### Approving a manifest
 
-A manifest decides which code runs with your keys. awman asks you to approve it when anything it loads comes from a place the agent can write to, such as your repository or a `dir()` overlay, or when repository configuration selects or redirects it. This applies even if you pointed at it with `-m`. A manifest that uses only files from your own host aw home needs no approval.
+A manifest decides which code runs with your keys. awman asks you to approve it when anything it loads comes from a place the agent can write to, such as your repository or a `dir()` overlay, or when repository configuration selects or changes how aw starts. This applies even if you pointed at it with `-m`. A manifest that uses only files from your own host aw home needs no approval.
 
-The review shows the manifest, its sibling lock (`aw.toml` → `aw.lock`, `other.toml` → `other.lock`) or "absent", local components, plugin files, process configuration files, the secret names it references and a digest. Approve it from an interactive terminal (CLI or TUI):
+**When awman asks.** Every interactive launch asks when the approval is missing: `chat`, `exec prompt`, `exec workflow` and `ready`, in the CLI and the TUI. To approve ahead of time, for example before an unattended run, use `ready`:
 
 ```sh
 awman ready --agent aw
 ```
 
-- `--yes` and `--yolo` never approve a manifest. `--headless`, `--json`, the API, workers and Squad never ask; they fail with `aw_manifest_untrusted`.
-- Any change to an approved file, including adding a missing lock or changing a file's executable bit, asks again. Workflow steps and retries are checked each time, in the worktree that will actually run.
-- A component loaded from a `path` in your repository must be pinned by the lock or by the hook's `sha256`. Run `aw update -m <manifest>` on your host and keep the lock.
-- Pin a repository manifest that has a `[[plugin]]` before you approve it: run `aw update -m <manifest>` on your host and keep the lock. Otherwise the first launch writes the lock, which changes what you approved, and awman asks for approval a second time.
-- Links, hard links, special files and oversized files are refused.
+`ready` reviews what a launch with the same options would use. Repeat the launch's `--agent-flag`, `--overlay` and `--branch`, `--pr` or `--worktree` options:
+
+```sh
+awman ready --agent aw --agent-flag=--manifest=tools/aw.toml --branch feature-x
+```
+
+With `--branch` or `--pr`, `ready` creates the worktree if it does not exist yet, and the launch then reuses it. These options need `--agent aw` and cannot be combined with `--prepare-only`.
+
+**What the review shows**, in this order:
+
+1. The manifest's path, how it was selected, and the workspace the approval is for
+2. The permissions of each hook and plugin, and the names of the variables they read, never the values
+3. Other inputs: repository-level `agents.flags.aw` entries, local components, plugins and process configuration files
+4. The manifest, line by line
+5. Digests, including the sibling lock's (`aw.toml` → `aw.lock`, `other.toml` → `other.lock`) or "absent"
+
+If you approved this manifest before, the review shows only what changed since then, with lines marked `-` (before) and `+` (now).
+
+- `--yes` and `--yolo` never approve a manifest. `--headless`, `--json`, the API, workers and Squad never ask; they fail with `aw_manifest_untrusted`, which names the manifest.
+- Any change to an approved file asks again, including adding a missing lock or changing a file's executable bit. Workflow steps and retries are checked each time, in the worktree that will actually run.
+- awman remembers your last eight approvals of each manifest. Worktrees of one repository share them, and going back to a version you approved earlier does not ask again.
+- A component loaded from a `path` in your repository must be pinned by the lock or by the hook's `sha256`. To pin it, run `aw update -m <manifest>` and keep the lock.
+- **Commit a complete lock to be asked only once.** Without a lock, the first run writes one, which changes what you approved, and the next launch asks again. This applies to any hook or plugin that is not pinned yet. Run `aw update -m <manifest>` before you approve, if you have aw on your host. awman warns on every launch whose manifest has no complete lock.
+- A path in the manifest may start with `..`, such as `../shared/x.wasm`, as long as it stays inside your workspace or another mount. `..` after a directory name is refused.
+- Links, hard links, special files and oversized files are refused, also in your host aw home. There, files must also belong to you and not be writable by everyone.
 
 Approvals are kept in `~/.awman/trusted-aw-manifests.json` and are separate from [custom agent](15-custom-agents.md) approvals. See [Security & Isolation](04-security-and-isolation.md#aw-manifests).
 
 ### Settings and paths in the container
 
-Each launch gets a private copy of `manifests/` and `plugins/` from your active aw home, within the [host settings copy limits](#when-host-settings-are-too-large). Your host files are never changed, and changes to the copy are discarded when the session ends. State, history, logs, trust records, plugin data and aw's compiled cache are not copied. awman does not follow a relocated `AW_HOME` or `XDG_CONFIG_HOME` on your host; `ready` and launches warn if you set one.
+Each launch gets a private copy of `manifests/` and `plugins/` from your active aw home, within the [host settings copy limits](#when-host-settings-are-too-large). Your host files are never changed, and changes to the copy are discarded when the session ends, except for [forks](#read-only-workspaces-edits-and-forks). State, history, logs, trust records, plugin data and aw's compiled cache are not copied. awman does not follow a relocated `AW_HOME` or `XDG_CONFIG_HOME` on your host; `ready` and launches warn if you set one (an `AW_HOME` that points at `~/.aw` is fine).
 
 A manifest written for your host may need adjusting:
 
@@ -1464,7 +1507,7 @@ A manifest written for your host may need adjusting:
 | A shell hook's `env` list | Only variables actually delivered by an overlay exist |
 | A model or service on `localhost` | `localhost` is the container. Use your runtime's host address and allow it in the hook's `http` permission |
 
-These environment variables cannot be passed into the container, because they would move aw's trust records or state: `HOME`, `AW_HOME`, `AW_STATE_DIR`, `AW_DATA_DIR`, `AW_CACHE_DIR`, `AW_DEV_COMPONENTS` and `XDG_*_HOME`. For the same reason, `--cache-dir` and a `dir()` overlay over `~/.cache/aw` (or all of `~/.cache`) are refused: aw runs compiled code from that cache.
+These environment variables cannot be passed into the container, because they would move aw's settings, state or components: `HOME`, `AW_HOME`, `AW_CACHE_DIR`, `AW_DEV_COMPONENTS` and `XDG_*_HOME`. `AW_STATE_DIR` and `AW_DATA_DIR` are refused only together with a [settings profile](#settings-profiles-and-resume). For the same reason, `--cache-dir` and a `dir()` overlay over `~/.cache/aw` (or all of `~/.cache`) are refused: aw runs compiled code from that cache.
 
 ### Additional directories
 
@@ -1478,55 +1521,103 @@ Allow your model provider, and the component registry if you use other component
 
 ### Read-only workspaces, edits and forks
 
-- Changes the agent makes to a repository `aw.toml` or lock are ordinary workspace edits, and the next launch asks you to approve them again.
-- `--read-only-workspace` needs a complete committed lock. Run `aw update -m <manifest>` first. `aw check` succeeding does not prove the lock is complete.
-- `AW_FORK=true` or `--fork` saves manifest changes to a new manifest in the private copy. The fork is created on the first change the agent makes, so until then the session still uses the original. The copy is discarded with the session.
+- Changes the agent makes to a repository `aw.toml` or lock are ordinary workspace edits, and the next launch asks you to approve them again. During the session aw applies its own rules: it asks you before it accepts a change that widens access. In a `--headless` run nobody can answer, so aw refuses a request to widen it (`AW0230`).
+- The configuration files that a manifest's native programs read, such as a plugin's `mcp.json`, are read-only in the container. Edit them on your host and approve the change at the next launch.
+- With `--read-only-workspace`, aw cannot write a lock. If yours is missing or incomplete, awman warns and starts aw anyway, and aw may then stop with its own error. Run `aw update -m <manifest>` first.
+
+**Forks.** With `--fork`, aw saves manifest changes to a new manifest and leaves the original alone:
+
+```sh
+awman chat --agent aw --agent-flag=--fork
+```
+
+`AW_FORK=true` with an `env(AW_FORK)` overlay does the same. aw creates the fork on the first change you accept; until then the session uses the original. When the session ends, awman keeps the fork and its lock and tells you how to run it:
+
+```
+aw: kept fork workspace-fork-1 for this worktree. Run it with --agent-flag=--manifest=/opt/awman/aw-forks/workspace-fork-1.toml
+```
+
+Pass the manifest in the same worktree to run the fork:
+
+```sh
+awman chat --agent aw --agent-flag=--manifest=/opt/awman/aw-forks/workspace-fork-1.toml
+```
+
+- A kept fork belongs to the worktree of the session that made it. If that session used `--worktree`, `--branch` or `--pr`, the printed line starts with `--worktree PATH`; keep it. In another worktree awman says that it has no such kept fork.
+- A kept fork runs only when you select it. `--fork` alone always starts from the original.
+- You review a kept fork like a repository manifest: an interactive launch asks once. For unattended runs, approve it first with `awman ready --agent aw` and the same `--agent-flag`.
+- Kept forks are read-only in the container. Add `--agent-flag=--fork` to save further changes to another fork.
+- awman names the forks, with the next free number. A fork of your workspace's `aw.toml` is called `workspace-fork-1`, after the directory it is in.
+- Only the manifest and its lock are kept. A fork without a lock is not kept, and awman says so. A plugin that the agent added during the session is not kept either.
+- awman keeps up to 20 forks per worktree and then drops the oldest. They are in `~/.awman/aw-forks`, never in your host aw home.
+- When awman removes a worktree, it removes that worktree's forks. If you remove a worktree with `git worktree remove`, delete its directory under `~/.awman/aw-forks` yourself.
+- `--agent-flag` replaces your configured `agents.flags.aw` for that run, so repeat any entries you still need.
+
+Forks that you make with aw on your host stay in your aw home. Select one by name with `AW_MANIFEST`.
 
 ### Status and workflows
 
-aw reports its own status to the terminal (idle, working, waiting for permission or an answer, done, error). In workflows, `done` or `idle` after work has started can complete a step, a waiting agent never does, an error or a non-zero exit fails it, and Ctrl-C cancels. `AW_PROGRAM_STATUS=off`, or `program_status`/`osc` set to `off` in the manifest, turns the reports off. `--headless` runs report no status.
+aw reports its own status to the terminal (idle, working, waiting for permission or an answer, done, error). In workflows, including [dynamic ones](06-dynamic-workflows.md) and [Squad](12-squad.md) tasks, `done` or `idle` after work has started can complete a step, a waiting agent never does, an error or a non-zero exit fails it, and Ctrl-C cancels. `AW_PROGRAM_STATUS=off`, or `program_status`/`osc` set to `off` in the manifest, turns the reports off. `--headless` runs report no status.
 
-`--automation` works on a best-effort basis with aw and needs `--settings-profile` and an interactive session. `--automation=require_full` is refused (`status_support_insufficient`), and headless automation is not available. aw does not report `idle` again after `done`, so a second task sent to the same execution can be refused with `agent_not_ready`.
+`--automation` works on a best-effort basis with aw and needs `--settings-profile` and an interactive session. `--automation=require_full` is refused (`status_support_insufficient`), and headless automation is not available. You can send the next task once aw reports `done` or `idle`.
 
 API output for aw is plain text: there is no structured `final_message` or `step_activity`.
 
 ### Settings profiles and resume
 
-With `--settings-profile NAME`, awman keeps only aw's conversation history. Manifests and plugins are copied fresh from your host each time. Remove `--state-dir` and `--data-dir` from your agent flags before using a profile. awman refuses these overrides because they can move session files outside the profile.
+With `--settings-profile NAME`, awman keeps aw's conversations and nothing else. Manifests and plugins are copied fresh from your host each time.
 
 ```sh
 awman chat --agent aw --settings-profile work
-awman chat --agent aw --settings-profile work --agent-session SESSION-ID
+awman chat --agent aw --settings-profile work --agent-session 0197c3f2
 ```
 
-The ID is the full session UUID saved in that profile. Resume uses the manifest recorded with the session, which must still exist and pass approval, and does not repeat the earlier task. An explicit `-m` must name the same manifest.
+When the session ends, awman prints the full command that resumes it:
 
-- A resumed session does **not** remember earlier "always" approvals, and skills are activated again.
-- A session is not kept if it saved state from a custom component, a hook added during the run, or another hook awman cannot safely reduce (`aw_hook_state_unqualified`), or if its saved record is damaged. Other sessions in the profile are unaffected.
-- A session that used a fork, or a manifest mounted from somewhere other than the workspace or your aw home, cannot be resumed. Keep an equivalent named manifest in your host setup, or start a new session.
+```
+aw conversations were kept without hook state. These hooks start fresh on resume: gate, skills
+To resume this conversation: awman chat --agent aw --settings-profile work --agent-session 0197c3f2-5d1e-7a40-9c1b-2f6f0f3f9a11
+```
+
+If the session ran in a worktree you chose with `--worktree`, `--branch` or `--pr`, the printed command includes `--worktree PATH`.
+
+`--agent-session` takes the full ID or its first 8 or more characters, if they match only one session of that profile. Resume does not repeat the earlier task. It uses the manifest recorded with the session, which must still exist and pass approval. An explicit `-m` must name the same manifest.
+
+- **Hook state is dropped.** The conversation is kept whichever hooks you use, but nothing a hook saved is. A resumed session does **not** remember earlier "always" approvals, skills are activated again, and a hook that kept a journal or a counter starts a new one. awman names the hooks.
+- **Damaged sessions are not kept.** awman lists each one with its reason (`These aw sessions were not kept. …`). The other sessions in the profile can still be resumed.
+- **Forks.** A session you started on a [kept fork](#read-only-workspaces-edits-and-forks) resumes with that fork, as long as it is still kept. A session that created a fork resumes with the original manifest.
+- **Other mounts.** A session whose manifest was mounted from somewhere else than the workspace, your aw home or the kept forks cannot be resumed.
+- Remove `--state-dir` and `--data-dir` from your agent flags, and `AW_STATE_DIR` and `AW_DATA_DIR` from your overlays, before you use a profile. Without a profile they are accepted.
 
 ### Troubleshooting aw
 
 | Error | What to do |
 |---|---|
-| `aw_setup_missing` | Run `aw init` on the machine that runs the job. Remember that `~/.aw` hides `~/.config/aw`, and check your host settings exclusions |
-| `aw_manifest_not_found` | Fix the `-m` or `AW_MANIFEST` value; it is a container path or a manifest name |
-| `aw_manifest_uninspectable` | Replace links with regular files, shrink oversized inputs, or mount the file's directory |
-| `aw_manifest_unpinned_component` | Run `aw update -m <manifest>` and keep the lock |
-| `aw_manifest_untrusted` | Run `awman ready --agent aw` interactively in the same repository |
+| `aw_setup_missing` | No manifest was found. Create one on the machine that runs the job (see [Set up aw](#set-up-aw)). If the message says that `~/.aw` takes precedence, move your setup there or remove the empty `~/.aw`. Also check your host settings exclusions |
+| `aw_manifest_not_found` | The message says what selected the path: `--agent-flag`, `agents.flags.aw` or `AW_MANIFEST`. Fix that value; it is a container path or a manifest name |
+| `aw_manifest_uninspectable` | Fix the cause the message names, for example a TOML error at a line and column, a link, a file that is too large or writable by everyone, two plugins with one name, or a path outside the container's mounts. If it says the manifest `was reviewed for another launch`, run the command again |
+| `aw_manifest_unpinned_component` | Run the `aw update -m …` command from the message and keep the lock, or add the hook's `sha256` |
+| `aw_manifest_untrusted` | Run `awman ready --agent aw` in a terminal, with the same agent flags, overlays and worktree as the launch |
 | `aw_manifest_declined` | You declined the review; nothing ran |
-| `aw_manifest_changed` | A file changed during launch; review and run again |
-| `agent_mode_unsupported` | Drop `--auto` or `--plan`, or pass `--yolo` explicitly |
-| `agent_mode_conflict` | Remove the flag or variable the message names |
-| `native_resume_unsupported` | Start a new session, or restore the recorded manifest |
+| `aw_manifest_changed` | The named file changed during launch. Review it and run again |
+| `agent_mode_unsupported` | Drop `--auto` or `--plan` |
+| `agent_mode_conflict` | Remove the flag, word or variable the message names |
+| `native_resume_unsupported` | The message says why: for example an ID that is too short, unknown or ambiguous, or a recorded manifest that is gone. Use more characters, restore the manifest, or start a new session |
 | `AW0114` | A required variable is missing: add an `env()` overlay |
 | `AW0162` | Grant `{add-dir}` to a hook |
-| `AW0152` | The manifest widened its access and nobody could be asked; review it and relaunch |
+| `AW0230` | The agent asked to widen the manifest and nobody could answer. The manifest is unchanged; edit it yourself, or use an interactive session |
 | Unknown flag or `requires` error | Update the aw version in `.awman/Dockerfile.aw` and rebuild |
 
 On Windows, awman cannot inspect aw manifests, so aw launches are refused.
 
-`awman ready` also runs the aw host check (`aw -p` with a fixed greeting) when your default manifest is self-contained: no plugins, no shell or other process permissions, no file permissions beyond `{cwd}` and `{add-dir}`, and no relocated paths. Otherwise it reports the check as unavailable and runs nothing, which does not block container work. A failed check reads `aw: error (run aw on this machine to see why)`.
+**The host check in `awman ready`.** `ready` also asks the aw on your host for a one-line reply (`aw -p` with a fixed greeting). It tells you whether your key and model work, and never blocks container work:
+
+| `ready` shows | Meaning |
+|---|---|
+| `Host auth: aw` | The aw on your host replied |
+| `aw: host check skipped (hook "shell" may run programs). This does not affect containers.` | awman runs the check only for a self-contained default manifest: no plugins, no programs, no files beyond the working directory, and no relocated paths. The reason is in the brackets, for example `there is no default manifest` |
+| `aw: not installed on this machine. This does not affect containers.` | You do not need aw on your host to run sessions |
+| `aw: error AW0114 (run aw on this machine to see why)` | The aw on your host failed, with its own error code if it gave one |
 
 ---
 
@@ -1561,7 +1652,7 @@ Existing `--agent opencode` users keep OpenCode 1.x; adding `opencode-v2` never 
 
 OpenCode readiness now checks the image only and skips the former host authentication ping. Both versions receive private configuration copies; OpenCode 1.x has no `--yolo`: an explicit one is refused (use `--auto`), and a defaulted one is not applied, with a warning.
 
-OpenCode 2, Cursor and aw require an explicit `--yolo` to authorize their broad approval modes. API and worker defaults, dynamic mode and squad leaders do not grant this authorization. A launch with only an implied yolo mode is refused; dynamic workflows using these agents need an explicit `--yolo`. Squad evaluation leaders and their workflows currently cannot use these agents with their automatic yolo mode.
+OpenCode 2 and Cursor accept an implied `--yolo` like every other agent, so you can use them with the HTTP API's default, in dynamic workflows and in Squad tasks. They have no equivalent of `--auto`: awman refuses one that you pass and leaves out a default, with a warning.
 
 Its host config copy refuses symlinks (including intermediate directories), hard links, protected paths and special files, so policy files are never silently omitted. Make linked policy files regular files before launching. On platforms without secure descriptor-relative copying, an existing host config is refused; a missing config starts empty.
 
@@ -1569,7 +1660,7 @@ If an image holds the wrong major version, `awman ready` and launch refuse it, f
 
 Only a confirmed incompatible OpenCode major is a version compatibility gate. Missing or unparseable version metadata and failed probes warn and allow launch. Any minor, patch or prerelease of the selected major is accepted without a version warning. Cursor and the other agents have no version gate. To choose or upgrade an agent version, edit `.awman/Dockerfile.<agent>` and run `awman ready --build`; awman does not require its bundled template’s default version. Cursor’s generated image installs the current upstream CLI and awman does not disable its auto-updates.
 
-`opencode-v2` interactive sessions started with `--model` use OpenCode 2.x's minimal interface (`mini`), which has no auto or plan mode, so combining `--model` with `--plan`, `--auto` or `--yolo` there is refused. Interactive `--plan` without `--model` writes `default_agent: "plan"` into the run's private copy of the config; your host config is untouched. Every `opencode-v2` launch prints a short note about the private configuration copy.
+`opencode-v2` interactive sessions started with `--model` use OpenCode 2.x's minimal interface (`mini`), which has no auto or plan mode, so combining `--model` with `--plan`, `--auto` or `--yolo` there is refused. An implied `--yolo` is left out instead, with a warning. Interactive `--plan` without `--model` writes `default_agent: "plan"` into the run's private copy of the config; your host config is untouched. Every `opencode-v2` launch prints a short note about the private configuration copy.
 
 ---
 
@@ -1794,7 +1885,7 @@ On the builtin runtime, `ready` imports the selected image from its configured s
 
 ### Refreshing the Dockerfile (`ready --refresh`)
 
-In Default on Docker, use `awman ready --refresh --overlay 'docker()'` only if the audit agent needs [host Docker access](04-security-and-isolation.md#docker-socket-access). This lets the agent modify files outside the workspace. `ready` accepts no other overlay on the command line. In a named project, `ready --refresh` refuses this grant.
+In Default on Docker, use `awman ready --refresh --overlay 'docker()'` only if the audit agent needs [host Docker access](04-security-and-isolation.md#docker-socket-access). This lets the agent modify files outside the workspace. `ready` accepts no other overlay on the command line, except with `--agent aw`, where overlays take part in the [manifest check](#approving-a-manifest). In a named project, `ready --refresh` refuses this grant.
 
 `ready --refresh` opens an interactive session like `exec prompt`, with a setup
 review prompt already supplied. You can type, resize the terminal, and cancel
@@ -1874,9 +1965,10 @@ profiles live.
 `--agent-session ID` (on `chat` and `exec prompt`) passes the provider's own
 conversation ID to the agent's native resume option. It is **not** an awman session
 ID. It requires `--settings-profile` and looks only inside that profile: there is no
-"latest", no prefix matching and no fallback to a new conversation. An unknown ID, an
+"latest" and no fallback to a new conversation. Give the full ID; for
+[aw](#settings-profiles-and-resume) its first 8 or more characters are enough. An unknown ID, an
 ID from another profile, or history that was not retained fails before launch
-(`native_session_not_found`).
+(`native_session_not_found`, or `native_resume_unsupported` for aw).
 
 Resuming starts a new process over the saved provider history; it does not attach to
 a running one and never re-sends an unfinished task. If the previous run was

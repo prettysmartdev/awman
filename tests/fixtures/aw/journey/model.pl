@@ -5,6 +5,7 @@
 #   JOURNEY WRITE <path> <text>   call write_file, then answer "JOURNEY-TOOL-DONE"
 #   JOURNEY SHELL <command>       call shell, then answer "JOURNEY-TOOL-DONE"
 #   JOURNEY WIDEN <hook>          ask for network access for the hook, then the same
+#   JOURNEY CONFIG <hook> <key> <value>   set one of the hook's config keys, then the same
 #   JOURNEY SLOW <word>           answer like SAY and never finish the turn
 # An answer is one word: aw redraws its line between words, so a terminal
 # never holds two of them side by side.
@@ -60,7 +61,7 @@ while (1) {
     }
     print $client "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
     my ($verb, $rest, $after) = ('SAY', 'no directive', '');
-    while ($body =~ /JOURNEY (SAY|READ|WRITE|SHELL|WIDEN|SLOW) ([^"\\]*)/g) {
+    while ($body =~ /JOURNEY (SAY|READ|WRITE|SHELL|WIDEN|CONFIG|SLOW) ([^"\\]*)/g) {
         ($verb, $rest, $after) = ($1, $2, substr $body, pos $body);
     }
     my $answered = $after =~ /"role"\s*:\s*"tool"/;
@@ -74,6 +75,11 @@ while (1) {
         WIDEN => sub {
             my $grant = 'http = ["widened.invalid:443"]';
             ('manifest_set_permissions', '{"hook":' . quoted($rest) . ',"toml":' . quoted($grant) . '}');
+        },
+        CONFIG => sub {
+            my ($hook, $key, $value) = split / /, $rest, 3;
+            ('manifest_set_config', '{"hook":' . quoted($hook) . ',"key":' . quoted($key)
+                . ',"value":' . quoted($value) . '}');
         },
     );
     if ($calls{$verb} && !$answered) {

@@ -1,7 +1,0 @@
-{
-  "path": "/workspace/other.toml",
-  "manifest": "[aw]\nmanifest = 1\n\n[[hook]]\nname = \"anthropic\"\nsource = \"aw:model-anthropic@0.3\"\nconfig = { api_key = { env = \"ANTHROPIC_API_KEY\" }, base_url = \"https://api.anthropic.com\", model = \"claude-haiku-5-5\" }\npermissions = { http = [\"api.anthropic.com:443\"] }\n",
-  "lock": null,
-  "plugins": {},
-  "files": {}
-}

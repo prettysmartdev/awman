@@ -105,6 +105,13 @@ pub(crate) fn ping_excluded_roots(
     roots
 }
 
+/// The code in aw's `error[AW0114]: …`. Nothing else of its output is shown.
+fn aw_error_code(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let code = text.split_once("error[AW")?.1.split_once(']')?.0;
+    (code.len() == 4 && code.bytes().all(|b| b.is_ascii_digit())).then(|| format!("AW{code}"))
+}
+
 pub fn select_random_greeting() -> &'static str {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -123,9 +130,13 @@ pub enum LocalAgentPingResult {
         response: String,
     },
     /// The agent ran but exited unsuccessfully, usually because it is not
-    /// authenticated.
-    Error,
+    /// authenticated. `code` is the error aw named, such as `AW0114`.
+    Error {
+        code: Option<String>,
+    },
     NotInstalled,
+    /// This host setup is not one that the ping may run, and why.
+    Declined(String),
     /// An executable was found, but its canonical location is checkout-controlled.
     RefusedInsideCheckout,
     CouldNotRun,
@@ -301,12 +312,11 @@ impl HostAgentPinger {
                 else {
                     return LocalAgentPingResult::CouldNotRun;
                 };
-                let Some(names) =
-                    crate::engine::agent::aw::ping::allowed(&snapshot, &excluded, scratch.path())
-                else {
-                    return LocalAgentPingResult::CouldNotRun;
-                };
-                Some(names)
+                match crate::engine::agent::aw::ping::allowed(&snapshot, &excluded, scratch.path())
+                {
+                    Ok(names) => Some(names),
+                    Err(why) => return LocalAgentPingResult::Declined(why),
+                }
             }
         };
         let mut command = tokio::process::Command::new(program);
@@ -336,7 +346,9 @@ impl HostAgentPinger {
                         response,
                     }
                 }
-                Ok(_) => LocalAgentPingResult::Error,
+                Ok(output) => LocalAgentPingResult::Error {
+                    code: allowed.and_then(|_| aw_error_code(&output.stderr)),
+                },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     LocalAgentPingResult::NotInstalled
                 }

@@ -6,12 +6,14 @@ use crate::data::workspace::WorkspaceAccess;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::ExecWorkflowCommandFrontend;
+use crate::command::commands::agent_trust::{AgentTrustFrontend, AgentTrustReview, TrustDecision};
 use crate::command::commands::worktree_lifecycle::{
     ExistingWorktreeChoice, FinalizeOutcome, FinalizePolicy, MergeFailure, ProjectWorktreeSet,
     WorktreeLifecycle,
 };
 use crate::command::error::CommandError;
 use crate::data::message::{UserMessage, UserMessageSink};
+use crate::data::prompt::Prompt;
 use crate::engine::agent_runtime::frontend::AgentFrontend;
 use crate::engine::workflow::frontend::WorkflowFrontend;
 use std::path::PathBuf;
@@ -152,6 +154,23 @@ impl SharedWorkflowFrontend {
 
     pub(crate) fn report_workflow_context_path(&self, path: &std::path::Path) {
         self.with(|frontend| frontend.report_workflow_context_path(path));
+    }
+}
+
+impl AgentTrustFrontend for SharedWorkflowFrontend {
+    fn confirm_aw_manifest(
+        &mut self,
+        prompt: &Prompt<TrustDecision>,
+    ) -> Result<TrustDecision, CommandError> {
+        self.with(|frontend| frontend.confirm_aw_manifest(prompt))
+    }
+
+    fn confirm_agent_definition(
+        &mut self,
+        review: &AgentTrustReview,
+        prompt: &Prompt<TrustDecision>,
+    ) -> Result<TrustDecision, CommandError> {
+        self.with(|frontend| frontend.confirm_agent_definition(review, prompt))
     }
 }
 

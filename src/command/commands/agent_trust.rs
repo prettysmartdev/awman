@@ -285,7 +285,7 @@ pub trait AgentTrustFrontend {
         &mut self,
         _prompt: &Prompt<TrustDecision>,
     ) -> Result<TrustDecision, CommandError> {
-        Err(EngineError::from(crate::engine::agent::aw::Refusal::Untrusted).into())
+        Err(EngineError::from(crate::engine::agent::aw::Refusal::Untrusted(String::new())).into())
     }
     /// Show `review` (its `render()` is `prompt.body`) and ask.
     fn confirm_agent_definition(

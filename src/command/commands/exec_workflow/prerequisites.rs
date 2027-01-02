@@ -7,16 +7,19 @@
 //! `Session`; only the secret-free report is mirrored there.
 
 use super::*;
+use crate::command::commands::agent_trust::AgentTrustFrontend;
 use crate::command::commands::aw_manifest_trust::Boxed;
 pub(crate) use crate::command::commands::workflow_prerequisites::PreparedPrerequisites;
 use crate::command::commands::workflow_prerequisites::{
     PrerequisiteReportNext, WorkflowPreflightPlan, WorkflowPrerequisiteFlow,
     WorkflowPrerequisiteFlowOptions,
 };
+use crate::data::session::AgentName;
 use crate::data::workflow_definition::{SetupStep, TeardownStep};
 use crate::data::workflow_prerequisites::{
     PrerequisiteOrigin, PrerequisiteStepKind, WorkflowPrerequisiteReport,
 };
+use crate::engine::agent::aw::AdmittedAwManifest;
 use crate::engine::overlay::prerequisite_grants::{GrantOverlays, GrantTarget};
 use crate::engine::workflow::step_commands::StepCommandOptions;
 
@@ -417,8 +420,10 @@ impl ExecWorkflowCommand {
         })
     }
 
+    /// The image work [`Self::remediate_prerequisites`] deferred until the
+    /// run's checkout existed, after the aw inputs there are approved.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_aw_before_images<'a>(
+    pub(super) fn finish_deferred_images<'a>(
         &'a self,
         plan: &'a WorkflowPreflightPlan,
         prepared: &'a mut PreparedPrerequisites,
@@ -430,17 +435,59 @@ impl ExecWorkflowCommand {
         frontend: &'a SharedWorkflowFrontend,
     ) -> Boxed<impl std::future::Future<Output = Result<(), CommandError>> + 'a> {
         Box::pin(async move {
-            use crate::data::workflow_definition::AgentSource;
-            let Some(agent) = plan
-                .image_agents()?
-                .into_iter()
-                .find(|a| a.as_str() == "aw")
+            let unattended = frontend.with(|f| self.unattended(f));
+            let Some(reviewed) = self
+                .check_aw_before_images(
+                    &plan.image_agents()?,
+                    run.path.as_deref(),
+                    run.project.as_ref().map(|p| &p.plan),
+                    workflow,
+                    mount,
+                    &mut frontend.clone(),
+                    !unattended,
+                )
+                .await?
             else {
                 return Ok(());
             };
-            let session = if let Some(p) = &run.path {
-                Session::open_worktree_with_invoker_config(p.clone(), p.clone(), &self.session)?
-            } else if run.project.is_none()
+            self.finish_images(plan, prepared, can_ask, images_prepared, frontend)
+                .await?;
+            crate::command::launch::off_executor(move || {
+                for admitted in reviewed {
+                    admitted.revalidate()?;
+                }
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    /// Inspect and review the aw inputs of every launch of a run, before its
+    /// images are prepared: `workflow`'s steps, or the leader when it does not
+    /// exist yet. `None` when none of `agents` is aw. A squad run calls it
+    /// for the pool whose images it prepares itself.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_aw_before_images<'a, F: AgentTrustFrontend + UserMessageSink>(
+        &'a self,
+        agents: &'a [AgentName],
+        worktree: Option<&'a Path>,
+        project: Option<&'a Arc<crate::data::project::ResolvedProjectWorkspace>>,
+        workflow: Option<&'a Workflow>,
+        mount: &'a Path,
+        frontend: &'a mut F,
+        can_ask: bool,
+    ) -> Boxed<
+        impl std::future::Future<Output = Result<Option<Vec<Arc<AdmittedAwManifest>>>, CommandError>>
+            + 'a,
+    > {
+        Box::pin(async move {
+            use crate::data::workflow_definition::AgentSource;
+            let Some(agent) = agents.iter().find(|a| a.as_str() == "aw") else {
+                return Ok(None);
+            };
+            let session = if let Some(p) = worktree {
+                Session::open_worktree_with_invoker_config(p.into(), p.into(), &self.session)?
+            } else if project.is_none()
                 && mount != self.session.git_root()
                 && !self
                     .session
@@ -473,13 +520,14 @@ impl ExecWorkflowCommand {
                 None => vec![None],
             };
             let mut reviewed = Vec::new();
+            let mut warned = std::collections::BTreeSet::new();
             for step in steps {
                 let access = step.map_or_else(
                     || admission.access().agent(),
                     |s| admission.access().step(s),
                 );
                 let (workspace_plan, working_dir_override) = super::factory::step_project_view(
-                    run.project.as_ref().map(|p| &p.plan),
+                    project,
                     step.and_then(|s| s.repo.as_deref()),
                     step.and_then(|s| s.repos.as_deref()),
                     access,
@@ -490,7 +538,7 @@ impl ExecWorkflowCommand {
                     command_secrets: self.engines.command_secrets(),
                     agent_flags: Some(config.agent_flags("aw")),
                     agent_flags_origin: Some(super::factory::flag_origin(&config)),
-                    non_interactive: frontend.with(|f| self.unattended(f)),
+                    non_interactive: !can_ask,
                     ..Default::default()
                 };
                 let collected = self.session.collected_overlays_from(
@@ -512,29 +560,18 @@ impl ExecWorkflowCommand {
                         .clone()
                         .with_workspace_exclusion_session(self.session.clone()),
                 );
-                let inspection = crate::command::commands::aw_manifest_trust::inspect(
-                    &engine, &session, &agent, &options,
+                crate::command::commands::aw_manifest_trust::check_once(
+                    &engine,
+                    &session,
+                    agent,
+                    &mut options,
+                    frontend,
+                    &mut warned,
                 )
                 .await?;
-                frontend.with(|f| {
-                    crate::command::commands::aw_manifest_trust::review(
-                        inspection,
-                        &session,
-                        &mut options,
-                        f,
-                    )
-                })?;
                 reviewed.extend(options.aw_manifest);
             }
-            self.finish_images(plan, prepared, can_ask, images_prepared, frontend)
-                .await?;
-            crate::command::launch::off_executor(move || {
-                for admitted in reviewed {
-                    admitted.revalidate()?;
-                }
-                Ok(())
-            })
-            .await
+            Ok(Some(reviewed))
         })
     }
 

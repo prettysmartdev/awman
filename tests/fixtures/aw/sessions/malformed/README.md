@@ -3,7 +3,8 @@
 Each `<case>/sessions/<dir>/` is one state tree. Every case must be rejected by
 bounded metadata validation (or, for the directory-name cases, never be
 discovered as a session ID). `chosen-forged` parses; the point is that
-`manifest.chosen = true` grants nothing.
+`manifest.chosen = true` grants nothing. `host-path-manifest` parses too; the
+admission of a resume refuses it, because no launch mounts that path.
 
 Cases that cannot be stored in Git are built by the test in private state:
 

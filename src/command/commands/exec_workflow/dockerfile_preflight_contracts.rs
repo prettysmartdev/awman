@@ -38,7 +38,7 @@ fn flags() -> ExecWorkflowCommandFlags {
         allow_docker: false,
         worktree: false,
         yolo: false,
-        yolo_authorized: false,
+        yolo_explicit: false,
         auto: false,
         auto_explicit: false,
         agent: Some("claude".into()),

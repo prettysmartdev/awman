@@ -451,7 +451,7 @@ impl ExecWorkflowCommand {
             )
             .await?;
 
-        self.check_aw_before_images(
+        self.finish_deferred_images(
             &preflight,
             &mut prerequisites,
             can_ask,
