@@ -624,6 +624,16 @@ impl WorkflowEngine {
         )>,
         stuck_rx: &mut Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
     ) -> Result<Option<InterruptibleStepResult>, EngineError> {
+        if !self.yolo && !self.attended() {
+            // Nobody can answer a board, and silence alone says nothing about
+            // an agent that may be busy with a long, quiet command (#240): the
+            // step waits for its agent to exit, report a status or be
+            // cancelled.
+            self.msg_warning(format!(
+                "Step '{step_name}' has produced no output for a while; waiting for it to finish"
+            ));
+            return Ok(None);
+        }
         self.msg_warning(format!("Step '{}' appears stuck (no output)", step_name,));
         if self.yolo && !self.is_final_review_step(step_name) {
             let yolo_result = self

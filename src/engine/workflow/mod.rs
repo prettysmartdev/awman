@@ -197,7 +197,8 @@ pub enum EngineRequest {
     },
     /// Frontend detected that `step_name`'s container is stuck
     /// (no PTY output for STUCK_TIMEOUT). Engine responds: if --yolo,
-    /// start yolo countdown; if not --yolo, open WCB.
+    /// start yolo countdown; if not --yolo, open WCB when someone attends
+    /// the run, else only warn and keep waiting.
     StepStuck { step_name: String },
     /// Frontend detected that `step_name`'s container is no longer stuck
     /// (new PTY output arrived). Engine cancels any active yolo countdown.
@@ -650,8 +651,13 @@ impl WorkflowEngine {
         self.non_interactive = non_interactive;
     }
 
-    fn requires_final_review(&self) -> bool {
+    /// Whether a person attends this run and can answer a control board.
+    fn attended(&self) -> bool {
         !self.non_interactive && self.frontend.supports_interactive_recovery()
+    }
+
+    fn requires_final_review(&self) -> bool {
+        self.attended()
     }
 
     fn is_final_review_step(&self, name: &str) -> bool {

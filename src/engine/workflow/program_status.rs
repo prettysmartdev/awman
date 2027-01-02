@@ -385,11 +385,7 @@ pub(super) enum AgentCountdownEnd<T> {
 impl WorkflowEngine {
     /// The response this engine gives to `status`.
     pub(super) fn reported_response(&self, status: Option<&EffectiveStatus>) -> ReportedResponse {
-        respond_to_report(
-            status,
-            self.yolo,
-            !self.non_interactive && self.frontend.supports_interactive_recovery(),
-        )
+        respond_to_report(status, self.yolo, self.attended())
     }
 
     /// Record a report on the step's slot and tell the frontend. A problem is

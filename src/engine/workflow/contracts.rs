@@ -3366,4 +3366,306 @@ async fn a_failed_stop_of_an_on_failure_agent_ends_the_phase() {
     s.finish();
 }
 
+/// Who hosts a run and answers its control boards. The three unattended hosts
+/// answer as `HeadlessDefaults::workflow_next_action` does for the piped CLI,
+/// Squad and the API.
+#[derive(Clone, Copy, Debug)]
+enum Host {
+    Attended,
+    Cli,
+    Captured,
+    Api,
+}
+
+struct QuietStepFrontend {
+    host: Host,
+    events: tokio::sync::mpsc::UnboundedSender<String>,
+    requests: SharedRequests,
+}
+
+impl UserMessageSink for QuietStepFrontend {
+    fn write_message(&mut self, message: UserMessage) {
+        if message.text.contains("waiting for it to finish") {
+            let _ = self.events.send("warned".into());
+        }
+    }
+    fn replay_queued(&mut self) {}
+}
+
+impl WorkflowFrontend for QuietStepFrontend {
+    fn supports_interactive_recovery(&self) -> bool {
+        matches!(self.host, Host::Attended)
+    }
+    fn attach_engine(&mut self, handles: EngineHandles) {
+        if let Some(requests) = handles.requests {
+            *self.requests.lock().unwrap() = Some(requests);
+        }
+    }
+    fn show_workflow_control_board(
+        &mut self,
+        _: &WorkflowState,
+        actions: &AvailableActions,
+    ) -> Result<NextAction, EngineError> {
+        let _ = self.events.send("board".into());
+        Ok(match self.host {
+            Host::Attended => NextAction::Dismiss,
+            Host::Api if actions.can_launch_next => NextAction::LaunchNext,
+            Host::Api if actions.can_finish_workflow => NextAction::FinishWorkflow,
+            Host::Api => NextAction::Abort,
+            Host::Captured if actions.can_finish_workflow && !actions.can_launch_next => {
+                NextAction::FinishWorkflow
+            }
+            Host::Captured | Host::Cli => NextAction::LaunchNext,
+        })
+    }
+    fn confirm_resume(&mut self, _: &ResumeMismatch) -> Result<bool, EngineError> {
+        Ok(true)
+    }
+    fn yolo_countdown_started(&mut self, step_name: &str, kind: CountdownKind) {
+        let _ = self.events.send(format!("started:{step_name}:{kind:?}"));
+    }
+    fn yolo_countdown_tick(
+        &mut self,
+        _: &str,
+        _: Duration,
+        _: Duration,
+    ) -> Result<YoloTickOutcome, EngineError> {
+        Ok(YoloTickOutcome::AdvanceNow)
+    }
+    fn report_step_status(&mut self, step: &WorkflowStep, status: WorkflowStepStatus) {
+        if status != WorkflowStepStatus::Running {
+            let _ = self.events.send(format!("status:{}:{status:?}", step.name));
+        }
+    }
+    fn report_workflow_completed(&mut self, _: &WorkflowOutcome) {}
+}
+
+/// A run of `build` then `lint` whose agents are held until the test releases
+/// them and never report a status.
+struct QuietRun {
+    task: tokio::task::JoinHandle<Result<WorkflowOutcome, EngineError>>,
+    trace: Arc<Mutex<Trace>>,
+    events: tokio::sync::mpsc::UnboundedReceiver<String>,
+    launches: tokio::sync::mpsc::UnboundedReceiver<String>,
+    requests: SharedRequests,
+    cancel: CancellationToken,
+}
+
+impl QuietRun {
+    async fn start(s: &TestSandbox, host: Host, yolo: bool) -> Self {
+        let mut workflow = definition(false);
+        workflow.steps.truncate(2);
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
+        let requests: SharedRequests = Arc::new(Mutex::new(None));
+        let (started, launches) = tokio::sync::mpsc::unbounded_channel();
+        let session = Session::open_at_directory_root(
+            s.work(),
+            SessionOpenOptions {
+                env: Some(environment(s)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut engine = WorkflowEngine::new(
+            &session,
+            WorkflowSpec::new(workflow).with_work_item_context(None),
+            WorkflowEngineDeps {
+                frontend: Box::new(QuietStepFrontend {
+                    host,
+                    events: events_tx,
+                    requests: requests.clone(),
+                }),
+                agent_factory: Box::new(Runtime {
+                    trace: trace.clone(),
+                    hold: true,
+                    started,
+                }),
+            },
+        )
+        .unwrap();
+        engine.set_yolo(yolo);
+        let cancel = CancellationToken::new();
+        engine.set_cancellation(cancel.clone());
+        let task = tokio::spawn(async move { engine.run_to_completion().await });
+        Self {
+            cancel,
+            task,
+            trace,
+            events,
+            launches,
+            requests,
+        }
+    }
+
+    /// Wait until `step` is launched and the engine listens to its agent.
+    async fn running(&mut self, step: &str) {
+        let name = tokio::time::timeout(Duration::from_secs(5), self.launches.recv())
+            .await
+            .unwrap_or_else(|_| panic!("`{step}` never launched"));
+        assert_eq!(name.as_deref(), Some(step));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.trace.lock().unwrap().reports[step].receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the engine subscribed to the step's events");
+    }
+
+    /// The stuck timeout passes for `step`, as its agent's event and, with
+    /// `requested`, as a frontend's request too.
+    fn go_quiet(&mut self, step: &str, requested: bool) {
+        // Whatever led up to this step (the board between two steps).
+        while self.events.try_recv().is_ok() {}
+        let sender = self.trace.lock().unwrap().reports[step].clone();
+        sender.send(StuckEvent::Stuck).unwrap();
+        if requested {
+            self.requests
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("engine attached its request channel")
+                .send(EngineRequest::StepStuck {
+                    step_name: step.into(),
+                })
+                .unwrap();
+        }
+    }
+
+    /// [`Self::go_quiet`], then everything the frontend saw for a while.
+    async fn silence(&mut self, step: &str) -> Vec<String> {
+        self.go_quiet(step, true);
+        events_within(&mut self.events, Duration::from_millis(400)).await
+    }
+
+    /// Everything the frontend sees up to and including the `nth` `want`.
+    async fn seen_until(&mut self, want: &str, nth: usize) -> Vec<String> {
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while seen.iter().filter(|e| *e == want).count() < nth {
+                seen.push(self.events.recv().await.expect("frontend dropped"));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no `{want}` in time, only {seen:?}"));
+        seen
+    }
+
+    /// The running agent exits by itself with `code`.
+    fn exit(&self, code: i32) {
+        let held: Vec<_> = self.trace.lock().unwrap().held.drain(..).collect();
+        assert_eq!(held.len(), 1, "one agent runs at a time");
+        held[0].send(code).unwrap();
+    }
+
+    /// Cancel a run that waits for its user.
+    async fn cancelled(self) {
+        self.cancel.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), self.task)
+            .await
+            .expect("the cancelled run ended")
+            .unwrap();
+        assert_eq!(outcome.unwrap(), WorkflowOutcome::Cancelled);
+    }
+
+    /// Release every agent until the run ends.
+    async fn ended(mut self) -> Result<WorkflowOutcome, EngineError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !self.task.is_finished() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the run never ended"
+            );
+            for held in self.trace.lock().unwrap().held.drain(..) {
+                let _ = held.send(0);
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(50), self.launches.recv()).await;
+        }
+        self.task.await.unwrap()
+    }
+}
+
+/// #240: without yolo and with nobody attending, silence alone never stops a
+/// step or changes its status, whichever host would answer a board and also
+/// on the last step. The step runs until its agent exits, and that exit code
+/// decides its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quiet_unattended_step_runs_to_its_own_exit_without_yolo() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::a_quiet_unattended_step_runs_to_its_own_exit_without_yolo",
+    ));
+    for host in [Host::Cli, Host::Captured, Host::Api] {
+        for code in [0, 7] {
+            let mut run = QuietRun::start(&s, host, false).await;
+            run.running("build").await;
+            let seen = run.silence("build").await;
+            // Only the warning, for the event and for the request.
+            assert_eq!(seen, ["warned", "warned"], "{host:?}: silence was acted on");
+            {
+                let t = run.trace.lock().unwrap();
+                assert!(t.stopped.is_empty() && t.cancelled.lock().unwrap().is_empty());
+                assert_eq!(t.launched, ["build"], "{host:?}: the run went on");
+            }
+
+            run.exit(code);
+            if code != 0 {
+                next_event(&mut run.events, "status:build:Failed { exit_code: 7 }").await;
+                assert!(run.trace.lock().unwrap().stopped.is_empty());
+                // An unattended failure is retried once; let that pass.
+                assert_eq!(run.ended().await.unwrap(), WorkflowOutcome::Completed);
+                continue;
+            }
+            next_event(&mut run.events, "status:build:Succeeded").await;
+
+            // The last step is treated the same.
+            run.running("lint").await;
+            let seen = run.silence("lint").await;
+            assert_eq!(seen, ["warned", "warned"], "{host:?}: silence was acted on");
+            assert!(run.trace.lock().unwrap().stopped.is_empty());
+            run.exit(0);
+            next_event(&mut run.events, "status:lint:Succeeded").await;
+            let trace = run.trace.clone();
+            assert_eq!(run.ended().await.unwrap(), WorkflowOutcome::Completed);
+            assert!(trace.lock().unwrap().stopped.is_empty());
+        }
+    }
+    s.finish();
+}
+
+/// #240 leaves the other modes alone: under yolo silence still starts the
+/// countdown, attended or not, and an attended run without yolo still opens
+/// the control board.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silence_still_counts_down_under_yolo_and_opens_the_board_when_attended() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::silence_still_counts_down_under_yolo_and_opens_the_board_when_attended",
+    ));
+    for host in [Host::Cli, Host::Api, Host::Attended] {
+        let mut run = QuietRun::start(&s, host, true).await;
+        run.running("build").await;
+        run.go_quiet("build", false);
+        // The countdown ran out: yolo stopped the agent and went on.
+        let seen = run.seen_until("status:build:Succeeded", 1).await;
+        assert_eq!(
+            seen,
+            ["started:build:StuckStep", "status:build:Succeeded"],
+            "{host:?}"
+        );
+        assert_eq!(run.trace.lock().unwrap().stopped, ["build"]);
+        run.cancelled().await;
+    }
+
+    let mut run = QuietRun::start(&s, Host::Attended, false).await;
+    run.running("build").await;
+    run.go_quiet("build", true);
+    // One board for the agent's event and one for the frontend's request.
+    assert_eq!(run.seen_until("board", 2).await, ["board", "board"]);
+    assert!(run.trace.lock().unwrap().stopped.is_empty());
+    run.exit(0);
+    next_event(&mut run.events, "status:build:Succeeded").await;
+    run.cancelled().await;
+    s.finish();
+}
+
 mod disk_full;

@@ -1908,7 +1908,7 @@ The TUI's Workflow Overview shows each step, its agent or model override, and wh
 
 ### Stuck steps
 
-If an agent without program status produces no output for the configured timeout (30 seconds by default), awman marks it stuck. New output clears the state. In yolo mode, a 60-second countdown then advances the step; otherwise the control board opens so you can choose what to do. An agent reporting `working` is not marked stuck for silence. See [Auto-advance when stuck](#auto-advance-when-stuck-yolo-mode).
+If an agent without program status produces no output for the configured timeout (30 seconds by default), awman marks it stuck. New output clears the state. In yolo mode, a 60-second countdown then advances the step. Without yolo, the control board opens so you can choose what to do when you attend the run; an unattended run (`--headless`, stdin that is not a terminal, or the API) only warns and lets the step run until its agent exits. An agent reporting `working` is not marked stuck for silence. See [Auto-advance when stuck](#auto-advance-when-stuck-yolo-mode).
 
 ---
 
@@ -1927,7 +1927,8 @@ produces no output for the configured stuck timeout (30 seconds by default),
 the engine marks that step stuck. What happens next depends on the permission mode:
 
 - **In [yolo mode](03-agent-sessions.md#--yolo):** a **60-second countdown** starts, and the workflow auto-advances when it expires.
-- **In every other mode:** the [workflow control board](#workflow-control-board-tui-only) opens automatically so you can decide what to do.
+- **In every other mode, when you attend the run:** the [workflow control board](#workflow-control-board-tui-only) opens automatically so you can decide what to do.
+- **In every other mode, when nobody attends the run** (`--headless`, stdin that is not a terminal, or the API): awman prints a warning and keeps waiting. Once the agent has produced its first output, silence alone never stops the step or changes its status: it runs until its agent exits, and that exit code decides the result. A long, quiet build or test run is therefore safe, but an agent that never reports and truly hangs waits until the run is cancelled. Use `--yolo` if a silent step should be advanced for you.
 
 Stuck detection is unified across all frontends (TUI, CLI, and API) and tracks output activity on stdout and stderr. For a non-reporting agent, any new output — even a single byte — immediately clears the stuck state. Reports take precedence: `working` suppresses silence detection, while a `done`, `blocked`, or `error` report is handled as described above. Each container is tracked independently, so one noisy agent never masks detection on its siblings.
 
@@ -1976,7 +1977,7 @@ This lets you monitor all tabs' countdown state without leaving your current wor
 - **Ctrl+S** switches to the next parallel agent whether or not the dialog is up. The dialog then shows the newly focused agent's own countdown, if it has one.
 - **Output resuming mid-countdown** clears the stuck state, cancels the countdown, and returns the tab to its normal colour.
 
-**Reports never start a countdown before the agent has worked.** An agent that reports `idle` or `done` while it is still starting up does not arm a countdown or advance the step; awman waits until it has seen the agent actually work in that execution. There is no startup delay to wait out. An agent that reports `idle` or `done` at startup and never starts working is treated like a silent agent: once the stuck timeout passes without output, the usual silence countdown (or stuck notice) applies, so an unattended run never waits forever. In an interactive final parallel group, a member that has only reported `idle` or `done` at startup is not yet ready for review. Each new execution (a retried step, a replacement agent or an `on_failure` attempt) starts fresh, so a previous run's dismissal or working state never carries over. Blocked and error reports are never held back.
+**Reports never start a countdown before the agent has worked.** An agent that reports `idle` or `done` while it is still starting up does not arm a countdown or advance the step; awman waits until it has seen the agent actually work in that execution. There is no startup delay to wait out. An agent that reports `idle` or `done` at startup and never starts working is treated like a silent agent: once the stuck timeout passes without output, the usual silence countdown (or stuck notice) applies, so an unattended `--yolo` run never waits forever. In an interactive final parallel group, a member that has only reported `idle` or `done` at startup is not yet ready for review. Each new execution (a retried step, a replacement agent or an `on_failure` attempt) starts fresh, so a previous run's dismissal or working state never carries over. Blocked and error reports are never held back.
 
 **When the countdown expires:**
 

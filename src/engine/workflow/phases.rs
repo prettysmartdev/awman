@@ -1110,8 +1110,7 @@ impl WorkflowEngine {
         // reports then end its wait, never a person. An attended run without
         // yolo leaves the agent to its user.
         let events = frontend::watch_sequential_agent(self.frontend.as_mut(), &exec);
-        let attended = !self.non_interactive && self.frontend.supports_interactive_recovery();
-        let mut stuck_rx = (self.yolo || !attended).then_some(events);
+        let mut stuck_rx = (self.yolo || !self.attended()).then_some(events);
 
         let (wait_tx, mut wait_rx) =
             tokio::sync::oneshot::channel::<Result<AgentExitInfo, EngineError>>();
