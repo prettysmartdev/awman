@@ -6,7 +6,7 @@ use awman::{
         oci_identity::OciPlatform,
     },
     engine::{
-        conformance::registry::{RegistryWorld, HOST_TAG, REPOSITORY},
+        conformance::registry::{RegistryWorld, HOST_TAG},
         oci::{
             AcquireLimits, AcquirePolicy, AcquireRequest, CachingAcquirer, DiskSpace, ImageAcquirer,
         },
@@ -61,7 +61,7 @@ fn pull(
         tag: "proxy-source:latest".into(),
         source: ImageSourceSpec::Registry {
             registry: Some(registry.clone()),
-            reference: Some(format!("{REPOSITORY}:{HOST_TAG}")),
+            reference: Some(format!("{}:{HOST_TAG}", world.repository())),
         },
         platform: OciPlatform::host_linux(),
         policy: AcquirePolicy::Refresh,

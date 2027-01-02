@@ -21,7 +21,7 @@ use crate::engine::oci::{
     AcquireLimits, AcquirePolicy, AcquireRequest, CachingAcquirer, DiskSpace, ImageAcquirer,
 };
 
-/// The repository the suite pulls from on the world's registry.
+/// Default repository; worlds over a shared registry can own separate namespaces.
 pub const REPOSITORY: &str = "awman-conformance/image";
 /// Tag of an image published for the host platform.
 pub const HOST_TAG: &str = "host";
@@ -47,15 +47,19 @@ pub trait RegistryWorld {
     fn env(&self) -> EnvSnapshot;
     /// `host:port` of the registry.
     fn registry(&self) -> String;
+    /// Repository owned by this world. Shared services can isolate each world.
+    fn repository(&self) -> &str {
+        REPOSITORY
+    }
     /// How awman must reach it (plain HTTP for a loopback registry, CA...).
     fn host_config(&self) -> RegistryHostConfig;
     /// A private state directory for awman's cache.
     fn state_dir(&self) -> PathBuf;
     /// Publish a single-layer image for the host platform under
-    /// [`REPOSITORY`]:[`HOST_TAG`].
+    /// [`Self::repository`]:[`HOST_TAG`].
     fn given_host_image(&self) -> PublishedImage;
     /// Publish an image for a platform other than the host's under
-    /// [`REPOSITORY`]:[`FOREIGN_TAG`].
+    /// [`Self::repository`]:[`FOREIGN_TAG`].
     fn given_foreign_image(&self);
     /// How many requests the registry has served so far.
     fn requests_served(&self) -> usize;
@@ -91,7 +95,7 @@ fn request(world: &dyn RegistryWorld, tag: &str, policy: AcquirePolicy) -> Acqui
         tag: format!("awman-conformance-{tag}:latest"),
         source: ImageSourceSpec::Registry {
             registry: Some(registry.clone()),
-            reference: Some(format!("{REPOSITORY}:{tag}")),
+            reference: Some(format!("{}:{tag}", world.repository())),
         },
         platform: OciPlatform::host_linux(),
         policy,

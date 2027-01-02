@@ -13,6 +13,7 @@
 //!   update-golden [--suite <id>]          rewrite golden files / snapshots
 pub(crate) mod isolation;
 mod kit;
+mod prepared_archive;
 #[allow(dead_code)] // Shared production reservation protocol, also compiled by artifact tests.
 #[path = "../../tests/artifact/support/runtime_owned.rs"]
 pub(crate) mod runtime_owned;
@@ -686,10 +687,16 @@ fn run_suites(root: &Path, o: &Options) -> Result<ExitCode> {
     let mut failed = Vec::new();
     let mut prerequisite_only = true;
     let mut records = Vec::new();
+    let prepared = o
+        .archive
+        .as_deref()
+        .filter(|_| nextest && o.runner == Runner::Nextest)
+        .map(|archive| prepared_archive::Prepared::extract(root, archive, &isolation))
+        .transpose()?;
     for inv in invocations(&chosen)? {
         let features = package_features(&features, &inv.package);
         let mut command = match o.runner {
-            Runner::Nextest => nextest_command(root, &inv, &features, o)?,
+            Runner::Nextest => nextest_command(root, &inv, &features, o, prepared.as_ref())?,
             Runner::Libtest => libtest_command(&inv, &chosen, &features)?,
         };
         command.env("PATH", tool_path(root));
@@ -861,6 +868,7 @@ fn nextest_command(
     inv: &Invocation,
     features: &[String],
     o: &Options,
+    prepared: Option<&prepared_archive::Prepared>,
 ) -> Result<Command> {
     let mut c = Command::new("cargo");
     c.current_dir(root).args([
@@ -872,13 +880,14 @@ fn nextest_command(
         "--no-tests",
         "fail",
     ]);
-    match &o.archive {
-        Some(archive) => {
+    match (&o.archive, prepared) {
+        (Some(_), Some(prepared)) => prepared.select(&mut c, root),
+        (Some(archive), None) => {
             c.arg("--archive-file")
                 .arg(archive)
                 .args(["--workspace-remap", "."]);
         }
-        None => {
+        (None, _) => {
             c.args(["--locked", "-p", &inv.package]);
             for t in &inv.targets {
                 c.args(target_flags(t)?);
@@ -1204,7 +1213,7 @@ fn update_golden(root: &Path, o: &Options) -> Result<ExitCode> {
     let mut code = 0;
     for inv in invocations(&chosen)? {
         let features = package_features(&features, &inv.package);
-        let mut c = nextest_command(root, &inv, &features, &o2)?;
+        let mut c = nextest_command(root, &inv, &features, &o2, None)?;
         c.env("PATH", tool_path(root))
             .env("INSTA_UPDATE", "always")
             .env("AWMAN_UPDATE_GOLDEN", "1")
@@ -1574,6 +1583,7 @@ mod tests {
                     test_threads: Some(1),
                     ..Default::default()
                 },
+                None,
             )
             .unwrap();
             let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();

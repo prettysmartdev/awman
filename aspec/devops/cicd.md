@@ -277,6 +277,10 @@ reports, plus:
   product failures; each run retains `seeded-defects.evidence`. Compiler
   failures, stale inputs, surviving defects, pipeline faults and blocked
   infrastructure are non-passing outcomes, never detected defects.
+  Its 60-minute job budget includes cold compilation, every registered patch's
+  clean baseline, expected-red and restored suites, and checkout cleanup.
+  Individual test deadlines and complete per-phase inventories are unchanged;
+  retained phase evidence from a cancelled producer does not pass the check.
 - `mutation`: `cargo-mutants` on `src/data` and `src/command`, sampled. Freeze
   the complete daily sample early, using the immutable workflow invocation's
   UTC creation date rather than the queued worker's clock. Keep that timestamp

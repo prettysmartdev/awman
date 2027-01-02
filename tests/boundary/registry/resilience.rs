@@ -9,7 +9,7 @@ use awman::{
         oci_identity::OciPlatform,
     },
     engine::{
-        conformance::registry::{PublishedImage, RegistryWorld, HOST_TAG, REPOSITORY},
+        conformance::registry::{PublishedImage, RegistryWorld, HOST_TAG},
         oci::{
             AcquireLimits, AcquirePolicy, AcquireProgress, AcquireRequest, CachingAcquirer,
             CancelToken, DiskSpace, ImageAcquirer, RetryPolicy,
@@ -30,7 +30,7 @@ impl DiskSpace for Space {
         Some(u64::MAX)
     }
 }
-fn prepare(id: &'static str) -> (TestSandbox, SocketAddr, PublishedImage) {
+fn prepare(id: &'static str) -> (TestSandbox, SocketAddr, String, PublishedImage) {
     let mut s = support::sandbox(id);
     s.env_mut()
         .set("AWMAN_REGISTRY_TEST_USER", "awman-test-user");
@@ -42,12 +42,14 @@ fn prepare(id: &'static str) -> (TestSandbox, SocketAddr, PublishedImage) {
     let registry = s.require::<LocalRegistry>();
     let world = RealRegistryWorld::new(&s, registry.addr);
     let image = world.given_host_image();
+    let repository = world.repository().to_owned();
     drop(world);
-    (s, registry.addr, image)
+    (s, registry.addr, repository, image)
 }
 fn pull(
     s: &TestSandbox,
     endpoint: &Endpoint,
+    repository: &str,
     deadline: Duration,
 ) -> (CachingAcquirer, AcquireRequest) {
     let registry = endpoint.addr.to_string();
@@ -70,7 +72,7 @@ fn pull(
         tag: "fault-source:latest".into(),
         source: ImageSourceSpec::Registry {
             registry: Some(registry.clone()),
-            reference: Some(format!("{REPOSITORY}:{HOST_TAG}")),
+            reference: Some(format!("{repository}:{HOST_TAG}")),
         },
         platform: OciPlatform::host_linux(),
         policy: AcquirePolicy::Refresh,
@@ -117,10 +119,10 @@ fn no_cached_success(
 
 #[test]
 fn bearer_token_expiring_between_manifest_and_blob_is_renewed() {
-    let (s, registry, image) =
+    let (s, registry, repository, image) =
         prepare("registry::resilience::bearer_token_expiring_between_manifest_and_blob_is_renewed");
-    let endpoint = Endpoint::start(&s, registry, Fault::BearerExpiry);
-    let (acquirer, request) = pull(&s, &endpoint, Duration::from_secs(10));
+    let endpoint = Endpoint::start(&s, registry, Fault::BearerExpiry, &repository);
+    let (acquirer, request) = pull(&s, &endpoint, &repository, Duration::from_secs(10));
     let acquired = acquirer.acquire(&request, &mut |_| {}).unwrap();
     assert_eq!(
         acquired.identity.config_digest.as_str(),
@@ -141,9 +143,9 @@ fn transient_server_errors_and_mid_blob_disconnect_retry_the_same_source() {
         (Fault::Unavailable(2), "registry::resilience::transient_server_errors_and_mid_blob_disconnect_retry_the_same_source"),
         (Fault::DisconnectBlob, "registry::resilience::transient_server_errors_and_mid_blob_disconnect_retry_the_same_source"),
     ] {
-        let (s, registry, image) = prepare(id);
-        let endpoint = Endpoint::start(&s, registry, fault);
-        let (acquirer, request) = pull(&s, &endpoint, Duration::from_secs(10));
+        let (s, registry, repository, image) = prepare(id);
+        let endpoint = Endpoint::start(&s, registry, fault, &repository);
+        let (acquirer, request) = pull(&s, &endpoint, &repository, Duration::from_secs(10));
         let acquired = acquirer.acquire(&request, &mut |_| {}).unwrap();
         assert_eq!(acquired.identity.config_digest.as_str(), image.config_digest);
         assert!(endpoint.requests.load(Ordering::SeqCst) >= 5, "transfer did not retry");
@@ -164,9 +166,9 @@ fn retry_exhaustion_and_bad_digest_never_publish_partial_images() {
             "registry::resilience::retry_exhaustion_and_bad_digest_never_publish_partial_images",
         ),
     ] {
-        let (s, registry, _) = prepare(id);
-        let endpoint = Endpoint::start(&s, registry, fault);
-        let (acquirer, request) = pull(&s, &endpoint, Duration::from_secs(10));
+        let (s, registry, repository, _) = prepare(id);
+        let endpoint = Endpoint::start(&s, registry, fault, &repository);
+        let (acquirer, request) = pull(&s, &endpoint, &repository, Duration::from_secs(10));
         no_cached_success(&acquirer, &request);
         match fault {
             Fault::Unavailable(_) => assert_eq!(
@@ -189,11 +191,11 @@ fn retry_exhaustion_and_bad_digest_never_publish_partial_images() {
 }
 #[test]
 fn stalled_blob_obeys_the_overall_deadline_without_publishing_success() {
-    let (s, registry, _) = prepare(
+    let (s, registry, repository, _) = prepare(
         "registry::resilience::stalled_blob_obeys_the_overall_deadline_without_publishing_success",
     );
-    let endpoint = Endpoint::start(&s, registry, Fault::StallBlob);
-    let (acquirer, request) = pull(&s, &endpoint, Duration::from_secs(1));
+    let endpoint = Endpoint::start(&s, registry, Fault::StallBlob, &repository);
+    let (acquirer, request) = pull(&s, &endpoint, &repository, Duration::from_secs(1));
     let start = Instant::now();
     let error = no_cached_success(&acquirer, &request);
     assert!(error.to_string().contains("deadline"), "{error}");
@@ -207,11 +209,11 @@ fn stalled_blob_obeys_the_overall_deadline_without_publishing_success() {
 }
 #[test]
 fn cancellation_interrupts_a_stalled_blob_without_publishing_success() {
-    let (s, registry, _) = prepare(
+    let (s, registry, repository, _) = prepare(
         "registry::resilience::cancellation_interrupts_a_stalled_blob_without_publishing_success",
     );
-    let endpoint = Endpoint::start(&s, registry, Fault::StallBlob);
-    let (acquirer, request) = pull(&s, &endpoint, Duration::from_secs(10));
+    let endpoint = Endpoint::start(&s, registry, Fault::StallBlob, &repository);
+    let (acquirer, request) = pull(&s, &endpoint, &repository, Duration::from_secs(10));
     let token = CancelToken::new();
     let acquirer = acquirer.with_cancel(token.clone());
     std::thread::scope(|scope| {

@@ -182,7 +182,7 @@ const HEAD: &str = r####"  full:
   seeded-defects:
     name: Seeded defects (each must turn its cell red)
     runs-on: @@RUNS_ON@@
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
 @@CHECKOUT@@
 @@RUST@@

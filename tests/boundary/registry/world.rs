@@ -4,8 +4,8 @@
 //! forwarder so the suite can tell whether a request was made.
 //!
 //! Published repositories are left in the job's registry (it is the job's
-//! own throwaway container); every image the suite publishes is
-//! content-addressed, so a second run is idempotent.
+//! own throwaway service). Each world owns its repository namespace: even
+//! identical concurrent tag updates can expose a partially written tag link.
 
 use super::client::{request, Reply};
 use super::proxy::CountingProxy;
@@ -24,6 +24,8 @@ use crate::support;
 
 pub struct RealRegistryWorld<'a> {
     sandbox: &'a TestSandbox,
+    repository: String,
+    state: PathBuf,
     upstream: SocketAddr,
     proxy: RefCell<CountingProxy>,
     states: Cell<usize>,
@@ -33,9 +35,14 @@ pub struct RealRegistryWorld<'a> {
 
 impl<'a> RealRegistryWorld<'a> {
     pub fn new(sandbox: &'a TestSandbox, upstream: SocketAddr) -> RealRegistryWorld<'a> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let state = sandbox.root().join(format!("registry-world-{id}"));
+        std::fs::create_dir(&state).unwrap();
         let proxy = CountingProxy::start(sandbox.ports().tcp_listener(), upstream);
         RealRegistryWorld {
             sandbox,
+            repository: format!("{REPOSITORY}/world-{id}"),
+            state,
             upstream,
             proxy: RefCell::new(proxy),
             states: Cell::new(0),
@@ -69,7 +76,7 @@ impl<'a> RealRegistryWorld<'a> {
     fn upload_blob(&self, digest: &str, bytes: &[u8]) {
         let started = self.call(
             "POST",
-            &format!("/v2/{REPOSITORY}/blobs/uploads/"),
+            &format!("/v2/{}/blobs/uploads/", self.repository),
             &[],
             b"",
         );
@@ -105,15 +112,19 @@ impl<'a> RealRegistryWorld<'a> {
         }
         let put = self.call(
             "PUT",
-            &format!("/v2/{REPOSITORY}/manifests/{tag}"),
+            &format!("/v2/{}/manifests/{tag}", self.repository),
             &[("Content-Type", image.manifest.media_type.as_str())],
             &image.manifest.bytes,
         );
-        assert_eq!(put.status, 201, "publishing {REPOSITORY}:{tag}");
+        assert_eq!(put.status, 201, "publishing {}:{tag}", self.repository);
     }
 }
 
 impl RegistryWorld for RealRegistryWorld<'_> {
+    fn repository(&self) -> &str {
+        &self.repository
+    }
+
     fn subject(&self) -> String {
         format!("OCI registry (real, {})", self.upstream)
     }
@@ -152,7 +163,7 @@ impl RegistryWorld for RealRegistryWorld<'_> {
     fn state_dir(&self) -> PathBuf {
         let n = self.states.get() + 1;
         self.states.set(n);
-        let dir = self.sandbox.root().join(format!("registry-state-{n}"));
+        let dir = self.state.join(format!("registry-state-{n}"));
         std::fs::create_dir_all(&dir)
             .unwrap_or_else(|e| panic!("BLOCKED[tempdir]: {}: {e}", dir.display()));
         dir
@@ -186,4 +197,79 @@ impl RegistryWorld for RealRegistryWorld<'_> {
     fn cleanup(&self) {
         self.proxy.borrow_mut().stop();
     }
+}
+
+#[test]
+fn two_worlds_do_not_overwrite_each_others_tag() {
+    use awman::{
+        data::{config::image_source::ImageSourceSpec, oci_identity::OciPlatform},
+        engine::oci::{
+            AcquireLimits, AcquirePolicy, AcquireRequest, CachingAcquirer, DiskSpace, ImageAcquirer,
+        },
+    };
+    use awman_test_support::capability::LocalRegistry;
+    use std::sync::Arc;
+    struct Space;
+    impl DiskSpace for Space {
+        fn available(&self, _: &std::path::Path) -> Option<u64> {
+            Some(u64::MAX)
+        }
+    }
+    let sandbox = support::sandbox("registry::world::two_worlds_do_not_overwrite_each_others_tag");
+    let registry = sandbox.require::<LocalRegistry>();
+    let worlds = [
+        RealRegistryWorld::new(&sandbox, registry.addr),
+        RealRegistryWorld::new(&sandbox, registry.addr),
+    ];
+    let images = [
+        OciImageBuilder::new()
+            .layer(&[("world", b"left")])
+            .gzip(true)
+            .build(),
+        OciImageBuilder::new()
+            .layer(&[("world", b"right")])
+            .gzip(true)
+            .build(),
+    ];
+    assert_ne!(images[0].manifest.digest, images[1].manifest.digest);
+    // Deliberately interleave publication before either acquisition. A shared
+    // tag deterministically returns the other world's image, even if the
+    // registry happens to make each individual tag update atomic.
+    for (world, image) in worlds.iter().zip(&images) {
+        world.publish(HOST_TAG, image);
+    }
+    for (world, image) in worlds.iter().zip(&images) {
+        let registry = world.registry();
+        let acquirer = CachingAcquirer::new(
+            &world.state_dir(),
+            AcquireLimits {
+                min_free_bytes: 0,
+                ..AcquireLimits::default()
+            },
+            world.env(),
+            Arc::new(Space),
+        );
+        let request = AcquireRequest {
+            tag: "world-isolation:latest".into(),
+            source: ImageSourceSpec::Registry {
+                registry: Some(registry.clone()),
+                reference: Some(format!("{}:{HOST_TAG}", world.repository())),
+            },
+            platform: OciPlatform::host_linux(),
+            policy: AcquirePolicy::Refresh,
+            registries: [(registry, world.host_config())].into(),
+        };
+        let acquired = acquirer.acquire(&request, &mut |_| {}).unwrap();
+        assert_eq!(
+            acquired.identity.manifest_digest.as_str(),
+            image.manifest.digest.as_str(),
+            "another world overwrote this world's tag"
+        );
+        assert_eq!(
+            acquired.identity.config_digest.as_str(),
+            image.config.digest.as_str()
+        );
+    }
+    drop(worlds);
+    sandbox.finish();
 }

@@ -1164,6 +1164,9 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
 pub struct PullHandleAdapter<F: ApiCommandFrontendFactory + 'static>(pub Arc<PullController<F>>);
 #[async_trait::async_trait]
 impl<F: ApiCommandFrontendFactory + 'static> PullHandle for PullHandleAdapter<F> {
+    fn initial_recovery_complete(&self) -> bool {
+        self.0.registered_once.load(Ordering::SeqCst)
+    }
     fn touch_foreground(&self, id: &crate::data::ids::LeaseId) {
         if let Some(active) = self.0.active.lock().unwrap().get(id.as_str()) {
             let mut seen = active.foreground_seen.lock().unwrap();

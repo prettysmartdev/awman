@@ -134,6 +134,11 @@ impl From<WireError> for WorkerError {
 /// still answer from config and the lease store.
 #[async_trait::async_trait]
 pub trait PullHandle: Send + Sync {
+    /// Startup recovery and the first registration pass have completed. Hosts
+    /// arranging an already-running command must wait for this before doing so.
+    fn initial_recovery_complete(&self) -> bool {
+        false
+    }
     /// An owner-local foreground lease poll renews the execution owner's liveness.
     fn touch_foreground(&self, _id: &LeaseId) {}
     /// Cancel all owned leases, including preparation before a job row exists.

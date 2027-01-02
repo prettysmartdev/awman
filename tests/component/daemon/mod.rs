@@ -24,6 +24,7 @@ mod contexts;
 mod cancel_cleanup;
 mod kill_points;
 pub(crate) mod lease_exec;
+mod recovery_readiness;
 mod restart_recovery;
 mod session_leases;
 mod workflow_context;

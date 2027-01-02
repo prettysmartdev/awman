@@ -150,6 +150,16 @@ async fn a_container_that_ignores_sigterm_is_gone_two_seconds_after_its_lease() 
     claim.finish();
 
     // A command whose worker does nothing more: only its lease ends it.
+    // Bootstrap starts the pool asynchronously. Arranging an unowned running
+    // row before its recovery pass makes that row an interrupted old command,
+    // and recovery can settle even the Docker CLI arranging its container.
+    let pull = daemon.pull_handle().unwrap();
+    wait_for_async(
+        "initial worker recovery",
+        Duration::from_secs(10),
+        || async { pull.initial_recovery_complete().then_some(()) },
+    )
+    .await;
     let worker = daemon.worker();
     let store = &worker.store;
     let (session, command) = (WorkerSessionId::new(), CommandId::new());

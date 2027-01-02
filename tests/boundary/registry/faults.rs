@@ -32,7 +32,8 @@ pub struct Endpoint {
     thread: Option<JoinHandle<()>>,
 }
 impl Endpoint {
-    pub fn start(s: &TestSandbox, upstream: SocketAddr, fault: Fault) -> Self {
+    pub fn start(s: &TestSandbox, upstream: SocketAddr, fault: Fault, repository: &str) -> Self {
+        let repository = repository.to_owned();
         let listener = s.ports().tcp_listener();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -104,7 +105,7 @@ impl Endpoint {
                     let expired = path.contains("/blobs/")
                         && authorization == Some("Bearer test-secret-token-1");
                     if authorization.is_none() || expired {
-                        let challenge = format!("Bearer realm=\"http://{addr}/token\",service=\"awman-test\",scope=\"repository:awman-conformance/image:pull\"");
+                        let challenge = format!("Bearer realm=\"http://{addr}/token\",service=\"awman-test\",scope=\"repository:{repository}:pull\"");
                         let _ = respond(&mut stream, 401, &[("WWW-Authenticate", &challenge)], b"");
                         continue;
                     }

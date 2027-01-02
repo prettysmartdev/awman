@@ -84,6 +84,13 @@ the fixture's handle alone does not prove that its worker or blocking authority
 operations have finished. Shutdown completion is shared across waiters; it does not
 add host-ping triggers or weaken credential, ownership or leak assertions.
 
+Real registry worlds sharing a granted loopback service use separate repository
+namespaces and private cache state. Content-addressed blobs do not make mutable
+tag updates safe to share: another world can overwrite the tag or expose a
+partially written registry link. Proxy and transport-fault requests use the same
+world-owned repository; retry limits, authentication and identity assertions stay
+in force.
+
 ## Capabilities
 
 The capability ids are defined in `ci/gates.toml` (`[capabilities.*]`) and
@@ -253,6 +260,12 @@ runtime exceeds the tier deadline. Preserve the assertions and deadline.
   deadline. Prefer `Ready`, `wait_for_stdout` and
   `FakeCli::wait_until_held/wait_for_calls`.
 - No other sleeping. direct `sleep` calls in test code are rejected by H3.
+
+A fixture that directly arranges an already-running worker command waits for
+`PullHandle::initial_recovery_complete` first. Bootstrap starts the worker pool
+asynchronously; its initial recovery correctly treats an unowned running row as
+interrupted. Waiting for that observed recovery boundary belongs to setup, before
+starting any lease or teardown measurement. It does not extend those assertions.
 
 ### Fakes and conformance
 
@@ -560,6 +573,12 @@ expires = "2026-12-31"
 
 The manifest runner accepts `--test-threads N` (a positive integer) to limit
 nextest parallelism without changing suite deadlines, retries or selection.
+
+An archive-backed manifest run extracts its exact archive once into fresh private
+run-owned state. Every suite's expected listing and execution use that payload's
+Cargo and binary metadata, with the workspace remapped to the checked-out source.
+They retain separate selections and fresh JUnit evidence. Missing payload metadata
+fails the run; it never builds the checkout or reuses another invocation's payload.
 
 Nightly mutation selects the UTC day from the immutable workflow invocation's
 creation timestamp, retains that timestamp and freezes the existing 1/40 sample

@@ -67,7 +67,7 @@ fn a_private_ca_registry_conforms_to_the_acquirer_contract() {
 fn private_registry_rejects_wrong_credentials_without_publishing_cached_success() {
     use awman::data::config::image_source::ImageSourceSpec;
     use awman::data::oci_identity::OciPlatform;
-    use awman::engine::conformance::registry::{RegistryWorld, HOST_TAG, REPOSITORY};
+    use awman::engine::conformance::registry::{RegistryWorld, HOST_TAG};
     use awman::engine::oci::{
         AcquireLimits, AcquirePolicy, AcquireProgress, AcquireRequest, CachingAcquirer, DiskSpace,
         ImageAcquirer,
@@ -105,7 +105,7 @@ fn private_registry_rejects_wrong_credentials_without_publishing_cached_success(
         tag: "private-registry:latest".into(),
         source: ImageSourceSpec::Registry {
             registry: Some(registry.clone()),
-            reference: Some(format!("{REPOSITORY}:{HOST_TAG}")),
+            reference: Some(format!("{}:{HOST_TAG}", world.repository())),
         },
         platform: OciPlatform::host_linux(),
         policy: AcquirePolicy::Refresh,
