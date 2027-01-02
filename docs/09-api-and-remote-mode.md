@@ -552,7 +552,7 @@ Force non-interactive mode even when a TTY is available. Useful for:
 
 ### Yolo mode in headless contexts
 
-`--yolo` works without a terminal, and its stuck detection keeps unattended runs from stalling: when a step produces no output for the stuck timeout (`agents.stuckTimeout`, default `30s`), a 60-second countdown starts, reported on stderr every 10 seconds, and the step advances when it expires.
+`--yolo` works without a terminal, and its stuck detection keeps unattended runs from stalling: when a step produces no output for the stuck timeout (`agents.stuckTimeout`, default `30s`), a 60-second countdown starts, reported on stderr every 10 seconds, and the step advances when it expires. Without `--yolo`, silence only produces a warning: the step runs until its agent exits, and that exit code decides its result.
 
 A setup or teardown [`on_failure` agent](05-workflows.md#step-remediation-with-on_failure) that reports its status is stopped 10 seconds after it reports `done`, in every headless run, and the failed step is then retried. With `--yolo`, one that does not report is also stopped after 90 seconds without output (30 seconds of silence, then the 60-second countdown); without it, a quiet agent is left to finish.
 
