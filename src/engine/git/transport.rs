@@ -429,24 +429,27 @@ impl TransportGuard {
         input: Option<StdinWriter<'_>>,
     ) -> Result<Output> {
         self.check()?;
-        let io = |e| EngineError::Git(format!("local Git process: {e}"));
-        let mut stdout = tempfile::tempfile().map_err(io)?;
-        let mut stderr = tempfile::tempfile().map_err(io)?;
+        // An OS error alone does not say what was refused.
+        let io = |step: &'static str| {
+            move |e: std::io::Error| EngineError::Git(format!("local Git process: {step}: {e}"))
+        };
+        let mut stdout = tempfile::tempfile().map_err(io("create an output file"))?;
+        let mut stderr = tempfile::tempfile().map_err(io("create an output file"))?;
         // Git's reason has to be readable also when it is a full disk.
         stderr
             .write_all(&[0; STDERR_RESERVE])
             .and_then(|()| stderr.rewind())
-            .map_err(io)?;
+            .map_err(io("reserve space for its errors"))?;
         command
             .stdin(input.as_ref().map_or_else(Stdio::null, |_| Stdio::piped()))
-            .stdout(stdout.try_clone().map_err(io)?)
-            .stderr(stderr.try_clone().map_err(io)?);
+            .stdout(stdout.try_clone().map_err(io("share an output file"))?)
+            .stderr(stderr.try_clone().map_err(io("share an output file"))?);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let (mut child, job) = spawn_contained(command).map_err(io)?;
+        let (mut child, job) = spawn_contained(command).map_err(io("start Git"))?;
         let mut job = Some(job);
         let start = std::time::Instant::now();
         let end = start + self.remaining_timeout();
@@ -470,11 +473,11 @@ impl TransportGuard {
                     drop(job.take());
                     let _ = child.wait();
                     #[cfg(target_os = "linux")]
-                    wait_for_killed_group(child.id()).map_err(io)?;
+                    wait_for_killed_group(child.id()).map_err(io("stop Git"))?;
                     self.check()?;
                     return Err(EngineError::GitLocalTimeout);
                 }
-                if let Some(status) = child.try_wait().map_err(io)? {
+                if let Some(status) = child.try_wait().map_err(io("wait for Git"))? {
                     break status;
                 }
                 host_command::pause(start);
@@ -489,7 +492,7 @@ impl TransportGuard {
         // A process that stopped reading reports why through its own status.
         if let Err(error) = written {
             if status.success() || error.kind() != std::io::ErrorKind::BrokenPipe {
-                return Err(io(error));
+                return Err(io("write its input")(error));
             }
         }
         drop(job);
@@ -498,13 +501,13 @@ impl TransportGuard {
         stdout
             .rewind()
             .and_then(|_| stdout.read_to_end(&mut out))
-            .map_err(io)?;
+            .map_err(io("read its output"))?;
         // The process shares the position in the file.
-        let length = stderr.stream_position().map_err(io)?;
+        let length = stderr.stream_position().map_err(io("read its errors"))?;
         stderr
             .rewind()
             .and_then(|_| (&mut stderr).take(length).read_to_end(&mut err))
-            .map_err(io)?;
+            .map_err(io("read its errors"))?;
         Ok(Output {
             status,
             stdout: out,
