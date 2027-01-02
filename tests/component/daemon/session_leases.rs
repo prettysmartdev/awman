@@ -5,6 +5,7 @@
 use super::lease_exec::{Host, Options};
 use super::support::{Api, Served};
 use awman::command::commands::api_server::owned_runtime::command_container_prefix;
+use awman::data::command_cleanups::CommandCleanupStore;
 use awman::data::command_status::{CancelReason, OnRestart};
 use awman::data::fs::api_db::{CommandTerms, SqliteSessionStore};
 use awman::data::fs::api_paths::ApiPaths;
@@ -583,10 +584,15 @@ async fn a_session_answers_while_the_runtime_hangs() {
     assert_eq!(w.claim(&id, lease(2, LONG)).await.0, 200);
     assert!(asked.elapsed() < Duration::from_secs(5), "it waited for it");
     let pending = (409, "session_cleanup_pending");
+    // Until then a command is accepted and waits, so none is sent to find out.
+    let store = w.host.api().api.worker.as_ref().unwrap().store.clone();
+    let cleanups = CommandCleanupStore::new(store);
     wait_for_async("the stop is not confirmed", PATIENCE, || async {
-        (code(&w.submit(&id, Some(2)).await) == pending).then_some(())
+        let rows = cleanups.list().unwrap();
+        rows.iter().any(|row| row.stuck).then_some(())
     })
     .await;
+    assert_eq!(code(&w.submit(&id, Some(2)).await), pending);
     let retried = prompt(&id, Some(2));
     let refused = w.submit_with_key("refused-for-now", &retried).await;
     assert_eq!(code(&refused), pending);
@@ -599,11 +605,14 @@ async fn a_session_answers_while_the_runtime_hangs() {
     docker.release();
     w.assert_cancelled(&command, "lease_released").await;
     // The refusal passed, so the same key does not repeat it.
-    wait_for_async("the same request is accepted", PATIENCE, || async {
-        let answer = w.submit_with_key("refused-for-now", &retried).await;
-        (answer.0 == 202).then_some(())
+    let next = wait_for_async("the same request is accepted", PATIENCE, || async {
+        let (status, answer) = w.submit_with_key("refused-for-now", &retried).await;
+        (status == 202).then(|| answer["id"].as_str().unwrap().to_owned())
     })
     .await;
+    // A shutdown cancels a command that runs, but does not wait for the
+    // runtime call that it is in.
+    assert_eq!(w.ended(&next).await["status"], "done");
     w.finish().await;
 }
 
