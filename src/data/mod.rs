@@ -44,6 +44,7 @@ pub mod oci_identity;
 pub mod oci_source_key;
 pub mod program_status;
 pub mod prompt;
+pub mod push_recovery;
 pub mod ready_image;
 pub mod ready_phase;
 pub mod ready_summary;

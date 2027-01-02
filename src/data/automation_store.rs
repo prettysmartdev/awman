@@ -665,11 +665,15 @@ params![
         .transpose()?
         .unwrap_or_default();
     command.automation = Some(assurance.clone());
-    let subcommand: String = c.query_row(
-        "SELECT subcommand FROM commands WHERE id=?",
+    let (subcommand, pushes): (String, bool) = c.query_row(
+        "SELECT subcommand, EXISTS(SELECT 1 FROM sessions s WHERE s.id=commands.session_id AND s.session_type='remote' AND s.push=1) FROM commands WHERE id=?",
         [&e.command_id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    if pushes {
+        // Nothing is pushed before the execution has ended.
+        command.pushed = Some(None);
+    }
     command.final_message = if subcommand == "exec prompt" {
         c.query_row("SELECT CASE WHEN json_extract(result_json,'$.status')='completed' AND json_extract(result_json,'$.completion_verified')=1 THEN json_extract(result_json,'$.final_message') ELSE NULL END FROM agent_turns WHERE execution_id=? AND result_json IS NOT NULL ORDER BY ordinal DESC LIMIT 1", [id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten()
     } else {
@@ -884,7 +888,7 @@ EXEC_COLUMNS,
 &record,
 &[])?;
             cas(conn.execute(
-"UPDATE commands SET active_execution_id=?,result=CASE WHEN result IS NULL THEN NULL ELSE json_remove(result,'$.automation','$.final_message') END WHERE id=? AND attempt=?",
+"UPDATE commands SET active_execution_id=?,result=CASE WHEN result IS NULL THEN NULL ELSE json_remove(result,'$.automation','$.final_message','$.exit_code','$.pushed') END WHERE id=? AND attempt=?",
 params![
     record.execution_id,
     record.command_id,
@@ -1229,13 +1233,16 @@ params![
     ) -> Result<()> {
         self.transaction(|c| finish_record(c, id, assurance, failure, false))
     }
-    /// Freeze the terminal snapshot and command assurance in the same transaction.
+    /// Freeze the terminal snapshot and command assurance in the same
+    /// transaction, with the provider's exit code if it was seen: a restart
+    /// must not take a run that failed for one that ended well.
     pub fn finish_execution_at(
         &self,
         snapshot: &AutomationSnapshot,
         assurance: &CommandAutomationResult,
         failure: Option<&AutomationFailure>,
         projection: Option<&LifecycleProjection>,
+        exit_code: Option<i32>,
     ) -> Result<()> {
         self.transaction(|c| {
             let expected = snapshot
@@ -1243,7 +1250,14 @@ params![
                 .checked_sub(1)
                 .ok_or_else(|| invalid("stale_revision"))?;
             transition(c, expected, snapshot, projection)?;
-            finish_record(c, &snapshot.execution_id, assurance, failure, true)
+            finish_record(c, &snapshot.execution_id, assurance, failure, true)?;
+            if let Some(exit_code) = exit_code {
+                c.execute(
+                    "UPDATE commands SET result=json_set(result,'$.exit_code',?) WHERE active_execution_id=? AND status='running'",
+                    params![exit_code, snapshot.execution_id],
+                )?;
+            }
+            Ok(())
         })
     }
     /// Uses the established command completion CAS; no second result owner.

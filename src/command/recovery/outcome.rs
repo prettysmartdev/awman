@@ -4,7 +4,7 @@ use crate::data::{command_status::OnRestart, fs::api_db::CommandRecord};
 
 /// `commands.worker_id` of a command whose owner holds a work server's lease
 /// or runs in the foreground.
-pub(super) const PULLED: &str = "pull";
+pub(crate) const PULLED: &str = "pull";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RestartOutcome {

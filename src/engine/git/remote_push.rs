@@ -834,6 +834,24 @@ impl RemotePushGit {
         guard.check()
     }
 
+    /// Whether `branch` of the remote has `sha`, at its head or below it.
+    /// Fetches the branch if it points elsewhere.
+    pub fn remote_contains(&self, branch: &str, sha: &str, guard: &TransportGuard) -> Result<bool> {
+        let mut sink = crate::data::message::RecordingMessageSink::new();
+        let Some(head) = self.remote_head(branch, &mut sink, guard)? else {
+            return Ok(false);
+        };
+        if head == sha {
+            return Ok(true);
+        }
+        let name = format!("refs/heads/{branch}");
+        let fetch = ["fetch", "--no-tags", "origin", &name];
+        self.run_transport(&fetch, &mut sink, guard)?;
+        let mut command = self.command_guarded(false, guard)?;
+        command.args(["merge-base", "--is-ancestor", sha, &head]);
+        Ok(guard.output(&mut command)?.status.success())
+    }
+
     /// Mirror a publication of `sha` to `branch` into the clone: its
     /// upstream configuration and remote-tracking ref. Used after a push
     /// and after a head check found the push had already landed (its
@@ -971,12 +989,12 @@ impl RemotePushGit {
                 .text_guarded(&["config", "--get", key], false, sink, guard)
                 .ok();
             if configured.as_deref().is_none_or(str::is_empty) {
-                let host = crate::engine::host_cli::command(&self.env, "git")
+                let mut probe = crate::engine::host_cli::command(&self.env, "git");
+                probe
                     .args(["config", "--get", key])
                     .current_dir(self.private.path())
-                    .env("GIT_DIR", ".")
-                    .output()
-                    .map_err(io)?;
+                    .env("GIT_DIR", ".");
+                let host = self.plumbing_guard(guard).output(&mut probe)?;
                 let value = String::from_utf8_lossy(&host.stdout).trim().to_string();
                 fallback_used |= value.is_empty();
                 let fallback = if key == "user.name" {

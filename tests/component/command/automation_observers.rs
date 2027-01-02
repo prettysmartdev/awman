@@ -243,6 +243,25 @@ fn spawn_reader(
     (stop, task)
 }
 
+/// After a restart, nothing else tells that an interactive run failed.
+#[tokio::test]
+async fn the_exit_code_of_an_interactive_run_is_stored_with_its_end() {
+    let host = Host::new(
+        "command::automation_observers::the_exit_code_of_an_interactive_run_is_stored_with_its_end",
+    );
+    let owned = interactive(&host, &ExecutionId::new());
+    owned.finish_deferred(ExitFacts {
+        exit_code: Some(7),
+        wait_error: None,
+        output_status: OutputStatus::Complete,
+        cleanup_status: CleanupStatus::Complete,
+    });
+    let command = host.db.get_command(host.command.as_str()).unwrap().unwrap();
+    assert_eq!(command.status.as_str(), "running");
+    let result: serde_json::Value = serde_json::from_str(&command.result.unwrap()).unwrap();
+    assert_eq!(result["exit_code"], 7);
+}
+
 #[tokio::test]
 async fn guest_channel_mount_reader_and_controller_establish_full_and_drain_the_tail() {
     let host = Host::new(

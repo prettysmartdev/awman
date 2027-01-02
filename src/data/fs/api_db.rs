@@ -713,6 +713,20 @@ impl SqliteSessionStore {
     }
 
     fn migrate(conn: &Connection) -> Result<(), DataError> {
+        // One commit for the additive part: a commit of its own for each
+        // statement syncs a new database to disk dozens of times. IMMEDIATE,
+        // so that a second opener waits for the write lock.
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        Self::migrate_additive(&tx)?;
+        tx.commit()?;
+        // These two manage their own transactions.
+        crate::data::automation_store::migrate(conn)?;
+        crate::data::fs::schema_version::migrate_ids(conn)?;
+        Ok(())
+    }
+
+    fn migrate_additive(conn: &Connection) -> Result<(), DataError> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sessions (
                 id         TEXT PRIMARY KEY,
@@ -842,9 +856,7 @@ impl SqliteSessionStore {
         crate::data::worker::lease_store::migrate(conn)?;
         crate::data::command_cleanups::migrate(conn)?;
         crate::data::session_snapshots::migrate(conn)?;
-        crate::data::automation_store::migrate(conn)?;
-        crate::data::fs::schema_version::migrate_ids(conn)?;
-        Ok(())
+        crate::data::push_recovery::migrate(conn)
     }
 
     pub(in crate::data) fn add_column_if_missing(
@@ -1862,7 +1874,8 @@ impl SqliteSessionStore {
         let conn = self.lock();
         crate::data::automation_store::validate_command_result(&conn, id, result_json)?;
         let changed = conn.execute(
-            "UPDATE commands SET status = ?1, exit_code = ?2, finished_at = COALESCE(finished_at, ?3), result = ?4
+            "UPDATE commands SET status = ?1, exit_code = ?2, finished_at = COALESCE(finished_at, ?3), result = ?4,
+                 push_recovery_attempt = NULL
              WHERE id = ?5 AND (active_execution_id IS NULL OR (status = 'running' AND NOT EXISTS (SELECT 1 FROM agent_executions WHERE command_id=commands.id AND (launch_phase!='ended' OR pending_events_json IS NOT NULL))))",
             params![status.as_str(), exit_code, now, result_json, id],
         )?;
@@ -1896,7 +1909,8 @@ impl SqliteSessionStore {
             Some(&completion.result_json),
         )?;
         let changed = conn.execute(
-            "UPDATE commands SET status = ?1, exit_code = ?2, finished_at = ?3, result = ?4
+            "UPDATE commands SET status = ?1, exit_code = ?2, finished_at = ?3, result = ?4,
+                 push_recovery_attempt = NULL
              WHERE id = ?5 AND status = 'running' AND attempt = ?6 AND NOT EXISTS (SELECT 1 FROM agent_executions WHERE command_id=commands.id AND (launch_phase!='ended' OR pending_events_json IS NOT NULL))",
             params![
                 completion.status.as_str(),
@@ -1992,7 +2006,8 @@ impl SqliteSessionStore {
     pub fn requeue_interrupted(&self, command: &CommandRecord) -> Result<bool, DataError> {
         let changed = self.lock().execute(
             "UPDATE commands SET status = 'queued', worker_id = NULL, started_at = NULL,
-                 attempt = attempt + 1, completion_recorded = 0
+                 attempt = attempt + 1, completion_recorded = 0,
+                 push_baseline_json = NULL, push_recovery_attempt = NULL
              WHERE id = ?1 AND status = 'running' AND attempt = ?2
                    AND NOT EXISTS (SELECT 1 FROM agent_executions WHERE command_id = commands.id AND launch_phase IN ('launching', 'running', 'ended'))",
             params![command.id, command.attempt],

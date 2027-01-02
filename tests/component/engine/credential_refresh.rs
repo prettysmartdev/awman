@@ -1,5 +1,20 @@
 //! engine::credential_refresh component tests (filled in by slice-layer1-engine).
 
+/// Drop the monitor and wait until its background thread is done with it. The
+/// first lease starts that thread, and its tick creates the credential lock
+/// under the sandbox: still running, it writes into a root being removed.
+fn end_monitor(
+    monitor: std::sync::Arc<awman::engine::credential_refresh::CredentialRefreshMonitor>,
+) {
+    let released = std::sync::Arc::downgrade(&monitor);
+    drop(monitor);
+    awman_test_support::wait::wait_for(
+        "the credential monitor's last tick",
+        std::time::Duration::from_secs(10),
+        || (released.strong_count() == 0).then_some(()),
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn helper_atomic_generations_are_single_open_and_refuse_links() {
@@ -179,7 +194,8 @@ async fn same_agent_authorities_notify_matching_leases_and_never_rewrite_managed
     let status = format!("{:?}", monitor.status());
     assert!(!status.contains("test-secret"));
     assert!(!status.contains("fingerprint"));
-    drop((lease_a, lease_b, monitor));
+    drop((lease_a, lease_b));
+    end_monitor(monitor);
     sandbox.finish();
 }
 #[test]
@@ -289,7 +305,8 @@ async fn legacy_file_refresh_registers_new_tokens_with_the_launch_redactor() {
         .unwrap()
         .contains("test-secret-new-legacy"));
     assert_eq!(redaction.redact("test-secret-new-legacy"), "***");
-    drop((lease, monitor));
+    drop(lease);
+    end_monitor(monitor);
     sandbox.finish();
 }
 
@@ -350,7 +367,8 @@ async fn a_file_delivered_credential_is_in_the_launch_redactor_from_the_start() 
         .contains("test-secret-new-legacy"));
     assert_eq!(redaction.redact("test-secret-new-legacy"), "***");
     assert_eq!(redaction.redact("test-secret-first-legacy"), "***");
-    drop((lease, monitor));
+    drop(lease);
+    end_monitor(monitor);
     sandbox.finish();
 }
 
@@ -666,7 +684,7 @@ async fn synchronous_refresh_and_live_tick_use_only_installed_snapshot_programs(
     .await;
     drop(lease);
     assert_eq!(monitor.live_lease_count(), 0);
-    drop(monitor);
+    end_monitor(monitor);
     assert_eq!(std::fs::read_to_string(source).unwrap(), original);
     for call in fake.calls() {
         assert_eq!(call.argv.len(), 4);

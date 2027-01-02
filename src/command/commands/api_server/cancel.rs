@@ -9,6 +9,7 @@
 //! | `running`                    | marker recorded, the owning worker's token fired | `Stopping`       |
 //! | `running`, no owner          | (only between a crash and the next bootstrap) row → `cancelled` | `Cancelled` |
 //! | `running`, no owner, sidecar | row → the recorded completion; an unreadable sidecar is an error | `AlreadyTerminal` |
+//! | `running`, push still due    | marker recorded; the recovery of the push ends it | `Stopping`      |
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -273,7 +274,8 @@ impl CommandCanceller {
             // Nobody stopped its containers, and once it has ended no
             // recovery looks for them.
             CommandCleanupStore::new(self.store.clone()).insert(&id, CleanupReason::Restart)?;
-            if !self.finalize_from_sidecar(command_id)? {
+            // Whoever finishes its push reads the request, and ends it.
+            if !self.store.is_push_deferred(&id)? && !self.finalize_from_sidecar(command_id)? {
                 self.lifecycle.cancel_if_running(&id, &now, &request)?;
             }
             Ok::<(), CommandError>(())

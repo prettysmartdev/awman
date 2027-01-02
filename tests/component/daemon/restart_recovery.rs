@@ -145,6 +145,15 @@ fn interrupted(
 /// The agent execution of an automation command, as a daemon leaves it that
 /// dies while its agent runs.
 fn lost_automation_run(host: &Host, command: &CommandId, execution: &ExecutionId) {
+    automation_run(store(host), command, execution);
+}
+
+/// The running agent execution of an automation command.
+pub(super) fn automation_run(
+    store: Arc<SqliteSessionStore>,
+    command: &CommandId,
+    execution: &ExecutionId,
+) -> awman::command::automation::launch::HeadlessRun {
     use awman::command::automation::{controller::AutomationHost, launch::HeadlessRun};
     use awman::data::automation::{AutomationState, StatusSource, StatusSupport};
     use awman::data::automation_records::{AutomationSnapshot, ExecutionProfileBinding};
@@ -168,7 +177,7 @@ fn lost_automation_run(host: &Host, command: &CommandId, execution: &ExecutionId
     };
     let mut run = HeadlessRun::reserve(
         AutomationHost {
-            store: AutomationStore::open(store(host)).unwrap(),
+            store: AutomationStore::open(store).unwrap(),
             command_id: command.clone(),
             attempt: 1,
             owner_key: "uid:test:restart".into(),
@@ -185,6 +194,7 @@ fn lost_automation_run(host: &Host, command: &CommandId, execution: &ExecutionId
     .unwrap();
     run.launching().unwrap();
     run.running().unwrap();
+    run
 }
 
 fn container(command: &CommandId) -> String {

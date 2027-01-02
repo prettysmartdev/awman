@@ -767,7 +767,7 @@ impl ApiSessionLifecycle {
             Some(run) if run.close_on_finish => self
                 .store
                 .get_command(command.as_str())?
-                .is_some_and(|command| !command.status.is_claimable()),
+                .is_some_and(|command| command.status.is_terminal()),
             _ => false,
         };
         if (closing && !waiting) || run_finished {
