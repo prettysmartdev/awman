@@ -126,6 +126,8 @@ fn fetch_and_unpack(
                 "--location",
                 "--retry",
                 "3",
+                // A name that does not resolve is not one of curl's transient errors.
+                "--retry-all-errors",
                 "--proto",
                 "=https",
                 "--output",
