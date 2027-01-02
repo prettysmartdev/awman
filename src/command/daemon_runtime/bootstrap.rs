@@ -187,7 +187,7 @@ impl DaemonRuntime {
             runtime: engines.runtime.clone(),
             paths: worker.paths.clone(),
             cancels: worker.command_cancels.clone(),
-            teardown: worker_feature.clone(),
+            unfinished: worker_feature.clone(),
             profiles:
                 crate::command::commands::launch_policy::profile_recovery::ProfileRecovery::new(
                     &engines,

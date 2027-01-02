@@ -17,6 +17,7 @@ pub(crate) mod tls;
 
 use crate::support;
 use awman::engine::auth::credential::SecretString;
+use awman::engine::conformance::container::{hex_of, in_hex};
 use awman::engine::container::background::BackgroundLaunchRequest;
 use awman::engine::container::options::{OverlayPermission, OverlaySpec};
 use awman::engine::container::ContainerRuntime;
@@ -261,7 +262,8 @@ fn an_overlay_is_mounted_read_only_at_the_requested_path() {
 }
 
 /// Secret values containing `=` or a newline reach the container byte for
-/// byte although only their names are on the docker command line.
+/// byte although only their names are on the docker command line, and are
+/// masked in the output awman returns.
 /// (Replaces the legacy `docker_credential_*` value tests; the argv side is
 /// asserted by the conformance suite's argv check.)
 #[test]
@@ -310,14 +312,18 @@ fn secret_values_with_equals_and_newline_arrive_byte_for_byte() {
         .expect("a background container starts with secrets");
     cleanup.created_container(&name);
 
-    let seen = container.exec(
-        "printf '%s|%s|%s' \"$BOUNDARY_PLAIN\" \"$BOUNDARY_EQUALS\" \"$BOUNDARY_NEWLINE\"",
-        None,
-    );
+    let print = "printf '%s|%s|%s' \"$BOUNDARY_PLAIN\" \"$BOUNDARY_EQUALS\" \"$BOUNDARY_NEWLINE\"";
+    let bytes = container.exec(&in_hex(print), None);
+    let output = container.exec(print, None);
     container.kill().expect("the container is removed");
+    let bytes = bytes.expect("exec reads the variables").stdout;
     assert_eq!(
-        seen.expect("exec reads the variables").stdout,
-        "plain-7f3a|a=b=c-7f3a|line1\nline2-7f3a"
+        bytes.split_whitespace().collect::<String>(),
+        hex_of("plain-7f3a|a=b=c-7f3a|line1\nline2-7f3a")
+    );
+    assert_eq!(
+        output.expect("exec prints the variables").stdout,
+        "***|***|***"
     );
     drop(cleanup);
     sandbox.finish();

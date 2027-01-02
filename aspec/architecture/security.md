@@ -61,7 +61,15 @@ Version observations are diagnostics, not a launch gate:
 an unreadable, unknown or newer version only warns, and only a confirmed wrong
 OpenCode major refuses. No exact-version pin or tested-build approval exists.
 Resolved env grants and secret overrides are registered before runtime output is
-published. So are the values of every login file that awman copies or writes into an
+published, for agent output and for setup and teardown steps alike. A value, each line
+of it and each encoded form are hidden from 8 characters on (spaces around them not
+counted), whatever the source: an env grant, a secret override, an agent credential or a
+Git or GitHub token. Shorter ones are not hidden, because masking `1`, `{` or `error`
+would damage the agent's own records. So a secret of fewer than 8 characters is not
+protected, an ordinary setting of 8 or more is masked where it appears, and a number of 8
+or more digits can still break a JSON number. A value that is a JSON object is also read
+like a login file, as follows. The fixed Git name and email are not secrets and are not
+hidden. Also registered are the values of every login file that awman copies or writes into an
 agent's private settings: each string of at least 20 characters in the file, by one
 rule for all agents, email addresses excepted. A native reattach reads them from the
 same files. On a terminal that a person types into, held-back output that is exactly

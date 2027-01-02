@@ -555,19 +555,59 @@ impl World {
         open_fifo(&self.fifo("git-fifo"));
     }
 
+    /// How many pushes the remote has taken, and requests it was sent.
+    pub(super) fn remote_calls(&self) -> (usize, usize) {
+        (self.http.receive_packs(), self.http.requests().len())
+    }
+
     /// The remote holds every push that arrives.
     pub(super) fn hold_pushes(&self) {
+        self.hold_in_hook("pre-receive");
+    }
+
+    /// The same, once the remote has the pushed commits.
+    pub(super) fn hold_landed_pushes(&self) {
+        self.hold_in_hook("post-receive");
+    }
+
+    /// The remote takes the first push once the second has arrived, and looks
+    /// at the second once it has the first. The returned file is there when
+    /// the first has arrived.
+    pub(super) fn let_the_first_push_land_during_the_second(&self) -> PathBuf {
+        let first = self.fifo("push-1");
+        let second = self.fifo("push-2");
+        // It starts in the repository.
+        self.install_hook(
+            "pre-receive",
+            &format!(
+                "if mkdir '{0}' 2>/dev/null; then wait_for='{1}'\n\
+                 else : > '{1}'; wait_for=\"$(git rev-parse --absolute-git-dir)/refs/heads/work\"; fi\n\
+                 while [ ! -e \"$wait_for\" ]; do sleep 0.05; done\n",
+                first.display(),
+                second.display()
+            ),
+        );
+        first
+    }
+
+    fn hold_in_hook(&self, name: &str) {
         let (fifo, held) = (self.fifo("push-fifo"), self.fifo("push-held"));
         mkfifo(&fifo);
+        self.install_hook(
+            name,
+            &format!(
+                "if [ -p '{0}' ]; then : > '{1}'; read line < '{0}'; fi\n",
+                fifo.display(),
+                held.display()
+            ),
+        );
+    }
+
+    fn install_hook(&self, name: &str, script: &str) {
         let hooks = self.s.root().join("remotes/origin.git/hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        let text = format!(
-            "#!/bin/sh\nif [ -p '{0}' ]; then : > '{1}'; read line < '{0}'; fi\nexit 0\n",
-            fifo.display(),
-            held.display()
-        );
-        let hook = hooks.join("pre-receive");
-        std::fs::write(&hook, text).unwrap();
+        let hook = hooks.join(name);
+        std::fs::write(&hook, format!("#!/bin/sh\n{script}exit 0\n")).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 

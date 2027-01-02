@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::data::config::builtin_launch::BuiltinLaunchSettings;
 use crate::engine::agent_runtime::background::{AgentExec, ExecOutput};
+use crate::engine::auth::redaction::RedactionSet;
 use crate::engine::container::backend::ContainerBackend;
 use crate::engine::container::options::OverlaySpec;
 use crate::engine::container::process::ContainerCli;
@@ -82,6 +83,7 @@ pub struct BackgroundContainer {
     container_id: String,
     backend: Arc<dyn ContainerBackend>,
     working_dir: String,
+    redaction: RedactionSet,
     killed: bool,
 }
 
@@ -91,8 +93,10 @@ impl BackgroundContainer {
         backend: Arc<dyn ContainerBackend>,
         working_dir: String,
         private_git: Vec<crate::engine::git::remote_push::PrivateGitMount>,
+        redaction: RedactionSet,
     ) -> Self {
         Self {
+            redaction,
             private_git,
             container_id,
             backend,
@@ -108,8 +112,26 @@ impl BackgroundContainer {
         command: &str,
         env: Option<&HashMap<String, String>>,
     ) -> Result<ExecOutput, EngineError> {
-        self.backend
-            .exec_in_background(&self.container_id, command, &self.working_dir, env)
+        self.redacted(self.backend.exec_in_background(
+            &self.container_id,
+            command,
+            &self.working_dir,
+            env,
+        ))
+    }
+
+    /// Without the secret values this container was given.
+    fn redacted(&self, result: Result<ExecOutput, EngineError>) -> Result<ExecOutput, EngineError> {
+        let clean = |text: String| self.redaction.redact(&text);
+        match result {
+            Ok(output) => Ok(ExecOutput {
+                stdout: clean(output.stdout),
+                stderr: clean(output.stderr),
+                ..output
+            }),
+            Err(EngineError::Container(text)) => Err(EngineError::Container(clean(text))),
+            other => other,
+        }
     }
 
     /// Stop and remove the background container. Must always be called, even if
@@ -191,7 +213,7 @@ impl AgentExec for BackgroundContainer {
         env: Option<&HashMap<String, String>>,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<ExecOutput, EngineError> {
-        self.backend.exec_in_background_streaming(
+        self.redacted(self.backend.exec_in_background_streaming(
             &crate::engine::container::background::BackgroundExecRequest {
                 id: &self.container_id,
                 command,
@@ -199,8 +221,8 @@ impl AgentExec for BackgroundContainer {
                 env,
                 private_stdin: None,
             },
-            on_line,
-        )
+            &mut |line| on_line(&self.redaction.redact(line)),
+        ))
     }
 }
 

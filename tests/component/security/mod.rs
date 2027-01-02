@@ -4,6 +4,8 @@ mod command_secrets;
 pub(crate) mod login_values;
 mod mount_scope;
 mod secret_scan;
+#[cfg(unix)]
+mod setting_grants;
 mod trust;
 
 mod project;

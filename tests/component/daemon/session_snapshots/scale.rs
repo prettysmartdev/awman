@@ -24,6 +24,7 @@ impl World {
 /// Each case goes on where the one before it ended, so that together they are
 /// one line of work. One test can't hold it: the daemon starts some twenty
 /// processes for each snapshot, and a component test has a minute.
+/// A case is short enough for that when other tests keep the machine busy.
 const SNAPSHOTS: u64 = 1000;
 #[cfg(not(target_os = "macos"))]
 const SNAPSHOTS_PER_CASE: u64 = 25;

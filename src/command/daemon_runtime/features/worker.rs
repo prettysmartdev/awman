@@ -5,7 +5,7 @@ use crate::command::commands::api_server::{
     queue_worker::{ApiCommandFrontendFactory, QueueWorker, QueueWorkerDeps},
 };
 use crate::command::daemon_api::worker::WorkerApi;
-use crate::command::recovery::CancelledTeardown;
+use crate::command::recovery::UnfinishedWork;
 use crate::data::{
     command_cleanups::{CleanupReason, CommandCleanupStore},
     config::daemon::WorkerSettings,
@@ -373,13 +373,23 @@ fn queue_worker<F: ApiCommandFrontendFactory + 'static>(
 }
 
 #[async_trait::async_trait]
-impl<F: ApiCommandFrontendFactory + 'static> CancelledTeardown for WorkerFeature<F> {
-    async fn finish(
+impl<F: ApiCommandFrontendFactory + 'static> UnfinishedWork for WorkerFeature<F> {
+    async fn finish_teardown(
         &self,
         command: &crate::data::ids::CommandId,
     ) -> Result<(), crate::command::error::CommandError> {
         queue_worker(&self.shared, &self.factory)
             .finish_cancelled_teardown(command)
+            .await
+    }
+
+    async fn finish_push(
+        &self,
+        command: &crate::data::ids::CommandId,
+        access: crate::command::commands::api_server::queue_worker::CloneAccess,
+    ) -> Result<bool, crate::command::error::CommandError> {
+        queue_worker(&self.shared, &self.factory)
+            .finish_recovered_push(command, access)
             .await
     }
 }

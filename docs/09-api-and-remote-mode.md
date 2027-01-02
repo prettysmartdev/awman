@@ -1160,7 +1160,7 @@ or a queued command interrupted by restart reports the same structured failure.
 
 **Setup stages.** `GET /v1/worker/sessions/:id` reports the stage the session is in: `initializing`, `cloning_repository`, `setting_up_branch`, `merging_refs`, `running_ready`, then `ready` (or `failed`). The `merging_refs` stage runs only when `merge_refs` is non-empty; each ref is merged as `origin/<ref>` in order, and progress is reported per ref. If a ref does not exist on `origin`, or a merge conflicts, setup fails, the error names the stage (for a conflict it lists the conflicting paths, or has Git's message if the conflict has no such path), and the clone is deleted. Merge commits use your git identity (`user.name` / `user.email`) when configured, and a built-in awman identity otherwise. Merging needs Git 2.38 or newer on the server; with an older version, setup fails and the error names the version found.
 
-**Pushing results.** With `push: true`, after an `exec prompt` or `exec workflow` command (including dynamic workflows) exits successfully, awman commits any leftover changes and pushes `HEAD` to `refs/heads/<branch>` on `origin`, setting an upstream and never forcing. Staging follows the repository's Git ignore rules. Workflow state JSON and saved dynamic TOML files can enter the commit when they are tracked or are not ignored. Other repository files, including Dockerfiles generated during setup, are eligible leftovers. A fresh branch with no new work is not published; setup merge commits are published even if the command makes no edits. If `origin` already has the same commit, no second push is needed. A successful publication, including a workflow's own push during this command, is recorded as `pushed: {"remote": "origin", "branch": "...", "sha": "..."}`; a no-op reports `pushed: null`. Failed, aborted or paused commands are not automatically pushed.
+**Pushing results.** With `push: true`, after an `exec prompt` or `exec workflow` command (including dynamic workflows) exits successfully, awman commits any leftover changes and pushes `HEAD` to `refs/heads/<branch>` on `origin`, setting an upstream and never forcing. Staging follows the repository's Git ignore rules. Workflow state JSON and saved dynamic TOML files can enter the commit when they are tracked or are not ignored. Other repository files, including Dockerfiles generated during setup, are eligible leftovers. A fresh branch with no new work is not published; setup merge commits are published even if the command makes no edits. If `origin` already has the same commit, no second push is needed. A successful publication, including a workflow's own push during this command, is recorded as `pushed: {"remote": "origin", "branch": "...", "sha": "..."}`; a no-op reports `pushed: null`. Failed, aborted, paused or cancelled commands are not automatically pushed. For a daemon restart between the end of the agent and the push, see [Pushing after a restart](#pushing-after-a-restart).
 
 Commands share the clone's working state. Edits left by a failed command remain available for repair and are included if a later successful command leaves them in the clone. Workflow teardown runs before the automatic leftover commit: use `commit_changes` then `push_branch` before `create_pull_request` when the PR must already include those edits. A later automatic push updates the same branch.
 
@@ -1186,6 +1186,9 @@ The structured `result.failure` distinguishes these outcomes:
 | `push` | `push_failed` | The remote rejected the push or another non-retryable push error occurred. |
 | current operation | `cancelled` | The command was cancelled, including during retry wait. |
 | `git_auth` | `credentials_lost` | The session had `git_auth`, but a daemon restart cleared its in-memory credential. |
+
+A command with one of these push failures ends with `status: "error"`, even if
+its agent succeeded.
 
 Each scheduled retry also emits a `push_retry` event with `attempt`,
 `max_attempts`, `operation` (`push` or `ls-remote`), `delay_ms` and a safe
@@ -1916,7 +1919,8 @@ written to the command record or idempotency record. After a daemon restart,
 queued commands whose secret values were lost fail before execution with
 `failure.stage: "preflight"` and `failure.code: "secrets_lost"`; submit the
 command again with its secrets. Events, command results and logs are redacted
-for registered secret values and common encoded forms. Redaction is not
+for registered secret values of 8 or more characters and common encoded forms.
+A shorter secret is not hidden. Redaction is not
 content scanning for files: `/awman/output` files and raw terminal bytes are
 not redacted and must not be used to store or display secrets.
 
@@ -1963,7 +1967,8 @@ queued again when the daemon starts:
 |---------|--------|
 | It had already recorded its end | That result is kept |
 | Its cancellation was requested | `cancelled` |
-| A run with `--automation` | `error`, `failure.code: "execution_lost"` |
+| A run with `--automation` whose agent had not ended | `error`, `failure.code: "execution_lost"` |
+| A run with `--automation` whose agent had ended | Ended from the recorded end of the agent, without running it again. In a `push: true` session see [Pushing after a restart](#pushing-after-a-restart) |
 | It ran under a lease, for example one of a work server | `cancelled`, `failure.code: "daemon_restarted"` |
 | `exec prompt` or `chat` | `error`, `failure.code: "execution_lost"` |
 | Any other, such as `exec workflow` | Queued again with the next `attempt`; a workflow continues from its saved steps |
@@ -1995,6 +2000,47 @@ second time. That holds whatever `--on-existing-worktree` the command was sent
 with, also for `recreate`. A worktree that the command did not make is treated as for any
 other command: without `--on-existing-worktree resume` the attempt ends with
 `worktree_exists`.
+
+##### Pushing after a restart
+
+This applies to a session created with `push: true`, when awman stopped after the
+agent of an `exec prompt --automation` run had ended successfully but before
+awman had recorded the outcome of the push. After it starts, the daemon
+[pushes the branch](#create-a-session) without running the agent again. Until
+then the command stays `running`, its detail response has
+`"cleanup_status": "pending"`, nothing else starts in the session, and the
+session's clone is kept, also with `close_on_finish`.
+
+| Situation | Result |
+|-----------|--------|
+| The work is not on `origin` yet | Pushed, then `done` with `pushed: {"remote": "origin", "branch": "...", "sha": "..."}` |
+| The command's work had already reached `origin`, also if the branch has newer commits on top of it | `done` with the same `pushed` object; nothing is pushed twice |
+| There was nothing to push | `done` with `pushed: null` |
+| The session used `git_auth`, which the restart cleared | `error`, stage `git_auth`, code `credentials_lost`. awman makes no Git request and never uses the daemon user's own credentials instead |
+| `origin` refuses the credential | `error`, stage `git_auth`, code `git_auth_failed` |
+| `origin` does not answer, also after the retries | `error`, stage `push`, code `push_unreachable` |
+| `origin` rejects the push, for example because the branch diverged | `error`, stage `push`, code `push_failed`. awman never forces a push |
+| The session is closed, its clone is gone or was moved, or awman does not know the state of the branch before the command (for example, an older version started it) | `error`, stage `push`, code `push_failed` |
+| The command's containers can't be confirmed gone within about two minutes | `error`, stage `push`, code `push_failed`. The session stays blocked until they are gone |
+| It was cancelled, or its session lease ended, before the push finished | `cancelled`. A push that already reached `origin` is not undone |
+
+A command that ends in `error` here has `pushed: null`. If the state of the
+branch could not be read before the command ran, the failure has the stage and
+code of that attempt. The failure message does not include Git's own output.
+Restarting again while the push is in progress is safe: awman checks `origin`
+before it pushes.
+
+An older awman version may have recorded the successful end of an `exec prompt`
+or `exec workflow` without saying what was pushed. If the daemon applies such a
+record in a `push: true` session, the command ends with stage `push`, code
+`push_failed`.
+
+This recovery does not finish other runs. An `exec prompt` without
+`--automation` ends with `execution_lost`, or is queued again with
+`on_restart: "rerun"`; inspect the branch and the session's clone. An
+`exec workflow` is queued again and pushes when it succeeds. An
+`exec workflow --automation` run whose agent had ended successfully ends with
+`execution_lost` in a `push: true` session, without a push.
 
 #### Get command status
 
@@ -2070,7 +2116,7 @@ fields are omitted when they do not apply:
 | `data` | JSON data for commands with a JSON result. `agents profile list`, `close` and `delete` return the same JSON here as `--json` prints; a profile `close` that fails makes the command `failed` |
 | `error` | Legacy error text; ordinary failures use `failure.message`, while setup and cancellation retain their legacy markers |
 | `cancelled_at` | Time an accepted cancellation was recorded |
-| `pushed` | Push result for sessions configured with `push: true`; may be `null` when no push occurred |
+| `pushed` | For sessions configured with `push: true`: `{ "remote", "branch", "sha" }` of the pushed work, or `null` when no push is recorded, as for a failed command. Omitted for other sessions |
 
 Git details apply to commands that execute in a checkout. They are omitted for
 queued cancellations and an existing-worktree preflight refusal. Changed files

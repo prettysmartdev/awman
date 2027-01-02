@@ -143,9 +143,11 @@ pub struct RedactionSet {
 impl RedactionSet {
     pub const MAX_BYTES: usize = 16 * 1024 * 1024;
     pub const MARK: &'static str = "***";
-    /// Shorter secrets are not registered: replacing them would mangle
-    /// ordinary output without protecting anything meaningful.
-    pub const MIN_LEN: usize = 1;
+    /// A value, a line of it or an encoded form with fewer characters, spaces
+    /// around it not counted, is not hidden, whatever its source. `1`, `{` or
+    /// `error` is everywhere in ordinary output, and masking it would damage
+    /// the agent's own records.
+    pub const MIN_LEN: usize = 8;
 
     /// How much typed input is remembered for [`RedactionStream::for_terminal`].
     const TYPED_KEPT: usize = 256;
@@ -167,16 +169,30 @@ impl RedactionSet {
         typed.1 = Some(std::time::Instant::now());
     }
 
+    fn long_enough(text: &str) -> bool {
+        text.trim().chars().count() >= Self::MIN_LEN
+    }
+
     /// Register `secret`. Duplicates and values shorter than [`Self::MIN_LEN`]
     /// are ignored. Kept sorted longest-first so a secret that contains
     /// another is replaced whole.
     pub fn add(&self, secret: SecretString) {
-        if secret.expose().chars().count() < Self::MIN_LEN || self.is_retired() {
+        if !Self::long_enough(secret.expose()) || self.is_retired() {
             return;
         }
         if self.enroll(std::slice::from_ref(&secret)).is_err() {
             self.clear();
             return;
+        }
+        // A JSON object is also read like a login file. Its strings are hidden
+        // as they are and as written inside another JSON string.
+        let text = secret.expose();
+        if let Ok(serde_json::Value::Object(_)) = serde_json::from_str(text) {
+            for value in login_values(text.as_bytes()) {
+                let json = serde_json::to_string(value.expose()).expect("string serialization");
+                self.protect(SecretString::new(&json[1..json.len() - 1]));
+                self.protect(value);
+            }
         }
         self.protect(secret);
     }
@@ -188,11 +204,7 @@ impl RedactionSet {
         // buffered, since doing so would delay publication indefinitely.
         use base64::Engine as _;
         let text = secret.expose();
-        let mut forms: Vec<String> = text
-            .lines()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        let mut forms: Vec<String> = text.lines().map(str::to_string).collect();
         let json = serde_json::to_string(text).expect("string serialization");
         forms.push(json[1..json.len() - 1].into());
         forms.push(text.chars().filter(|c| !c.is_control()).collect());
@@ -219,7 +231,7 @@ impl RedactionSet {
         let mut incoming = vec![secret];
         for value in forms
             .into_iter()
-            .filter(|s| !s.is_empty())
+            .filter(|s| Self::long_enough(s))
             .map(SecretString::new)
         {
             if !secrets
@@ -253,7 +265,7 @@ impl RedactionSet {
     ) -> Result<(), &'static str> {
         let values: Vec<SecretString> = values
             .into_iter()
-            .filter(|value| value.expose().chars().count() >= Self::MIN_LEN)
+            .filter(|value| Self::long_enough(value.expose()))
             .collect();
         let incoming = Self::new();
         for value in &values {
@@ -951,6 +963,53 @@ mod tests {
         assert_eq!(found(&json!(["é".repeat(20)]).to_string()).len(), 1);
     }
 
+    /// One minimum for the value, each line of it and each encoded form.
+    #[test]
+    fn a_value_is_hidden_from_eight_characters_on() {
+        for shown in [
+            "1",
+            "error",
+            "1234567",
+            "  1234567  ",
+            "        ",
+            "a b/c%d",
+        ] {
+            let set = RedactionSet::new();
+            set.add(SecretString::new(shown));
+            set.try_add_many([SecretString::new(shown)]).unwrap();
+            assert!(set.is_empty(), "{shown:?}");
+        }
+        for hidden in ["12345678", "éééééééé", "a b/c%de"] {
+            let set = RedactionSet::new();
+            set.add(SecretString::new(hidden));
+            assert_eq!(set.redact(hidden), "***");
+        }
+        let set = RedactionSet::new();
+        set.add(SecretString::new("{\n      }\nlong enough\n"));
+        assert_eq!(set.redact("{ a\n      } long enough"), "{ a\n      } ***");
+    }
+
+    #[test]
+    fn a_json_object_hides_its_long_strings_in_every_form() {
+        let (long, short) = ("synthetic \"key\"\nsecond line of it", "service_account");
+        let value = json!({"type": short, "deep": [{"key": long}]}).to_string();
+        let set = RedactionSet::new();
+        set.add(SecretString::new(value));
+        let escaped = |text: &str| {
+            let json = serde_json::to_string(text).unwrap();
+            json[1..json.len() - 1].to_owned()
+        };
+        let once = escaped(long);
+        for form in [long, &once, &escaped(&once), "second line of it"] {
+            assert_eq!(set.redact(&format!("<{form}>")), "<***>");
+        }
+        assert_eq!(set.redact(short), short);
+        // Only an object is read like this, not any JSON.
+        let set = RedactionSet::new();
+        set.add(SecretString::new(json!([long]).to_string()));
+        assert_eq!(set.redact("second line of it"), "second line of it");
+    }
+
     #[test]
     fn a_login_file_with_comments_gives_its_values_and_no_punctuation() {
         let file = "// This file is managed automatically.\n{\n  \"tokens\": {\n    \"host\": \"synthetic-token-0123456789\"\n  }\n}\n";
@@ -1063,15 +1122,15 @@ mod tests {
     fn multiline_values_protect_whole_values_and_complete_output_lines() {
         let set = RedactionSet::new();
         set.add(SecretString::new(
-            "test-secret-first\ntest-secret-second\nshort",
+            "test-secret-first\ntest-secret-second\nnot-short",
         ));
         assert_eq!(set.redact("test-secret-first test-secret-first"), "*** ***");
         assert_eq!(set.redact("test-secret-second"), "***");
         assert_eq!(
-            set.redact("test-secret-first\ntest-secret-second\nshort"),
+            set.redact("test-secret-first\ntest-secret-second\nnot-short"),
             "***"
         );
-        assert_eq!(set.redact("short"), "***");
+        assert_eq!(set.redact("not-short"), "***");
         set.add(SecretString::new("test-secret"));
         assert_eq!(set.redact("test-secret-first"), "***");
     }
@@ -1079,15 +1138,15 @@ mod tests {
     #[test]
     fn structural_string_redaction_withholds_instead_of_leaking() {
         let set = RedactionSet::new();
-        set.add(SecretString::new("message"));
+        set.add(SecretString::new("tool_result"));
         let event: EventPayload = serde_json::from_value(
-            json!({"type":"step_activity","data":{"kind":"message","summary":"safe"}}),
+            json!({"type":"step_activity","data":{"kind":"tool_result","summary":"safe"}}),
         )
         .unwrap();
         assert!(
             matches!(set.redact_event(event), EventPayload::StatusMessage { message, .. } if message == "*** event withheld: redaction")
         );
-        // An enum tag itself never gets changed, even for a one-byte secret.
+        // An enum tag itself never gets changed.
         set.add(SecretString::new("StdoutLine"));
         assert!(matches!(
             set.redact_event(EventPayload::StdoutLine("safe".into())),
@@ -1120,20 +1179,20 @@ mod tests {
     }
 
     #[test]
-    fn short_common_secrets_preserve_terminal_status_and_result_protocol_fields() {
+    fn common_secrets_preserve_terminal_status_and_result_protocol_fields() {
         use crate::data::{
             execution_event::CommandStatusKind,
             fs::api_db::{CommandFailure, CommandResult},
         };
-        for secret in ["0", "main", "done", "error", "message"] {
+        for secret in ["preflight", "secrets_lost", "some message"] {
             let set = RedactionSet::new();
             set.add(SecretString::new(secret));
             let mut result = CommandResult {
                 exit_code: Some(0),
                 outcome: Some(CommandStatusKind::Done),
                 failure: Some(CommandFailure {
-                    stage: "main".into(),
-                    code: "error".into(),
+                    stage: "preflight".into(),
+                    code: "secrets_lost".into(),
                     message: secret.into(),
                     step: None,
                     details: None,
@@ -1144,7 +1203,8 @@ mod tests {
             set.redact_result(&mut result);
             assert_eq!(result.exit_code, Some(0));
             assert_eq!(result.outcome, Some(CommandStatusKind::Done));
-            assert_eq!(result.failure.as_ref().unwrap().code, "error");
+            assert_eq!(result.failure.as_ref().unwrap().stage, "preflight");
+            assert_eq!(result.failure.as_ref().unwrap().code, "secrets_lost");
             assert_eq!(result.failure.as_ref().unwrap().message, "***");
             assert_eq!(result.data, Some(json!({"***":"***"})));
             let event = set.redact_event(EventPayload::CommandStatus {
@@ -1254,24 +1314,39 @@ mod stream_tests {
 
     #[test]
     fn audit_example_unions_overlapping_secrets() {
-        let set = set_of(&["abcde", "defgh"]);
-        assert_eq!(stream(&set, b"abcdefgh", &[]), b"***");
-        assert_eq!(stream(&set, b"abcdefgh", &[4]), b"***");
-        assert_eq!(stream(&set, b"xabcdefghy", &[1, 5, 6]), b"x***y");
+        let set = set_of(&["abcdefghi", "ghijklmno"]);
+        assert_eq!(stream(&set, b"abcdefghijklmno", &[]), b"***");
+        assert_eq!(stream(&set, b"abcdefghijklmno", &[7]), b"***");
+        assert_eq!(stream(&set, b"xabcdefghijklmnoy", &[1, 8, 10]), b"x***y");
     }
 
     #[test]
     fn table_of_overlaps_nesting_duplicates_and_adjacency() {
         let table: &[(&[&str], &str)] = &[
-            (&["abcde", "defgh"], "abcdefgh abcde defgh"),
-            (&["abcde", "defgh", "ghijk"], "..abcdefghijk.."),
-            (&["abcdef", "cde"], "abcdef cde abcde"),
-            (&["abc", "abc", "abcd"], "abcabcdabc"),
-            (&["aaa"], "aaaaaaaa"),
-            (&["a"], "aa b aaa"),
-            (&["ab", "bc"], "abcabcbc"),
-            (&["token-1", "token-2"], "token-1token-2 token-token-1"),
-            (&["aXb", "bYc", "cZd"], "aXbYcZd aXb bYc"),
+            (
+                &["abcdefghi", "ghijklmno"],
+                "abcdefghijklmno abcdefghi ghijklmno",
+            ),
+            (
+                &["abcdefghi", "ghijklmno", "mnopqrstu"],
+                "..abcdefghijklmnopqrstu..",
+            ),
+            (
+                &["abcdefghijkl", "cdefghij"],
+                "abcdefghijkl cdefghij abcdefghij",
+            ),
+            (
+                &["abcdefgh", "abcdefgh", "abcdefghi"],
+                "abcdefghabcdefghiabcdefgh",
+            ),
+            (&["aaaaaaaa"], "aaaaaaaaaaaaaaaaaaaa"),
+            (&["aaaaaaab"], "aaaaaaaab b aaaaaaab"),
+            (&["abababab", "babababc"], "abababababcbababababc"),
+            (&["token-01", "token-02"], "token-01token-02 token-token-01"),
+            (
+                &["aaaaXbbbb", "bbbbYcccc", "ccccZdddd"],
+                "aaaaXbbbbYccccZdddd aaaaXbbbb bbbbYcccc",
+            ),
         ];
         for (secrets, input) in table {
             every_partition_equals(secrets, input);
@@ -1280,16 +1355,23 @@ mod stream_tests {
 
     #[test]
     fn multibyte_utf8_secrets_split_inside_characters() {
-        every_partition_equals(&["héllo🔑", "🔑wörld"], "a héllo🔑wörld é 🔑wörld");
-        let set = set_of(&["héllo🔑"]);
-        let out = stream(&set, "xhéllo🔑y".as_bytes(), &(1..12).collect::<Vec<_>>());
+        every_partition_equals(
+            &["héllo-hé🔑", "🔑wörld-wö"],
+            "a héllo-hé🔑wörld-wö é 🔑wörld-wö",
+        );
+        let set = set_of(&["héllo-hé🔑"]);
+        let out = stream(
+            &set,
+            "xhéllo-hé🔑y".as_bytes(),
+            &(1..16).collect::<Vec<_>>(),
+        );
         assert_eq!(String::from_utf8(out).unwrap(), "x***y");
     }
 
     #[test]
     fn non_utf8_input_matches_whole_buffer_masking() {
-        let set = set_of(&["secret"]);
-        let input = b"\xff\xfesecret\x80se\xc3secret";
+        let set = set_of(&["secret-value"]);
+        let input = b"\xff\xfesecret-value\x80se\xc3secret-value";
         let all: Vec<usize> = (1..input.len()).collect();
         assert_eq!(stream(&set, input, &all), whole(&set, input));
     }
@@ -1299,14 +1381,14 @@ mod stream_tests {
         // A long chain of overlapping secrets must not accumulate plaintext.
         let secrets: Vec<String> = (0..40)
             .map(|i| {
-                (i..i + 6)
+                (i..i + 10)
                     .map(|n| char::from(b'a' + (n % 26) as u8))
                     .collect()
             })
             .collect();
         let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let set = set_of(&refs);
-        let input: String = (0..45).map(|n| char::from(b'a' + (n % 26) as u8)).collect();
+        let input: String = (0..49).map(|n| char::from(b'a' + (n % 26) as u8)).collect();
         let all: Vec<usize> = (1..input.len()).collect();
         let expected = whole(&set, input.as_bytes());
         assert_eq!(stream(&set, input.as_bytes(), &all), expected);
@@ -1315,7 +1397,7 @@ mod stream_tests {
 
     #[test]
     fn partial_prefix_is_held_then_released_when_it_does_not_match() {
-        let set = set_of(&["abcdef"]);
+        let set = set_of(&["abcdefgh"]);
         let mut s = RedactionStream::new(set);
         assert_eq!(s.feed(b"xxabc"), b"xx");
         assert_eq!(s.pending_len(), 3);
@@ -1366,7 +1448,7 @@ mod stream_tests {
 
     #[test]
     fn retirement_clears_pending_and_fails_closed() {
-        let set = set_of(&["abcdef"]);
+        let set = set_of(&["abcdefgh"]);
         let mut s = RedactionStream::new(set.clone());
         assert_eq!(s.feed(b"ok abc"), b"ok ");
         assert_eq!(s.pending_len(), 3);
@@ -1382,13 +1464,13 @@ mod stream_tests {
 
     #[test]
     fn finish_flushes_held_text_and_a_closing_union_once() {
-        let set = set_of(&["abcde", "defgh"]);
+        let set = set_of(&["abcdefghi", "ghijklmno"]);
         let mut s = RedactionStream::new(set);
-        assert_eq!(s.feed(b"abcdefg"), b"***");
-        // Whole-buffer masking of "abcdefg" is "***fg": `defgh` never completes.
-        assert_eq!(s.finish(), b"fg");
+        assert_eq!(s.feed(b"abcdefghijk"), b"***");
+        // Whole-buffer masking is "***jk": `ghijklmno` never completes.
+        assert_eq!(s.finish(), b"jk");
         // A trailing partial prefix is plain text once the stream ends.
-        let set = set_of(&["abcdef"]);
+        let set = set_of(&["abcdefgh"]);
         let mut s = RedactionStream::new(set);
         assert_eq!(s.feed(b"zabc"), b"z");
         assert_eq!(s.finish(), b"abc");
@@ -1397,8 +1479,8 @@ mod stream_tests {
     fn arb_secret() -> impl Strategy<Value = String> {
         // A tiny alphabet makes overlaps, nesting and duplicates common.
         proptest::collection::vec(
-            prop_oneof![Just('a'), Just('b'), Just('c'), Just('é')],
-            1..6,
+            prop_oneof![12 => Just('a'), 2 => Just('b'), 1 => Just('é')],
+            8..12,
         )
         .prop_map(|c| c.into_iter().collect())
     }
@@ -1409,7 +1491,7 @@ mod stream_tests {
         fn streaming_equals_whole_buffer_for_arbitrary_partitions(
             secrets in proptest::collection::vec(arb_secret(), 1..5),
             input in proptest::collection::vec(
-                prop_oneof![Just(b'a'), Just(b'b'), Just(b'c'), Just(0xC3u8), Just(0xA9u8), Just(b'x')],
+                prop_oneof![24 => Just(b'a'), 4 => Just(b'b'), 1 => Just(0xC3u8), 1 => Just(0xA9u8), 1 => Just(b'x')],
                 0..60,
             ),
             cuts in proptest::collection::vec(0usize..64, 0..12),

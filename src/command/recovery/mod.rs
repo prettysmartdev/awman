@@ -11,7 +11,8 @@ mod outcome;
 
 use std::sync::Arc;
 
-pub use cleanups::{CancelledTeardown, CleanupParts, ContainerCleanups};
+pub use cleanups::{CleanupParts, ContainerCleanups, UnfinishedWork};
+pub(crate) use outcome::PULLED;
 
 use crate::command::{
     commands::api_server::{
@@ -19,7 +20,7 @@ use crate::command::{
         inline_work_item::InlineWorkItemStore,
         queue_worker::{
             finalize_completed_from_sidecars, finalize_unowned_command,
-            recover_automation_executions, unless_database,
+            recover_automation_executions, session_pushes, unless_database, RecoveryScope,
         },
     },
     dispatch::Engines,
@@ -78,6 +79,10 @@ impl RestartRecovery {
     pub fn recover(&self) -> Result<(), DataError> {
         let interrupted = self.interrupted()?;
         for command in &interrupted {
+            // Its push is being finished, maybe right now.
+            if self.store.is_push_deferred(&id_of(command))? {
+                continue;
+            }
             // A worker that failed can have left the command's code running.
             self.cancels.cancel(&command.id);
             self.cancels.unregister(&command.id);
@@ -91,7 +96,11 @@ impl RestartRecovery {
 
         // What a command recorded about its own end is never rewritten.
         let unknown = finalize_completed_from_sidecars(&self.store, &self.paths)?;
-        recover_automation_executions(&self.store, &self.paths)?;
+        let scope = RecoveryScope {
+            damaged: &unknown,
+            ..Default::default()
+        };
+        recover_automation_executions(&self.store, &self.paths, &scope)?;
         for command in &interrupted {
             let ended = unknown.iter().any(|id| id.as_str() == command.id);
             // One that can't be ended is not started again either.
@@ -150,7 +159,10 @@ impl RestartRecovery {
         let Some(command) = self.store.get_command(id)? else {
             return Ok(());
         };
-        if command.status != CommandStatus::Running {
+        // `ContainerCleanups` ends a command whose push is still due.
+        if command.status != CommandStatus::Running
+            || self.store.is_push_deferred(&id_of(&command))?
+        {
             return Ok(());
         }
         let request = self.lifecycle.cancel_request(&id_of(&command))?;
@@ -222,6 +234,7 @@ impl RestartRecovery {
             outputs: Some(crate::data::fs::command_outputs::summarize_output_dir(
                 &outputs,
             )),
+            pushed: session_pushes(&self.store, &command.session_id)?.then_some(None),
             ..Default::default()
         };
         let ended = self.store.finalize_running_command(

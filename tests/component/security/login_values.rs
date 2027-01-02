@@ -278,7 +278,7 @@ fn profile_run(w: &World, login: &Login, extra: &[&str]) -> OwnedCommand {
 }
 
 /// The run that is held now, and its private copy of the profile.
-fn held_run(w: &World) -> (Call, PathBuf) {
+pub(super) fn held_run(w: &World) -> (Call, PathBuf) {
     let run = wait_for("the agent runs", Duration::from_secs(30), || {
         let mut calls = w.docker.calls().into_iter();
         calls.find(|call| call.held && call.exit.is_none())

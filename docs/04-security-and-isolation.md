@@ -451,7 +451,7 @@ Command secret values are held in daemon memory, not command rows or
 idempotency records. A daemon restart drops them. A queued command that still
 has a names-only marker but no in-memory values fails before dispatch with
 `secrets_lost`; submit it again with the values. awman redacts registered
-values and common encodings from command events, logs, and structured results,
+values of 8 or more characters and common encodings from command events, logs, and structured results,
 including JSON data and map keys. This protects awman-published text and
 records; it does not sanitize arbitrary artifacts. Files in `/awman/output`
 and terminal bytes are not redacted. Do not write secrets to output files or

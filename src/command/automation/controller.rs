@@ -521,11 +521,29 @@ impl ExecutionController {
     /// so their commands are finalized from the durable execution. Returns
     /// the commands that need finalization.
     pub fn recover(store: &AutomationStore) -> Result<Vec<CommandId>, String> {
+        Self::recover_where(store, |_| true)
+    }
+
+    /// [`Self::recover`] for one command, while others still run.
+    pub fn recover_command(
+        store: &AutomationStore,
+        command: &CommandId,
+    ) -> Result<Vec<CommandId>, String> {
+        Self::recover_where(store, |id| id == command)
+    }
+
+    fn recover_where(
+        store: &AutomationStore,
+        chosen: impl Fn(&CommandId) -> bool,
+    ) -> Result<Vec<CommandId>, String> {
         store.recover_credential_updates().map_err(store_error)?;
         let live = |id: &ExecutionId| Self::is_live(store, id);
         let mut commands = Vec::new();
         for record in store.list_recoverable().map_err(store_error)? {
-            if record.launch_phase == LaunchPhase::Ended || live(&record.execution_id)? {
+            if !chosen(&record.command_id)
+                || record.launch_phase == LaunchPhase::Ended
+                || live(&record.execution_id)?
+            {
                 continue;
             }
             // One with damaged records must not keep the others, or awman,
@@ -541,7 +559,10 @@ impl ExecutionController {
         // Finished executions whose owner died before storing the command
         // result: the command is finalized from the durable execution.
         for record in store.list_unfinalized_ended().map_err(store_error)? {
-            if live(&record.execution_id)? || commands.contains(&record.command_id) {
+            if !chosen(&record.command_id)
+                || live(&record.execution_id)?
+                || commands.contains(&record.command_id)
+            {
                 continue;
             }
             commands.push(record.command_id.clone());
@@ -1853,6 +1874,7 @@ impl OwnedExecution {
                     &automation,
                     failure.as_ref(),
                     projection.as_ref(),
+                    exit.exit_code,
                 )?;
                 failure = state
                     .host

@@ -558,12 +558,14 @@ impl ContainerRuntime {
         options
             .require_protected_git_view(self.backend.protected_git_view(), self.backend.name())?;
         let private_git = options.private_git.clone();
+        let redaction = options.output_redaction.clone();
         let id = self.backend.start_project_background(options, request)?;
         Ok(BackgroundContainer::new(
             id,
             Arc::clone(&self.backend),
             project.view.cwd().display().to_string(),
             private_git,
+            redaction,
         ))
     }
 
@@ -638,6 +640,7 @@ impl ContainerRuntime {
         options
             .require_protected_git_view(self.backend.protected_git_view(), self.backend.name())?;
         let private_git = options.private_git.clone();
+        let redaction = options.output_redaction.clone();
         let container_id = self.backend.start_project_background(options, request)?;
 
         let workdir_str = spec.guest_workdir().display().to_string();
@@ -646,6 +649,7 @@ impl ContainerRuntime {
             Arc::clone(&self.backend),
             workdir_str,
             private_git,
+            redaction,
         ))
     }
 

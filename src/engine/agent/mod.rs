@@ -2026,9 +2026,8 @@ impl AgentEngine {
             ));
         }
         // Workflow grant env (the run's fixed commit identity). Delivered
-        // like a secret override (`-e NAME`, value in the runtime child env)
-        // so the values are registered for output redaction, exactly as for
-        // setup and teardown phase containers.
+        // like a secret override (`-e NAME`, value in the runtime child env),
+        // as for setup and teardown phase containers, but not hidden in output.
         for (key, value) in grant_env_values(run) {
             options.push(ContainerOption::EnvOverride {
                 key,
@@ -3177,8 +3176,8 @@ mod workspace_access_tests {
     }
 
     #[test]
-    fn granted_identity_wins_over_explicit_env_and_is_redacted_in_output() {
-        let sandbox = TestSandbox::for_test(TestCase::component("engine::agent::workspace_access_tests::granted_identity_wins_over_explicit_env_and_is_redacted_in_output"));
+    fn granted_identity_wins_over_explicit_env_and_is_not_a_secret() {
+        let sandbox = TestSandbox::for_test(TestCase::component("engine::agent::workspace_access_tests::granted_identity_wins_over_explicit_env_and_is_not_a_secret"));
         let session = session(&sandbox);
         let engine = AgentEngine::new(
             Arc::new(OverlayEngine::new(&session).unwrap()),
@@ -3231,10 +3230,10 @@ mod workspace_access_tests {
             .any(|o| matches!(o, ContainerOption::EnvLiteral(l) if l.key.starts_with("GIT_"))));
         let resolved =
             crate::engine::container::options::ResolvedContainerOptions::resolve(options).unwrap();
-        assert!(!resolved
-            .output_redaction
-            .redact("author=Review Canary")
-            .contains("Review Canary"));
+        assert_eq!(
+            resolved.output_redaction.redact("author=Review Canary"),
+            "author=Review Canary"
+        );
     }
     #[test]
     fn cache_redirects_use_effective_home_and_respect_explicit_env() {

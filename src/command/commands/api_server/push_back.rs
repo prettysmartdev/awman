@@ -28,33 +28,27 @@ use crate::data::config::work_items::WorkItemSource;
 use crate::data::execution_event::{EventPayload, EventSource, EventSourcePhase};
 use crate::data::fs::api_db::{failure_codes, failure_stages, PushedRef, SessionRecord};
 use crate::data::message::{UserMessage, UserMessageSink};
+use crate::data::push_recovery::PushBaseline;
 use crate::data::work_item_ref::WorkItemRef;
 use crate::engine::error::EngineError;
 use crate::engine::git::push_publish::{
-    NoGate, PushFailure, PushObserver, PushOutcome, PushPublisher, PushRetry,
+    NoGate, PushFailure, PushFailureKind, PushObserver, PushOutcome, PushPublisher, PushRetry,
 };
 use crate::engine::git::push_retry::PushRetryPolicy;
 use crate::engine::git::transport::HostGitTransport;
 use crate::engine::git::{GitEngine, GitFrontend};
 
-/// Capture publication state before execution; a workflow may push for itself.
-pub(crate) struct PushBaseline {
-    head: String,
-    origin_sha: Option<String>,
-    unpublished: bool,
-}
-
 /// The pre-command baseline: local head and unpublished state, and the
 /// remote branch head through the same publisher (`verify_only`), so the
 /// remote check has the push session's transport, retry policy, retry
-/// events and cancellation (WI 0145 F1).
+/// events and cancellation (WI 0145 F1). A workflow may push for itself.
 pub(crate) async fn capture_baseline(
     git: GitEngine,
     session: SessionRecord,
     ctx: PushBackContext,
     sink: PushEventSink,
 ) -> Result<Option<PushBaseline>, PushBackError> {
-    if session.session_type != "remote" || !session.push {
+    if !session.pushes() {
         return Ok(None);
     }
     let (Some(branch), Some(clone), Some(url)) = (
@@ -107,7 +101,7 @@ pub(crate) enum PushBackOutcome {
     Pushed(PushedRef),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct PushBackError {
     pub stage: &'static str,
     code: String,
@@ -115,6 +109,37 @@ pub(crate) struct PushBackError {
 }
 
 impl PushBackError {
+    /// `push`/`push_failed`: awman can't push, whatever the remote says.
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self {
+            stage: failure_stages::PUSH,
+            code: failure_codes::PUSH_FAILED.into(),
+            message: message.into(),
+        }
+    }
+
+    /// A failure that was recorded earlier, as [`SavedPushBaseline`] does.
+    ///
+    /// [`SavedPushBaseline`]: crate::data::push_recovery::SavedPushBaseline
+    pub fn known(stage: &str, code: &str, message: impl Into<String>) -> Self {
+        Self {
+            stage: match stage {
+                failure_stages::GIT_AUTH => failure_stages::GIT_AUTH,
+                _ => failure_stages::PUSH,
+            },
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    /// The same failure with another text.
+    pub fn with_message(self, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            ..self
+        }
+    }
+
     pub fn code(&self) -> &str {
         &self.code
     }
@@ -164,6 +189,9 @@ pub(crate) struct PushBackContext {
     pub work_item_source: WorkItemSource,
     /// Set for a session with workspace snapshots.
     pub noted: Option<PushNote>,
+    /// A restart finishes this push. Once the remote has the work, a clone
+    /// that can't record that does not make it a failure.
+    pub recovered: bool,
 }
 
 /// Local preparation of a push-back: leftovers committed, nothing networked.
@@ -186,7 +214,7 @@ fn prepare(
     guard: crate::engine::git::transport::TransportGuard,
     sink: &mut dyn GitFrontend,
 ) -> Result<Option<Prepared>, PushBackError> {
-    if session.session_type != "remote" || !session.push {
+    if !session.pushes() {
         return Ok(None);
     }
     let (Some(branch), Some(clone), Some(url)) =
@@ -226,8 +254,9 @@ pub(crate) async fn publish_after_success(
         transport,
         work_item_source,
         noted,
+        recovered,
     } = ctx;
-    let mut local_sink = PushEventSink(sink.0.clone());
+    let mut local_sink = sink.clone();
     let mut local_guard = crate::engine::git::transport::TransportGuard::new(cancel.clone());
     local_guard.deadline = deadline;
     local_guard.timeout = crate::engine::git::push_retry::PUSH_FIRST_ATTEMPT_TIMEOUT;
@@ -263,7 +292,20 @@ pub(crate) async fn publish_after_success(
         publisher = publisher.noted(id.clone());
     }
     // The engine never force-pushes; rejection leaves the local commit in place.
-    let outcome = publisher.run(&cancel, &mut NoGate, &sink).await?;
+    let outcome = match publisher.run(&cancel, &mut NoGate, &sink).await {
+        // The push of the awman that stopped can have landed after all, also
+        // while this one ran, and others can have gone on from it since.
+        Err(failure)
+            if recovered
+                && failure.kind == PushFailureKind::Rejected
+                && has_landed(&prepared, &cancel, deadline).await =>
+        {
+            PushOutcome::AlreadyPublished {
+                sha: prepared.head.clone(),
+            }
+        }
+        outcome => outcome?,
+    };
     if let Some((note, id)) = noted {
         let sent = matches!(outcome, PushOutcome::Pushed { .. });
         note.finish(prepared.git.clone(), id, sent, deadline).await;
@@ -289,12 +331,38 @@ pub(crate) async fn publish_after_success(
             let git = prepared.git.clone();
             let branch = prepared.branch.clone();
             let recorded = sha.clone();
-            tokio::task::spawn_blocking(move || git.record_published(&branch, &recorded))
-                .await
-                .map_err(|e| EngineError::Git(format!("push task failed: {e}")))??;
+            let mirrored =
+                tokio::task::spawn_blocking(move || git.record_published(&branch, &recorded))
+                    .await
+                    .map_err(|e| EngineError::Git(format!("push task failed: {e}")))
+                    .and_then(|recorded| recorded);
+            match mirrored {
+                Err(error) if !recovered => return Err(error.into()),
+                Err(_) => {
+                    tracing::warn!("The clone does not record that its branch was pushed");
+                }
+                Ok(()) => {}
+            }
             pushed(sha)
         }
     })
+}
+
+/// Whether the remote branch has the prepared commit. `false` if that can't be
+/// found out: then the refusal of the push stands.
+async fn has_landed(
+    prepared: &Prepared,
+    cancel: &CancellationToken,
+    deadline: Option<DateTime<Utc>>,
+) -> bool {
+    let (git, branch) = (prepared.git.clone(), prepared.branch.clone());
+    let head = prepared.head.clone();
+    let mut guard = crate::engine::git::transport::TransportGuard::new(cancel.clone());
+    guard.deadline = deadline;
+    guard.timeout = crate::engine::git::push_retry::PUSH_FIRST_ATTEMPT_TIMEOUT;
+    tokio::task::spawn_blocking(move || git.remote_contains(&branch, &head, &guard))
+        .await
+        .is_ok_and(|landed| landed.unwrap_or(false))
 }
 
 pub(crate) fn leftover_commit_message(
@@ -334,11 +402,31 @@ fn local_work_item_number(value: &str, source: &WorkItemSource) -> Option<u32> {
 
 /// Forward git command echoes, output and retries to the command log and SSE
 /// stream, attributed to the push phase (WI 0137 §5).
-pub(crate) struct PushEventSink(pub EventBusSender);
+#[derive(Clone)]
+pub(crate) struct PushEventSink {
+    events: EventBusSender,
+    retries_only: bool,
+}
 
 impl PushEventSink {
+    pub fn new(events: EventBusSender) -> Self {
+        Self {
+            events,
+            retries_only: false,
+        }
+    }
+
+    /// Without any text of Git: after a restart awman does not know the
+    /// secrets any more that it would have to remove from it.
+    pub fn retries_only(events: EventBusSender) -> Self {
+        Self {
+            events,
+            retries_only: true,
+        }
+    }
+
     fn push_phase(&self) -> EventBusSender {
-        self.0
+        self.events
             .with_source(EventSource::phase(EventSourcePhase::Push))
     }
 }
@@ -360,6 +448,9 @@ impl PushObserver for PushEventSink {
     }
 
     fn message(&self, message: UserMessage) {
+        if self.retries_only {
+            return;
+        }
         self.push_phase().emit(EventPayload::StatusMessage {
             phase: "push".into(),
             message: message.text,
@@ -578,6 +669,7 @@ mod transport_contract_tests {
             ),
             work_item_source: WorkItemSource::Local,
             noted: None,
+            recovered: false,
         };
         let bus = EventBus::new(64);
         bus.redaction()
@@ -588,7 +680,7 @@ mod transport_contract_tests {
             git.clone(),
             record.clone(),
             context(CancellationToken::new()),
-            PushEventSink(bus.sender()),
+            PushEventSink::new(bus.sender()),
         )
         .await
         .unwrap();
@@ -611,7 +703,7 @@ mod transport_contract_tests {
                 vec!["go".into()],
                 baseline,
                 context(CancellationToken::new()),
-                PushEventSink(bus.sender()),
+                PushEventSink::new(bus.sender()),
             )
             .await
             .unwrap();
@@ -642,7 +734,7 @@ mod transport_contract_tests {
             vec!["go".into()],
             baseline,
             context(cancel),
-            PushEventSink(bus.sender()),
+            PushEventSink::new(bus.sender()),
         )
         .await
         .unwrap_err();
