@@ -49,11 +49,16 @@ impl Drop for Job {
     }
 }
 
+/// Name the call that failed. Several here can fail with the same OS error.
+fn at(call: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{call}: {error}"))
+}
+
 pub fn spawn(command: &mut Command) -> io::Result<(Child, Box<dyn Send + Sync>)> {
     // SAFETY: unnamed job, no inherited handle; every return retains RAII ownership.
     let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if handle.is_null() {
-        return Err(io::Error::last_os_error());
+        return Err(at("CreateJobObject", io::Error::last_os_error()));
     }
     let job = Job(handle);
     // SAFETY: correctly sized native struct with all reserved fields zeroed.
@@ -69,15 +74,15 @@ pub fn spawn(command: &mut Command) -> io::Result<(Child, Box<dyn Send + Sync>)>
         )
     } == 0
     {
-        return Err(io::Error::last_os_error());
+        return Err(at("SetInformationJobObject", io::Error::last_os_error()));
     }
     // Contain the child before it can start a helper. Never attach after running.
     command.creation_flags(CREATE_SUSPENDED);
-    let mut child = command.spawn()?;
+    let mut child = command.spawn().map_err(|e| at("Command::spawn", e))?;
     let setup = (|| {
         // SAFETY: both handles are live and owned for the entire call.
         if unsafe { AssignProcessToJobObject(handle, child.as_raw_handle() as HANDLE) } == 0 {
-            return Err(io::Error::last_os_error());
+            return Err(at("AssignProcessToJobObject", io::Error::last_os_error()));
         }
         resume(child.id())
     })();
@@ -94,7 +99,7 @@ fn resume(pid: u32) -> io::Result<()> {
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snapshot == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
+            return Err(at("CreateToolhelp32Snapshot", io::Error::last_os_error()));
         }
         let mut entry: THREADENTRY32 = std::mem::zeroed();
         entry.dwSize = std::mem::size_of_val(&entry) as u32;

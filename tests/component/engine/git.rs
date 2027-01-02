@@ -2215,7 +2215,7 @@ fn malformed_config_and_missing_git_keep_their_original_causes() {
         &[("PATH", &no_git.to_string_lossy())],
     ));
     let error = g.resolve_root(repo.path()).unwrap_err().to_string();
-    assert!(error.contains("local Git process"), "{error}");
+    assert!(error.contains("local Git process: start Git: "), "{error}");
     assert!(!error.contains("bad config line"), "{error}");
     sandbox.finish();
 }
