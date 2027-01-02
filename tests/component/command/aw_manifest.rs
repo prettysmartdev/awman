@@ -857,6 +857,7 @@ fn awman_directory_is_named_once_from_the_final_mounts() {
 
 /// `..` is resolved before the mounts are asked, so a path may take a detour
 /// and still has to end inside them.
+#[cfg(unix)]
 #[test]
 fn parent_directories_resolve_inside_the_mounts() {
     let s = crate::support::sandbox(
@@ -922,6 +923,7 @@ fn parent_directories_resolve_inside_the_mounts() {
 
 /// A word after an option is its value, whatever it says. A word that is
 /// left over could make aw run another manifest than the reviewed one.
+#[cfg(unix)]
 #[test]
 fn option_values_are_never_read_as_subcommands() {
     let s = crate::support::sandbox(
