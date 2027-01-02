@@ -94,6 +94,34 @@ mod tests {
         env.set("CARGO_TARGET_DIR", root.join("build"));
         // CI colors the summary; archive reuse is checked through JUnit below.
         env.set("CARGO_TERM_COLOR", "always");
+        #[cfg(all(windows, target_env = "msvc"))]
+        {
+            // This fixture tests archive reuse, with all descendants reaped.
+            // MSVC's linker can leave vctip running and modifying the private
+            // profile after Cargo exits. Use the pinned compiler's bundled
+            // LLVM linker; retain the SDK inputs and the strict leak checks.
+            let rustc = env.resolve(std::ffi::OsStr::new("rustc")).unwrap();
+            sandbox.allow_tool(&rustc);
+            let libdir = sandbox
+                .command(&rustc)
+                .envs(&env)
+                .args(["--print", "target-libdir"])
+                .run();
+            libdir.assert_success();
+            let linker = PathBuf::from(libdir.stdout.trim())
+                .parent()
+                .unwrap()
+                .join("bin/rust-lld.exe");
+            assert!(linker.is_file(), "pinned Rust bundled linker is missing");
+            // Rust 1.94 infers the MSVC LLD flavor from `rust-lld.exe`.
+            env.set(
+                format!(
+                    "CARGO_TARGET_{}_PC_WINDOWS_MSVC_LINKER",
+                    std::env::consts::ARCH.to_uppercase()
+                ),
+                linker,
+            );
+        }
         let cargo = env.resolve(std::ffi::OsStr::new("cargo")).unwrap();
         sandbox.allow_tool(&cargo);
         sandbox

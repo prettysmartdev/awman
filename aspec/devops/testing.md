@@ -634,6 +634,13 @@ machine-wide installer location and configuration roots to discover MSVC.
 The installer's COM server reads its installation metadata under `ProgramData`;
 retaining only the executable location does not make that enumeration work.
 This does not inherit user-profile paths, credentials or daemon addresses.
+The tiny archive-reuse fixture locates the pinned compiler's bundled
+`rust-lld.exe` through `rustc --print target-libdir` and requires the file to
+exist before selecting it for that fixture. Rust's MSVC LLD flavor retains
+SDK library discovery while avoiding MSVC's background telemetry helper.
+Project and shipping builds retain their configured linker. Descendant,
+private-directory, reparse, hard-link and cleanup checks remain strict; an
+unexpected helper or cleanup error still fails the fixture.
 A runner fixture inside a test owns its own private HOME and default roots;
 it does not claim the outer
 runner's already nested `AWMAN_TEST_TMPROOT`. Real explicit-root validation and
