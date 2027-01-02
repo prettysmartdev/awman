@@ -263,6 +263,7 @@ fn build_job(m: &Manifest, id: &str) -> String {
         &format!("Build {id}"),
         &format!("    needs: plan\n    if: ${{{{ {cond} }}}}\n"),
         "${{ needs.plan.outputs.gate }}-${{ inputs.mode }}",
+        "${{ inputs.ref || github.sha }}",
     )
 }
 
@@ -275,6 +276,7 @@ pub(super) fn flake_archive(m: &Manifest) -> String {
         "Archive for independent Linux repetitions",
         "",
         "nightly-flake",
+        "${{ github.sha }}",
     )
 }
 
@@ -285,6 +287,7 @@ fn render_build_job(
     name: &str,
     admission: &str,
     scope: &str,
+    reference: &str,
 ) -> String {
     let b = &m.builds[id];
     let p = &m.platforms[&b.platform];
@@ -297,7 +300,7 @@ fn render_build_job(
         s.push_str("    outputs:\n      archive_sha256: ${{ steps.digests.outputs.archive_sha256 }}\n      expected_sha256: ${{ steps.digests.outputs.expected_sha256 }}\n      binary_sha256: ${{ steps.digests.outputs.binary_sha256 }}\n");
     }
     s.push_str("    steps:\n");
-    s.push_str(&indent(&checkout(false), 6));
+    s.push_str(&indent(&checkout_ref(false, reference), 6));
     s.push('\n');
     let mut extra = Vec::new();
     let target;

@@ -50,8 +50,7 @@ Unit, lint, doctest and parity suites always run. Unknown/shared paths select th
 
 A gate is a named set of suites on named build cells. A suite is a set of tests
 of one tier; a build cell is one compilation (platform × feature set × profile)
-whose test archive is reused by every job that needs it, so nothing is compiled
-twice.
+whose test archive is reused by every dependent test job within that gate.
 
 | Gate | Runs on | Contents |
 |---|---|---|

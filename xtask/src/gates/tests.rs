@@ -887,6 +887,19 @@ fn stress_archive_is_independent_of_native_gate_outcomes_and_keeps_all_five_runs
             .unwrap()
             .clone()
     };
+    // Nightly has no checkout override input; CI must still accept its exact ref.
+    assert_eq!(
+        step(producer, "Check out the commit under test")["with"]["ref"].as_str(),
+        Some("${{ github.sha }}")
+    );
+    assert_eq!(
+        step(
+            &ci["jobs"]["build-linux-x64-default"],
+            "Check out the commit under test"
+        )["with"]["ref"]
+            .as_str(),
+        Some("${{ inputs.ref || github.sha }}")
+    );
     // The independent producer uses the full build path, not a reduced test archive.
     for name in [
         "Build the nextest archive and the debug binary",
