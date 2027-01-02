@@ -108,7 +108,7 @@ mod tests {
                 .args(["--print", "target-libdir"])
                 .run();
             libdir.assert_success();
-            let linker = PathBuf::from(libdir.stdout.trim())
+            let linker = PathBuf::from(libdir.stdout_text().trim())
                 .parent()
                 .unwrap()
                 .join("bin/rust-lld.exe");
