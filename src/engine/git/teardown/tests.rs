@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use awman_test_support::fixtures::ReadOnlyDir;
 use awman_test_support::fixtures::{Repo, RepoBuilder};
 use awman_test_support::{TestCase, TestSandbox};
 
@@ -94,8 +96,9 @@ fn a_directory_that_cannot_be_deleted_is_reported_and_recorded() {
     std::fs::create_dir(&parent).unwrap();
     let path = repo.worktree("trees/stuck", "awman/stuck");
     let git = GitEngine::with_env(env(&s));
-    // Its contents can go, but nothing can be unlinked from the parent.
-    set_mode(&parent, 0o555);
+    // Its contents can go, but nothing can be unlinked from the parent, by
+    // root either.
+    let held = ReadOnlyDir::new(&parent);
 
     let outcome = git
         .teardown_worktree(repo.path(), &path, TeardownMode::Discard, None)
@@ -105,7 +108,7 @@ fn a_directory_that_cannot_be_deleted_is_reported_and_recorded() {
         .load(&path)
         .unwrap()
         .expect("the leftover keeps its cleanup identity");
-    set_mode(&parent, 0o755);
+    held.restore();
 
     assert!(!outcome.is_complete());
     let reason = outcome.incomplete_reason().unwrap();

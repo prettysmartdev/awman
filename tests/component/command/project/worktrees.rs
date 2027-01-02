@@ -476,7 +476,7 @@ fn rollback_never_deletes_a_branch_that_existed_before_the_run() {
 #[cfg(unix)]
 #[test]
 fn a_failed_worktree_add_removes_the_branch_it_created() {
-    use std::os::unix::fs::PermissionsExt;
+    use awman_test_support::fixtures::ReadOnlyDir;
     let s = crate::support::sandbox(
         "command::project::worktrees::a_failed_worktree_add_removes_the_branch_it_created",
     );
@@ -487,10 +487,11 @@ fn a_failed_worktree_add_removes_the_branch_it_created() {
 
     let parent = s.work().join("locked");
     std::fs::create_dir_all(&parent).unwrap();
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Read-only for root too.
+    let held = ReadOnlyDir::new(&parent);
     let path = parent.join("doomed");
     let result = git.create_worktree_logged(&root, &path, "doomed", &mut sink);
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    held.restore();
 
     let err = result.expect_err("a read-only parent refuses the worktree");
     assert!(err.to_string().contains("git worktree add failed"), "{err}");

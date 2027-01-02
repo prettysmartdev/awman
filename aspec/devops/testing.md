@@ -245,6 +245,11 @@ runtime exceeds the tier deadline. Preserve the assertions and deadline.
   config, index; `write_layout`, `write_archive`) and `CredentialFiles` (fake
   Claude, Codex and `gh` credential files whose secrets are `test-secret-…` and
   are redacted from failure output).
+- `ReadOnlyDir::new(&dir)` (Unix) makes a directory refuse new, renamed and
+  removed entries until the guard is dropped, for root as well: mode bits for
+  an ordinary user, the immutable flag where those do not bind. Use it instead
+  of `chmod` for a test about a write or delete that is refused; where the
+  refusal cannot be had it is `BLOCKED[read-only-dir]`.
 - `sandbox.fixture(id)` returns a file from the content-addressed fixture store,
   verified against `[fixtures.<id>]` `sha256` in `ci/gates.toml`. A fixture whose
   pin is still `pending` produces `BLOCKED[fixture:<id>]`.
