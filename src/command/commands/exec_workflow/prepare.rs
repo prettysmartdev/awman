@@ -2071,8 +2071,7 @@ impl PhaseEnvironment {
     /// by name, through the container factory).
     ///
     /// - The run's fixed identity is passed by name, like an agent
-    ///   container's `grant_env`, so its values are registered for output
-    ///   redaction.
+    ///   container's `grant_env`. It is not hidden in output.
     /// - awman's own Git/gh settings are container literals, never
     ///   name-passed overrides (security.md, "Workflow prerequisite grants").
     pub(super) fn add_grant(

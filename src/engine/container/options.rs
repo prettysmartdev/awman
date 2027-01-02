@@ -1638,20 +1638,18 @@ impl ResolvedContainerOptions {
                     .collect(),
             );
         }
-        for (_, value) in self
-            .resolved_env_grants
-            .iter()
-            .flatten()
-            .chain(self.env_overrides.iter())
-        {
+        // A commit identity is not a secret.
+        let secrets = || {
+            let grants = self.resolved_env_grants.iter().flatten();
+            grants.chain(&self.env_overrides).filter(|(key, _)| {
+                !key.starts_with("GIT_AUTHOR_") && !key.starts_with("GIT_COMMITTER_")
+            })
+        };
+        for (_, value) in secrets() {
             self.output_redaction.add(value.clone());
         }
-        let mut names: Vec<_> = self
-            .resolved_env_grants
-            .iter()
-            .flatten()
+        let mut names: Vec<_> = secrets()
             .map(|(key, _)| key.clone())
-            .chain(self.env_overrides.iter().map(|(key, _)| key.clone()))
             .chain(self.agent_credentials.iter().map(|(key, _)| key.clone()))
             .collect();
         names.sort();

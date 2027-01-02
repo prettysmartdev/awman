@@ -3,6 +3,8 @@ mod command_secrets;
 #[cfg(unix)]
 pub(crate) mod login_values;
 mod mount_scope;
+#[cfg(unix)]
+mod setting_grants;
 mod trust;
 
 mod project;

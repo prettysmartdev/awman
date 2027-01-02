@@ -1919,7 +1919,8 @@ written to the command record or idempotency record. After a daemon restart,
 queued commands whose secret values were lost fail before execution with
 `failure.stage: "preflight"` and `failure.code: "secrets_lost"`; submit the
 command again with its secrets. Events, command results and logs are redacted
-for registered secret values and common encoded forms. Redaction is not
+for registered secret values of 8 or more characters and common encoded forms.
+A shorter secret is not hidden. Redaction is not
 content scanning for files: `/awman/output` files and raw terminal bytes are
 not redacted and must not be used to store or display secrets.
 

@@ -341,15 +341,18 @@ mod tests {
     #[test]
     fn an_encoded_form_registered_as_a_value_of_its_own_must_be_found_too() {
         use base64::Engine as _;
-        let encoded = base64::engine::general_purpose::STANDARD.encode("first");
-        for order in [["first", encoded.as_str()], [encoded.as_str(), "first"]] {
+        let encoded = base64::engine::general_purpose::STANDARD.encode("the-first");
+        for order in [
+            ["the-first", encoded.as_str()],
+            [encoded.as_str(), "the-first"],
+        ] {
             let world = World::new();
             let set = RedactionSet::new();
             world.start(&set, &[]);
             for value in order {
                 set.add(SecretString::new(value));
             }
-            assert_eq!(world.name(&["first"]), "changed");
+            assert_eq!(world.name(&["the-first"]), "changed");
             assert_eq!(world.name(&order), "proven");
         }
     }
@@ -370,30 +373,30 @@ mod tests {
     #[test]
     fn a_retired_or_removed_record_proves_nothing_and_never_returns() {
         let world = World::new();
-        let set = set_of(&["value"]);
+        let set = set_of(&["the-value"]);
         world.start(&set, &[]);
         set.clone().clear();
         assert!(!world.path().exists());
-        assert_eq!(world.name(&["value"]), "changed");
+        assert_eq!(world.name(&["the-value"]), "changed");
 
         let world = World::new();
-        let set = set_of(&["value"]);
+        let set = set_of(&["the-value"]);
         world.start(&set, &[]);
         std::fs::remove_file(world.path()).unwrap();
-        set.add(SecretString::new("late"));
+        set.add(SecretString::new("later-on"));
         assert!(!world.path().exists());
         // The run itself keeps its protection.
-        assert_eq!(set.redact("value late"), "*** ***");
+        assert_eq!(set.redact("the-value later-on"), "*** ***");
     }
 
     #[test]
     fn a_value_that_can_neither_be_recorded_nor_voided_withholds_output() {
         let world = World::new();
-        let set = set_of(&["value"]);
+        let set = set_of(&["the-value"]);
         world.start(&set, &[]);
         std::fs::remove_file(world.path()).unwrap();
         std::fs::create_dir_all(world.path().join("occupied")).unwrap();
-        set.add(SecretString::new("late"));
+        set.add(SecretString::new("later-on"));
         assert!(set.is_retired());
         assert_eq!(set.redact("anything at all"), "***");
     }
