@@ -42,6 +42,14 @@ fn protected_snapshot(home: &Path) -> Result<Snapshot> {
     Ok(result)
 }
 
+fn windows_compiler_input(name: &str) -> bool {
+    // Rust's MSVC locator uses these machine-wide roots to find vswhere when
+    // COM discovery is unavailable. User profiles and credentials stay out.
+    ["LIB", "INCLUDE", "ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .any(|input| name.eq_ignore_ascii_case(input))
+}
+
 fn inherited_input(name: &str) -> bool {
     [
         "PATH",
@@ -71,9 +79,9 @@ fn inherited_input(name: &str) -> bool {
         "CI",
     ]
     .contains(&name)
-        // Windows artifact tests compile their harness inside this private
-        // environment; MSVC needs the selected SDK's library and header paths.
-        || (cfg!(windows) && ["LIB", "INCLUDE"].contains(&name))
+        // Nested archive and artifact tests compile inside this private
+        // environment: retain SDK paths and machine-wide compiler discovery.
+        || (cfg!(windows) && windows_compiler_input(name))
         || name.starts_with("CARGO_")
         || name.starts_with("RUSTUP_")
         || name.starts_with("PKG_CONFIG_")
@@ -362,6 +370,37 @@ fn owned_in_ps_listing(listing: &str, root: &Path, uid: u32, me: u32) -> Vec<(u3
 mod tests {
     use super::*;
 
+    #[test]
+    fn windows_compiler_discovery_roots_do_not_inherit_user_state() {
+        for key in [
+            "LIB",
+            "INCLUDE",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "programfiles(x86)",
+        ] {
+            assert!(windows_compiler_input(key), "lost compiler input {key}");
+        }
+        for key in [
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "GH_TOKEN",
+            "SSH_AUTH_SOCK",
+            "DOCKER_HOST",
+            "AWMAN_API_TOKEN",
+            "GIT_CONFIG_GLOBAL",
+            "ProgramFiles_TOKEN",
+            "ProgramFiles(x86)_TOKEN",
+        ] {
+            assert!(
+                !windows_compiler_input(key),
+                "user state {key} is not a compiler input"
+            );
+        }
+    }
+
     /// A run with the default root choice. These tests themselves run under
     /// a runner whose AWMAN_TEST_TMPROOT is already nested, so they must not
     /// inherit it: one more runner level would not fit a guest socket.
@@ -423,7 +462,7 @@ mod tests {
         }
         assert!(inherited_input("CI"));
         #[cfg(windows)]
-        for sdk_input in ["LIB", "INCLUDE"] {
+        for sdk_input in ["LIB", "INCLUDE", "ProgramFiles", "ProgramFiles(x86)"] {
             assert!(
                 inherited_input(sdk_input),
                 "lost MSVC SDK input {sdk_input}"

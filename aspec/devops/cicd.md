@@ -284,7 +284,7 @@ reports, plus:
 - `mutation`: `cargo-mutants` on `src/data` and `src/command`, sampled. Freeze
   the complete daily sample early, using the immutable workflow invocation's
   UTC creation date rather than the queued worker's clock. Keep that timestamp
-  with the plan so midnight and retries cannot resample the run. Start its 64 partitions after coverage
+  with the plan so midnight and retries cannot resample the run. Start its 128 partitions after coverage
   terminates so the fan-out cannot hold coverage behind its worker queue.
   Coverage failure or missing coverage evidence does not skip any mutant:
   partitions run with a successful plan unless the workflow itself is cancelled.

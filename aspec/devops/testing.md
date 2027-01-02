@@ -588,8 +588,8 @@ fails the run; it never builds the checkout or reuses another invocation's paylo
 Nightly mutation selects the UTC day from the immutable workflow invocation's
 creation timestamp, retains that timestamp and freezes the existing 1/40 sample
 once. A queued worker crossing midnight cannot change the selection. It is bound to
-the source, tree, run and attempt. It divides that same sample among 64 hosted
-partitions: residue `d + 40*p` modulo `40*64` is partition `p` of daily residue
+the source, tree, run and attempt. It divides that same sample among 128 hosted
+partitions: residue `d + 40*p` modulo `40*128` is partition `p` of daily residue
 `d` modulo 40. The union is unchanged, with no duplicate mutants. Each partition
 keeps both workers, one compiler per worker, the complete original test selection
 and all deadlines. Retained outcomes showed 471 seconds for baseline compilation
@@ -597,8 +597,16 @@ and 341 seconds to rebuild one mutant; the single job completed only 16 of 638
 selected mutants before its one-hour limit. Parallel partitions address that
 serial workload without treating a longer timeout as coverage.
 
+A later 64-partition run demonstrated the remaining compile tail: one ten-mutant
+partition completed eight before its unchanged one-hour job limit, with a
+713-second baseline build and 508–752-second completed rebuilds. Its six surviving
+mutants and two unfinished compiles remain findings. The 128 smaller partitions
+reduce the work in each job while keeping both workers, one compiler per worker,
+the entire original test inventory, all mutants and all deadlines. Only complete
+source-specific outcomes establish that this schedule finishes.
+
 Every partition retains its expected inventory and complete cargo-mutants output.
-Reconciliation requires all 64 partitions, one successful build/test baseline in
+Reconciliation requires all 128 partitions, one successful build/test baseline in
 each, and exactly one completed outcome for every selected mutant. Missing,
 duplicate, unexpected, timed-out or partial results remain nonpassing. Surviving
 mutants remain diagnostic findings, listed in summaries and retained in full;
@@ -610,6 +618,21 @@ the existing Nightly verdict policy for diagnostics unchanged.
 Every selected suite must contain tests. The runner captures compiled inventory, executes with zero retries, clears stale JUnit, and records source hashes and actual results. Missing tests, required skips and changed inputs fail validation. Component contracts in private library modules are selected explicitly by the manifest; placement alone never grants unit-tier privileges.
 
 Tests own their private HOME, Git configuration, processes and sockets through TestSandbox. The runner watches the real Git configuration for changes and checks for run-owned process leaks on Linux. It does not watch the operator's live `.awman` tree: an ordinary session may update its heartbeat or disk while tests run. Child environment and capability checks remain the test escape boundary. An unexpected write to the operator's `.awman` by a test child is no longer caught by the runner's filesystem canary; restore that detection only with ownership attribution, not a snapshot of unrelated user activity. This is test resource ownership, not a sandbox for hostile native code; never run an untrusted PR on a privileged host.
+
+Windows build inputs include `LIB`, `INCLUDE`, `ProgramFiles` and
+`ProgramFiles(x86)`: the pinned Rust compiler needs the machine-wide installer
+roots to locate MSVC when COM discovery is unavailable. This does not inherit
+user-profile paths, credentials or daemon addresses. A runner fixture inside a
+test owns its own private HOME and default roots; it does not claim the outer
+runner's already nested `AWMAN_TEST_TMPROOT`. Real explicit-root validation and
+socket-path limits remain strict.
+
+The real Docker host-access boundary arranges address availability within the
+same 20-second readiness budget as its component fixture. Only the short probe's
+timeout is transient; other errors and an unsupported host still fail. The
+800-millisecond Docker queries and one-second status request remain bounded.
+Container creation, name/address identity, negative host-access and actual
+traffic assertions each keep their original single execution and limits.
 
 On macOS every runner invocation defaults to a short, owner-only root under
 `/private/tmp`, including hosted artifact tests. The ambient `/var/folders/...`

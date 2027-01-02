@@ -12,7 +12,7 @@ use std::{
     process::ExitCode,
 };
 
-pub const PARTITIONS: usize = 64;
+pub const PARTITIONS: usize = 128;
 const DAILY_SHARDS: usize = 40;
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {

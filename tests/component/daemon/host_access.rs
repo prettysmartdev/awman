@@ -186,6 +186,10 @@ async fn a_docker_that_hangs_costs_status_little_and_gives_no_address() {
     // Clients of the readiness probe wait five seconds, as `request_at` does.
     assert_eq!(world.status().await.get("host_access"), None);
     world.docker.release();
+    gateway(&world.docker, "127.0.0.1");
+    // A transiently unavailable probe can become ready without changing the
+    // per-request bound or serving an old address while it is unavailable.
+    world.reports(Some("127.0.0.1")).await;
     world.stop().await;
     s.finish();
 }

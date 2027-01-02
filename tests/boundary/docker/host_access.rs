@@ -6,6 +6,7 @@ use crate::support;
 use awman::engine::agent_runtime::AgentRuntimeEngine;
 use awman::engine::container::background::BackgroundLaunchRequest;
 use awman::engine::container::ContainerRuntime;
+use awman::engine::error::EngineError;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -38,9 +39,19 @@ fn the_host_name_reaches_a_service_at_the_reported_address() {
     let engine = Engine::grant(&mut sandbox);
     let base = engine.base_image();
     let runtime = ContainerRuntime::docker_in(engine.snapshot());
-    let address = AgentRuntimeEngine::host_access_address(&runtime)
-        .expect("Docker answers")
-        .unwrap_or_else(|| panic!("BLOCKED[docker]: the engine does not run on this machine"));
+    // Status deliberately omits the address when its short probe times out.
+    // Arrange an available address as the component fixture does; the real
+    // container traffic below still gets one attempt and its original limits.
+    let address = awman_test_support::wait_for(
+        "the local Docker host address",
+        Duration::from_secs(20),
+        || match AgentRuntimeEngine::host_access_address(&runtime) {
+            Ok(Some(address)) => Some(address),
+            Ok(None) => panic!("BLOCKED[docker]: the engine does not run on this machine"),
+            Err(EngineError::Container(message)) if message == "docker timed out" => None,
+            Err(error) => panic!("Docker host address: {error}"),
+        },
+    );
     assert!(
         !address.is_unspecified() && !address.is_loopback(),
         "{address}"

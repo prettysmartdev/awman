@@ -59,8 +59,12 @@ mod tests {
     #[test]
     /// hygiene-allow(H2): Command only inspects the runner's isolated environment; test tool invocations use supervised sandbox commands.
     fn suites_run_from_one_extraction_after_the_archive_and_source_are_unusable() {
-        let isolation = isolation::Run::new().unwrap();
         let mut sandbox = TestSandbox::for_test(TestCase::component("test::archive_reuse"));
+        // This is a separate runner fixture inside the outer runner. Its
+        // roots must not nest another guest socket below the outer TMPROOT.
+        let isolation =
+            isolation::Run::for_roots(sandbox.home().to_owned(), None, &std::env::temp_dir())
+                .unwrap();
         let root = sandbox.work();
         std::fs::create_dir(root.join("src")).unwrap();
         std::fs::create_dir(root.join(".config")).unwrap();
@@ -88,6 +92,8 @@ mod tests {
         // A separate tiny workspace must not contend with the running test's
         // Cargo output directory or depend on any checkout build products.
         env.set("CARGO_TARGET_DIR", root.join("build"));
+        // CI colors the summary; archive reuse is checked through JUnit below.
+        env.set("CARGO_TERM_COLOR", "always");
         let cargo = env.resolve(std::ffi::OsStr::new("cargo")).unwrap();
         sandbox.allow_tool(&cargo);
         sandbox
@@ -124,11 +130,6 @@ mod tests {
                 .args(command.get_args())
                 .run();
             result.assert_success();
-            let output = String::from_utf8_lossy(&result.stderr);
-            assert!(
-                output.contains("1 test run") && output.contains("1 passed"),
-                "{output}"
-            );
             let junit = super::super::nextest_junit_path(&root).unwrap();
             let records =
                 crate::evidence::junit::parse(&std::fs::read_to_string(&junit).unwrap()).unwrap();
@@ -137,7 +138,7 @@ mod tests {
             assert_eq!(records[0].outcome, crate::evidence::schema::Outcome::Passed);
             std::fs::remove_file(junit).unwrap();
         }
-        sandbox.finish();
         isolation.finish().unwrap();
+        sandbox.finish();
     }
 }
