@@ -318,6 +318,11 @@ pub async fn run_agent_session(
         },
     )
     .await;
+    crate::command::commands::aw_manifest_trust::keep_forks(
+        request.run_opts.aw_manifest.as_deref(),
+        None,
+        frontend,
+    );
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => return Err(launch_failed(frontend, error.into())),

@@ -858,12 +858,11 @@ fn aw_record(dir: &std::path::Path, id: &str) {
     .unwrap();
 }
 
-/// aw's sessions are judged by the hooks of the manifest that the run was
-/// admitted with. A lost run that waits for its secrets is published by a
-/// later process, which must still know them: without them every conversation
-/// with hook state would be refused, although its hooks are supported.
+/// A lost run that waits for its secrets is published by a later process. Its
+/// conversations are kept then too, without the hook state they came with.
+/// Records of an awman that still named qualified hooks are read as they are.
 #[tokio::test]
-async fn a_lost_aw_run_that_waits_is_judged_by_the_hooks_it_was_admitted_with() {
+async fn a_lost_aw_run_that_waits_keeps_its_conversation_without_hook_state() {
     let world = World::new().await;
     world.offer(&[HOST], &[SENT]);
     let agent = AgentName::new("aw").unwrap();
@@ -891,8 +890,7 @@ async fn a_lost_aw_run_that_waits_is_judged_by_the_hooks_it_was_admitted_with() 
     };
     let mut p = enter(request("lost", None)).await.unwrap();
     let sessions = p.run_state().run_dir.join(".local/state/aw/sessions");
-    // LOST has state of a supported hook, OTHER of one that is not.
-    for (id, key) in [(LOST, "always-by-origin"), (OTHER, "deny-list")] {
+    for id in [LOST, OTHER] {
         let dir = sessions.join(id);
         aw_record(&dir, id);
         let said = serde_json::json!({"text": [HOST, SENT]});
@@ -902,7 +900,7 @@ async fn a_lost_aw_run_that_waits_is_judged_by_the_hooks_it_was_admitted_with() 
         )
         .unwrap();
         std::fs::create_dir_all(dir.join("hooks/gate")).unwrap();
-        std::fs::write(dir.join("hooks/gate").join(key), "[]").unwrap();
+        std::fs::write(dir.join("hooks/gate/deny-list"), "[]").unwrap();
     }
     p.bind_run_redaction(set_of(&[HOST, SENT]), &set_of(&[SENT]))
         .unwrap();
@@ -911,14 +909,14 @@ async fn a_lost_aw_run_that_waits_is_judged_by_the_hooks_it_was_admitted_with() 
         .unwrap();
     let id = p.execution_id().clone();
     drop(p);
-    // What binding the admitted manifest records for the run.
-    let hooks: std::collections::BTreeMap<String, String> =
-        [("gate".to_owned(), "gate-ask".to_owned())].into();
+    // An older awman recorded the hooks it had qualified.
     {
         let lease = lock();
-        let mut m = lease.read_manifest().unwrap().unwrap();
-        m.owner.as_mut().unwrap().aw_hooks = hooks.clone();
-        lease.write_manifest(&m).unwrap();
+        let path = lease.layout().root().join("manifest.json");
+        let mut m: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["owner"]["aw_hooks"] = serde_json::json!({"gate": "gate-ask"});
+        std::fs::write(&path, m.to_string()).unwrap();
     }
 
     world.offer(&[HOST], &[]);
@@ -928,9 +926,7 @@ async fn a_lost_aw_run_that_waits_is_judged_by_the_hooks_it_was_admitted_with() 
     ));
     let m = lock().read_manifest().unwrap().unwrap();
     assert_eq!(m.pending.len(), 1);
-    assert_eq!(m.pending[0].aw_hooks, hooks);
-    assert!(m.refused_sessions[OTHER].starts_with("aw_hook_state_unqualified"));
-    assert!(!m.refused_sessions.contains_key(LOST));
+    assert!(m.refused_sessions.is_empty());
 
     world.offer(&[HOST], &[SENT]);
     let p = enter(request("lost", Some(LOST)))
@@ -940,13 +936,14 @@ async fn a_lost_aw_run_that_waits_is_judged_by_the_hooks_it_was_admitted_with() 
     let lease = lock();
     let m = lease.read_manifest().unwrap().unwrap();
     assert!(m.pending.is_empty());
-    assert!(m.native_sessions.iter().any(|r| r.id.as_str() == LOST));
+    for id in [LOST, OTHER] {
+        assert!(m.native_sessions.iter().any(|r| r.id.as_str() == id));
+    }
     let kept = lease
         .generation_tree(m.current_generation)
         .join(format!(".local/state/aw/sessions/{LOST}"));
     let text = std::fs::read_to_string(kept.join("conversation.jsonl")).unwrap();
     assert_eq!(text.matches("***").count(), 2, "{text}");
-    // History only: the state that qualified it is not carried over.
     assert!(!kept.join("hooks").exists());
     drop(lease);
     world.assert_no_secret_on_disk();

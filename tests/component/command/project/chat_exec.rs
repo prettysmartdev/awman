@@ -773,7 +773,6 @@ async fn an_admitted_definition_snapshot_survives_an_edit_before_option_resoluti
         non_interactive: true,
         initial_prompt: Some("review".into()),
         yolo: Some(YoloMode::Enabled),
-        yolo_authorized: true,
         ..Default::default()
     };
     let mode_flags = |resolved: awman::engine::container::options::ResolvedContainerOptions| {

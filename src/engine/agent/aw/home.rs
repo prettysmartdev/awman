@@ -1,4 +1,4 @@
-//! Select one layout for discovery, settings staging and the trust mount.
+//! Select one layout for discovery and settings staging.
 use super::Refusal;
 use crate::data::{config::env::EnvSnapshot, fs::aw_inputs};
 use std::path::{Path, PathBuf};
@@ -9,25 +9,25 @@ pub const GUEST_HOME: &str = "/home/awman";
 pub const CONFIG_ROOTS: [&str; 2] = [".aw", ".config/aw"];
 
 /// The one selection used by inspection, inventory, admission and staging:
-/// the active home below `root`, and whether the host has it. An existing
-/// `~/.aw` wins even when it is empty.
-pub(crate) fn active(root: &Path) -> Result<(&'static str, bool), Refusal> {
-    let mut exists = false;
+/// the active home below `root`, whether or not the host has one. An
+/// existing `~/.aw` wins even when it is empty.
+pub(crate) fn active(root: &Path) -> Result<&'static str, Refusal> {
     for config in CONFIG_ROOTS {
-        exists = aw_inputs::directory(root, Path::new(config))
-            .map_err(|_| super::unsafe_input(&root.join(config)))?;
-        if exists {
-            return Ok((config, true));
+        if aw_inputs::directory(root, Path::new(config))
+            .map_err(|e| super::refused(&root.join(config), aw_inputs::cause(&e)))?
+        {
+            return Ok(config);
         }
     }
-    Ok((CONFIG_ROOTS[1], exists))
+    Ok(CONFIG_ROOTS[1])
 }
 
 /// Host variables that move aw's home for the host's own aw. awman does not
 /// follow them; the notice names the variable, never its value.
 pub(crate) fn relocation(env: &EnvSnapshot) -> Option<String> {
     let home = env.home_dir()?;
-    let var = if env.get("AW_HOME").is_some_and(|v| !v.is_empty()) {
+    let moved = |v: &str| !v.is_empty() && Path::new(v) != home.join(".aw");
+    let var = if env.get("AW_HOME").is_some_and(moved) {
         "AW_HOME"
     } else {
         let moved = env
@@ -35,7 +35,7 @@ pub(crate) fn relocation(env: &EnvSnapshot) -> Option<String> {
             .map(Path::new)
             .is_some_and(|dir| dir.is_absolute() && dir != home.join(".config"));
         // aw ignores the XDG directories while ~/.aw exists.
-        if !moved || active(&home).is_ok_and(|(config, _)| config == ".aw") {
+        if !moved || active(&home).is_ok_and(|config| config == ".aw") {
             return None;
         }
         "XDG_CONFIG_HOME"
@@ -60,14 +60,7 @@ impl Home {
         if !root.is_absolute() {
             return Err(super::unsafe_input(&root));
         }
-        let (config, _) = active(&root)?;
+        let config = active(&root)?;
         Ok(Self { root, config })
-    }
-    pub fn trust(&self, guest: &Path) -> PathBuf {
-        guest.join(if self.config == ".aw" {
-            ".aw/state/trust"
-        } else {
-            ".local/state/aw/trust"
-        })
     }
 }

@@ -105,6 +105,8 @@ pub struct AdmissionConfig {
     pub native_channel: bool,
     /// The adapter has an established task delivery operation.
     pub delivery: bool,
+    /// The adapter's `done` also means that the next task can be sent.
+    pub done_is_ready: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -809,6 +811,12 @@ impl AdmissionCell {
                         None,
                     ));
                 }
+                // With no turn left open, such a `done` reads like `idle`.
+                if self.config.done_is_ready && self.turn.is_none() {
+                    self.osc.idle = !self.before_watermark(observation);
+                    self.osc.blocked = None;
+                    self.osc.error = false;
+                }
             }
             ObservationKind::OscError => {
                 self.osc.seen = true;
@@ -1386,6 +1394,7 @@ mod tests {
                 osc_enabled: osc,
                 native_channel: native,
                 delivery: true,
+                done_is_ready: false,
             },
             None,
         )
@@ -1495,6 +1504,26 @@ mod tests {
         assert_eq!(r.completion_source, CompletionSource::Osc7501);
         assert_ne!(c.snapshot().state, AutomationState::Ready);
         f.osc(&mut c, ObservationKind::OscIdle);
+        assert_eq!(c.snapshot().state, AutomationState::Ready);
+    }
+
+    /// aw reports `idle` only before its first turn; after that, `done`.
+    #[test]
+    fn a_second_task_is_admitted_after_done_when_the_adapter_says_so() {
+        let mut c = cell(AutomationMode::Auto, false, true);
+        c.config.done_is_ready = true;
+        let mut f = Feed::new();
+        f.osc(&mut c, ObservationKind::OscIdle);
+        for _ in 0..2 {
+            assert_eq!(c.snapshot().state, AutomationState::Ready);
+            submit(&mut c);
+            // A late `done` of the turn before opens nothing.
+            f.osc(&mut c, ObservationKind::OscDone);
+            assert_eq!(c.snapshot().state, AutomationState::Submitting);
+            f.osc(&mut c, ObservationKind::OscWorking);
+            let e = f.osc(&mut c, ObservationKind::OscDone);
+            assert!(completed(&e).is_some());
+        }
         assert_eq!(c.snapshot().state, AutomationState::Ready);
     }
 
@@ -1820,6 +1849,7 @@ mod tests {
                 osc_enabled: true,
                 native_channel: true,
                 delivery: true,
+                done_is_ready: false,
             },
             Some(NativeSessionId::parse("wanted").unwrap()),
         );
@@ -1890,6 +1920,7 @@ mod tests {
                 osc_enabled: false,
                 native_channel: true,
                 delivery: true,
+                done_is_ready: false,
             },
             Some(NativeSessionId::parse("s1").unwrap()),
         );

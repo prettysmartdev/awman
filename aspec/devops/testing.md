@@ -311,8 +311,10 @@ starting any lease or teardown measurement. It does not extend those assertions.
   pin is still `pending` produces `BLOCKED[fixture:<id>]`.
 - **aw journeys.** `boundary-aw-docker`, `boundary-aw-apple` and `guest-aw` run
   the same steps (`tests/boundary/support/aw_journey.rs`) through the real
-  `awman`: one-shot, interactive, reviewed workspace setup, and resume in a new
-  container. The image is the shipped `templates/Dockerfile.aw` plus one layer
+  `awman`: one-shot, interactive, reviewed workspace setup, resume in a new
+  container, a fork that is made, kept and run again with `-m`, a widening manifest edit
+  refused in a headless run (`AW0230`), and a widening change on disk asked about in
+  a terminal chat. The image is the shipped `templates/Dockerfile.aw` plus one layer
   that starts a scripted model (`tests/fixtures/aw/journey/`) on loopback beside
   the unmodified aw, so no key, provider or network is used at run time. The
   template's reviewed digests are the only source of aw's identity; while any is

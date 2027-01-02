@@ -155,7 +155,7 @@ awman ready --agent pi
 awman chat --agent pi
 ```
 
-The built-in [aw agent](03-agent-sessions.md#aw-agent-wasm) needs a manifest and explicit provider-key overlays first. Follow its setup guide, then use `awman ready --agent aw` to review any repository manifest before `awman chat --agent aw`.
+The built-in [aw agent](03-agent-sessions.md#aw-agent-wasm) needs a manifest and explicit provider-key overlays first. Follow its setup guide, then run `awman chat --agent aw`. If the manifest is in your repository, awman asks you to approve it first; `awman ready --agent aw` does the same ahead of time.
 
 If you see a [skill collision warning](03-agent-sessions.md#skill-collisions-and-warnings), the session can continue. Check the warning to see which copy awman delivers and whether the agent might find another copy in your repository.
 

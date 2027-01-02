@@ -66,7 +66,11 @@ Available via: CLI, TUI, API
 | `--json` | bool | false | `--headless` | — | CLI, TUI, API | Suppress human output and print structured JSON. Implies --headless. |
 | `--agent` | string (optional) | — | — | — | CLI, TUI, API | Agent to check and build (overrides .awman/config.json). Reviews and approves a custom agent definition that needs approval. |
 | `--prepare-only` | bool | false | — | `--refresh` | CLI, TUI, API | Prepare images only: skip the host agent check, credential refresh and agent audit. Authentication is reported as not checked. |
-| `-o, --overlay` | string (repeatable) | [] | — | — | CLI, TUI, API | Only 'docker()' is accepted. It grants the audit agent host Docker access in Default. |
+| `-o, --overlay` | string (repeatable) | [] | — | — | CLI, TUI, API | 'docker()' grants the audit agent host Docker access in Default. With --agent aw, any overlay of a launch: the manifest check uses it. Repeatable. |
+| `--agent-flag` | string (repeatable) | [] | — | — | CLI, TUI, API | With --agent aw: the launch's extra agent arguments, for the manifest check. Repeatable (pass as --agent-flag=--verbose). |
+| `--branch` | string (optional) | — | — | `--pr`, `--worktree` | CLI, TUI | With --agent aw: check the manifest in the worktree for this branch. |
+| `--pr` | string (optional) | — | — | `--branch`, `--worktree` | CLI, TUI | With --agent aw: check the manifest in the worktree for this GitHub pull request. |
+| `--worktree` | string (optional) | — | — | `--branch`, `--pr` | CLI, TUI | With --agent aw: check the manifest in this existing worktree. |
 | `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a session opened in that project would. Local owner only; an unknown or unapproved project is an error. |
 
 ---

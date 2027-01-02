@@ -72,6 +72,20 @@ pub struct ProfilePublication {
     pub at: String,
     pub status: PublicationStatus,
     pub reason: Option<String>,
+    /// For the notice at the end of the run; the lasting record is
+    /// [`ProfileManifest::refused_sessions`].
+    #[serde(skip)]
+    pub report: SessionReport,
+}
+/// What a publication kept of an aw run, and what it did not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionReport {
+    /// The run's own sessions that can be resumed.
+    pub kept: Vec<NativeSessionId>,
+    /// Sessions by ID, and why each cannot be resumed.
+    pub refused: std::collections::BTreeMap<String, String>,
+    /// Hooks whose state was dropped from the sessions that were kept.
+    pub hooks: std::collections::BTreeSet<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,8 +108,6 @@ pub struct ProfileCleanup {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileOwner {
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub aw_hooks: std::collections::BTreeMap<String, String>,
     /// Lost comparison material after a crash forbids publishing new history.
     #[serde(default)]
     pub redaction_required: bool,
@@ -162,10 +174,6 @@ pub struct PendingHistory {
     /// The history is published; only its private copy is left to remove.
     #[serde(default)]
     pub published: bool,
-    /// See [`ProfileOwner::aw_hooks`]: without them a later publication
-    /// would refuse every aw conversation that has hook state.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub aw_hooks: std::collections::BTreeMap<String, String>,
 }
 /// A conversation that may not be resumed any more, and the stable reason.
 #[derive(Debug, Clone, Serialize, Deserialize)]

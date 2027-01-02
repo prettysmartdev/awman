@@ -218,14 +218,32 @@ struct ManifestFile {
     version: u32,
     entries: Vec<ManifestEntry>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct ManifestEntry {
     workspace: PathBuf,
     manifest: String,
-    sha256: String,
+    /// The one approved digest of a version 1 entry.
+    #[serde(default, skip_serializing)]
+    sha256: Option<String>,
+    /// The most recently approved digests, newest last. Several, because the
+    /// worktrees of one checkout share its key.
+    #[serde(default)]
+    approved: Vec<String>,
+    /// The review text of the newest approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<String>,
     approved_at: String,
 }
+impl ManifestEntry {
+    fn is_for(&self, key: &TrustKey) -> bool {
+        matches!(key, TrustKey::AwManifest { workspace, manifest }
+            if *workspace == self.workspace && *manifest == self.manifest)
+    }
+}
+const MANIFEST_STORE_VERSION: u32 = 2;
+const MANIFEST_STORE_LIMIT: usize = 1024 * 1024;
+const APPROVED_DIGESTS: usize = 8;
 
 impl AwManifestTrustStore {
     pub fn path_for(home: &Path) -> PathBuf {
@@ -242,7 +260,7 @@ impl AwManifestTrustStore {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(ManifestFile {
-                    version: 1,
+                    version: MANIFEST_STORE_VERSION,
                     entries: vec![],
                 })
             }
@@ -250,38 +268,51 @@ impl AwManifestTrustStore {
             Ok(m) if !m.is_file() => return Err(invalid()),
             _ => {}
         }
-        let file =
-            read_private_json_or_miss::<ManifestFile>(path, 1024 * 1024)?.ok_or_else(invalid)?;
-        let mut seen = std::collections::HashSet::new();
-        if file.version != 1
-            || file.entries.iter().any(|e| {
-                !e.workspace.is_absolute()
-                    || e.manifest.is_empty()
-                    || e.sha256.len() != 64
-                    || !e.sha256.bytes().all(|c| c.is_ascii_hexdigit())
-                    || awman_time::DateTime::parse_from_rfc3339(&e.approved_at).is_err()
-                    || !seen.insert((&e.workspace, &e.manifest))
-            })
-        {
+        let mut file =
+            read_private_json_or_miss::<ManifestFile>(path, MANIFEST_STORE_LIMIT as u64)?
+                .ok_or_else(invalid)?;
+        if !matches!(file.version, 1 | MANIFEST_STORE_VERSION) {
             return Err(invalid());
         }
+        let mut seen = std::collections::HashSet::new();
+        for e in &mut file.entries {
+            // Exactly the fields of the file's own version.
+            let first = e.sha256.take();
+            if first.is_some() != (file.version == 1)
+                || first.is_some() && !(e.approved.is_empty() && e.review.is_none())
+            {
+                return Err(invalid());
+            }
+            e.approved.extend(first);
+            if !e.workspace.is_absolute()
+                || e.manifest.is_empty()
+                || !(1..=APPROVED_DIGESTS).contains(&e.approved.len())
+                || !e
+                    .approved
+                    .iter()
+                    .all(|d| d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit()))
+                || awman_time::DateTime::parse_from_rfc3339(&e.approved_at).is_err()
+                || !seen.insert((e.workspace.clone(), e.manifest.clone()))
+            {
+                return Err(invalid());
+            }
+        }
+        file.version = MANIFEST_STORE_VERSION;
         Ok(file)
     }
-    pub fn is_trusted(home: &Path, key: &TrustKey, hash: &str) -> bool {
-        let TrustKey::AwManifest {
-            workspace,
-            manifest,
-        } = key
-        else {
-            return false;
-        };
-        Self::load(&Self::path_for(home)).is_ok_and(|f| {
-            f.entries
-                .iter()
-                .any(|e| &e.workspace == workspace && &e.manifest == manifest && e.sha256 == hash)
-        })
+
+    fn entry(home: &Path, key: &TrustKey) -> Option<ManifestEntry> {
+        let file = Self::load(&Self::path_for(home)).ok()?;
+        file.entries.into_iter().find(|e| e.is_for(key))
     }
-    pub fn approve(home: &Path, key: &TrustKey, hash: &str) -> Result<(), DataError> {
+    pub fn is_trusted(home: &Path, key: &TrustKey, hash: &str) -> bool {
+        Self::entry(home, key).is_some_and(|e| e.approved.iter().any(|d| d == hash))
+    }
+    /// The review text of the newest approval, to compare the next one with.
+    pub fn reviewed(home: &Path, key: &TrustKey) -> Option<String> {
+        Self::entry(home, key)?.review
+    }
+    pub fn approve(home: &Path, key: &TrustKey, hash: &str, review: &str) -> Result<(), DataError> {
         let TrustKey::AwManifest {
             workspace,
             manifest,
@@ -298,19 +329,33 @@ impl AwManifestTrustStore {
             || Ok(()),
         )?;
         let mut file = Self::load(&path)?;
-        file.entries
-            .retain(|e| &e.workspace != workspace || &e.manifest != manifest);
+        let at = file.entries.iter().position(|e| e.is_for(key));
+        let mut entry = at.map(|at| file.entries.remove(at)).unwrap_or_default();
+        entry.approved.retain(|d| d != hash);
+        entry.approved.push(hash.into());
+        let old = entry.approved.len().saturating_sub(APPROVED_DIGESTS);
+        entry.approved.drain(..old);
         file.entries.push(ManifestEntry {
             workspace: workspace.clone(),
             manifest: manifest.clone(),
-            sha256: hash.into(),
+            sha256: None,
+            approved: entry.approved,
+            review: Some(review.into()),
             approved_at: awman_time::Utc::now().to_rfc3339(),
         });
-        if serde_json::to_vec_pretty(&file)
-            .map_err(|source| DataError::ConfigSerialize { source })?
-            .len()
-            > 1024 * 1024
-        {
+        let fits = |file: &ManifestFile| {
+            serde_json::to_vec_pretty(file)
+                .map(|bytes| bytes.len() <= MANIFEST_STORE_LIMIT)
+                .map_err(|source| DataError::ConfigSerialize { source })
+        };
+        // A text only shortens the next review, so it makes way for approvals.
+        if !fits(&file)? {
+            file.entries.last_mut().expect("just pushed").review = None;
+        }
+        if !fits(&file)? {
+            file.entries.iter_mut().for_each(|e| e.review = None);
+        }
+        if !fits(&file)? {
             return Err(DataError::Other(
                 "manifest approval store exceeds one MiB".into(),
             ));

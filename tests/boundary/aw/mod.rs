@@ -96,3 +96,27 @@ fn apple_reviewed_workspace() {
         w.reviewed_workspace_journey()
     });
 }
+
+#[test]
+fn docker_kept_fork() {
+    journey("aw::docker_kept_fork", Store::Docker, |w| w.fork_journey());
+}
+
+#[test]
+fn docker_widening_change() {
+    journey("aw::docker_widening_change", Store::Docker, |w| {
+        w.widening_journey()
+    });
+}
+
+#[test]
+fn apple_kept_fork() {
+    journey("aw::apple_kept_fork", Store::Apple, |w| w.fork_journey());
+}
+
+#[test]
+fn apple_widening_change() {
+    journey("aw::apple_widening_change", Store::Apple, |w| {
+        w.widening_journey()
+    });
+}

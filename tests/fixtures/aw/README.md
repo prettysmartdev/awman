@@ -53,10 +53,10 @@ Rules for anything added here:
 
 | ID suffix | What it is | Expected profile outcome |
 |---|---|---|
-| `…0a` | workspace manifest; state of the default gate (`gate/always-by-origin`), `context-system` (`project/warned`) and `skills` (`active`, `allowed`, `pending`) | retained without `always-by-origin`, `allowed`, `pending` |
-| `…0b` | gate renamed to `approvals` (pair with `manifests/renamed-gate`) | retained without `approvals/always-by-origin` |
-| `…0c` | plugin hook `devtools:lint` (directory `devtools%3Alint`) with its own `deny-list` | not retained: unqualified state |
-| `…0d` | custom hook `policy` with restrictive-looking `rules` | not retained: unqualified state |
+| `…0a` | workspace manifest; state of the default gate (`gate/always-by-origin`), `context-system` (`project/warned`) and `skills` (`active`, `allowed`, `pending`) | retained without hook state |
+| `…0b` | gate renamed to `approvals` (pair with `manifests/renamed-gate`) | retained without hook state |
+| `…0c` | plugin hook `devtools:lint` (directory `devtools%3Alint`) with its own `deny-list` | retained without hook state |
+| `…0d` | custom hook `policy` with restrictive-looking `rules` | retained without hook state |
 | `…0e` | host-home named manifest `default` | retained |
 | `…0f` | recorded against fork `workspace-fork-1` in the discarded private config | resume refused: manifest no longer exists |
 | `…10` | small record for the large-transcript recipe | retained; never parsed as a whole |

@@ -355,8 +355,6 @@ pub struct AgentRunOptions {
     pub automation_channel: Option<crate::engine::agent::automation::observer::ChannelMount>,
     /// Caller values are used only for explicit env overlay names.
     pub command_secrets: Option<Arc<crate::data::secret::CommandSecrets>>,
-    /// Explicit caller authorization, independent of unattended defaults.
-    pub yolo_authorized: bool,
     pub yolo: Option<crate::engine::container::options::YoloMode>,
     pub auto: Option<crate::engine::container::options::AutoMode>,
     pub plan: Option<crate::engine::container::options::PlanMode>,
@@ -1967,7 +1965,11 @@ impl AgentEngine {
         };
         let mut agent_flags = resolve_agent_flags(flags_session, agent, run);
         let aw_manifest = if needs_manifest {
-            Some(run.aw_manifest.as_ref().ok_or(aw::Refusal::Untrusted)?)
+            Some(
+                run.aw_manifest
+                    .as_ref()
+                    .ok_or_else(|| aw::Refusal::Untrusted(String::new()))?,
+            )
         } else {
             None
         };
@@ -2078,7 +2080,15 @@ impl AgentEngine {
         let guest_home = container_home
             .as_deref()
             .unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME);
-        for (key, relative) in &def.home_env {
+        // An admitted env() overlay that moves aw's state or data wins over the
+        // location awman would set.
+        let moved = |key: &str| {
+            aw_manifest.is_some()
+                && env_pass.iter().any(|name| name == key)
+                && (session.env().get(key).is_some()
+                    || run.secret_env().iter().any(|(name, _)| name == key))
+        };
+        for (key, relative) in def.home_env.iter().filter(|(key, _)| !moved(key)) {
             options.push(ContainerOption::EnvLiteral(
                 crate::engine::container::options::EnvLiteral {
                     key: key.clone(),
@@ -2202,7 +2212,7 @@ impl AgentEngine {
             private_dirs.push((storage.home_relative_path.clone(), dir.path().to_path_buf()));
             options.push(ContainerOption::TemporaryDirectoryMount {
                 container_path: guest_path.clone(),
-                env_var: storage.env_var.clone(),
+                env_var: storage.env_var.clone().filter(|key| !moved(key)),
                 guard: crate::engine::container::options::MountGuard::new_dir(dir),
             });
             if let Some((flag, key)) = &storage.config_override {
@@ -3396,7 +3406,7 @@ mod native_plan_option_tests {
             .inspect_aw(&session, &name, &Default::default())
             .unwrap();
         let (store, key, hash) = inspection.pending().unwrap();
-        crate::data::fs::agent_trust::AwManifestTrustStore::approve(store, key, hash).unwrap();
+        crate::data::fs::agent_trust::AwManifestTrustStore::approve(store, key, hash, "").unwrap();
         let admitted = Some(inspection.admit().unwrap());
         let prefix = "--append-system=";
         let context = crate::engine::context_prompt::ProjectPromptSection::for_default(
@@ -3409,7 +3419,7 @@ mod native_plan_option_tests {
                         &session,
                         &name,
                         &AgentRunOptions {
-                            agent_flags: Some(vec!["--approval=ask".into()]),
+                            agent_flags: Some(vec!["--approval=allow-all".into()]),
                             ..Default::default()
                         },
                     )
@@ -3417,7 +3427,7 @@ mod native_plan_option_tests {
                     .admit()
                     .unwrap(),
             ),
-            agent_flags: Some(vec!["--approval=ask".into()]),
+            agent_flags: Some(vec!["--approval=allow-all".into()]),
             ..Default::default()
         };
         assert!(matches!(

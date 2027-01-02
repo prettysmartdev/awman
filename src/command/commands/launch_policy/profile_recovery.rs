@@ -305,8 +305,8 @@ pub(super) async fn settle(
     if wait.is_some() {
         // The set is not proven yet, so only hook state is judged here;
         // the publication judges the records through the proven set.
-        match spec.purge_excluded(&lease.run_dir(&owner.execution_id), None, &owner.aw_hooks) {
-            Ok(purged) => record_refused(m, purged, &[]),
+        match spec.purge_excluded(&lease.run_dir(&owner.execution_id), None) {
+            Ok(purged) => record_refused(m, &purged, &[]),
             // The agent wrote this tree. One that cannot be reduced never can
             // be: it is dropped, as at an ordinary end, and holds nobody up.
             Err(error) if spec.identity == HistoryIdentity::Aw => {
@@ -330,7 +330,6 @@ pub(super) async fn settle(
                 worker: owner.worker,
                 git_identity: owner.git_identity.clone(),
                 published: false,
-                aw_hooks: owner.aw_hooks.clone(),
             });
             retained(m, reason);
             inactive(m);
@@ -399,6 +398,7 @@ fn retained(m: &mut ProfileManifest, reason: &str) {
         at: now(),
         status: PublicationStatus::RetainedPrevious,
         reason: Some(reason.into()),
+        report: Default::default(),
     });
 }
 
@@ -1145,19 +1145,22 @@ pub(super) fn redaction_key(session: &Session) -> Result<RedactionKeyFile, Comma
     ))
 }
 
-/// Remember why aw's sessions were left out, as an ordinary publication does.
-fn record_refused(
+/// Remember why aw's sessions were left out.
+pub(super) fn record_refused(
     m: &mut ProfileManifest,
-    refused: std::collections::BTreeMap<String, String>,
+    report: &SessionReport,
     kept: &[NativeSessionId],
 ) {
-    if !refused.is_empty() {
+    if !report.refused.is_empty() {
         tracing::warn!(
-            sessions = refused.len(),
+            sessions = report.refused.len(),
             "aw profile excluded sessions that cannot be resumed safely"
         );
     }
-    m.refused_sessions.extend(refused);
+    if !report.hooks.is_empty() {
+        tracing::info!(hooks = ?report.hooks, "aw profile dropped hook state");
+    }
+    m.refused_sessions.extend(report.refused.clone());
     for id in kept {
         m.refused_sessions.remove(id.as_str());
     }
@@ -1182,9 +1185,8 @@ async fn publish_waiting(
     );
     let base = lease.generation_tree(run.base_generation);
     let current = lease.generation_tree(m.current_generation);
-    let hooks = run.aw_hooks.clone();
     let snapshot = tokio::task::spawn_blocking(move || {
-        export.export_merged(&copy, &staging, &set, &hooks, &base, &current)
+        export.export_merged(&copy, &staging, &set, &base, &current)
     })
     .await
     .map_err(|e| CommandError::Other(format!("profile export worker failed: {e}")))??;
@@ -1232,7 +1234,7 @@ async fn publish_waiting(
             turn_state: TurnStateAtExit::Interrupted,
         });
     }
-    record_refused(m, snapshot.refused, &found);
+    record_refused(m, &snapshot.report, &found);
     m.current_generation = generation;
     m.history_unavailable = snapshot.history_unavailable;
     m.last_publication = Some(ProfilePublication {
@@ -1240,6 +1242,7 @@ async fn publish_waiting(
         at: now(),
         status: PublicationStatus::Published,
         reason: None,
+        report: snapshot.report,
     });
     // From here on the entry only says that its copy must go.
     for pending in &mut m.pending {

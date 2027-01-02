@@ -17,7 +17,7 @@ use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::command::project::worktree_guard::{LaunchMarker, PrelaunchWorktreeGuard};
 use crate::data::automation::CleanupStatus;
-use crate::data::fs::agent_profiles::{PublicationStatus, TurnStateAtExit};
+use crate::data::fs::agent_profiles::TurnStateAtExit;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::project::lease::ProjectUseLease;
 use crate::data::session::AgentName;
@@ -43,6 +43,8 @@ pub(crate) struct LaunchTail {
     /// The exit of a cancelled run that had not come by the cancellation
     /// deadline. It can still come while the run's output drains.
     pub late_exit: Option<tokio::sync::oneshot::Receiver<Exit>>,
+    /// The launch's admitted aw manifest, whose new forks are kept at the end.
+    aw_manifest: Option<std::sync::Arc<crate::engine::agent::aw::AdmittedAwManifest>>,
     /// Named in the retry command when profile cleanup stays unconfirmed.
     profile_name: Option<SettingsProfileName>,
     agent: AgentName,
@@ -57,10 +59,11 @@ impl LaunchTail {
             worktree: None,
             _leases: Vec::new(),
             profile: None,
-            native_stream: NativeStream::new(intent.flags.profile.agent_session.clone()),
+            native_stream: NativeStream::new(None),
             observe_native: false,
             automation_finished: None,
             late_exit: None,
+            aw_manifest: None,
         }
     }
 
@@ -78,18 +81,14 @@ impl LaunchTail {
     }
     pub fn enter_profile(&mut self, profile: Option<ProfileSession>) {
         self.profile = profile;
-    }
-    pub fn bind_aw_history(
-        &mut self,
-        run: &crate::engine::agent::AgentRunOptions,
-    ) -> Result<(), CommandError> {
-        if let (Some(profile), Some(manifest)) = (&mut self.profile, &run.aw_manifest) {
-            profile.bind_aw_manifest(manifest)?;
-        }
-        Ok(())
+        self.native_stream = NativeStream::new(self.native_session());
     }
     pub fn profile(&self) -> Option<&ProfileSession> {
         self.profile.as_ref()
+    }
+    /// The full ID of the session to resume; the command may give a prefix.
+    pub fn native_session(&self) -> Option<NativeSessionId> {
+        self.profile()?.agent_session().cloned()
     }
     pub fn has_profile(&self) -> bool {
         self.profile.is_some()
@@ -108,6 +107,7 @@ impl LaunchTail {
         run: &crate::engine::agent::AgentRunOptions,
         definition: &crate::engine::agent::registry::ResolvedAgent,
     ) -> Box<dyn crate::engine::agent_runtime::AgentFrontend> {
+        self.aw_manifest = run.aw_manifest.clone();
         if !self.has_profile() || !run.non_interactive || run.aw_manifest.is_some() {
             return io;
         }
@@ -173,6 +173,11 @@ impl LaunchTail {
         if let Some(prelaunch) = self.prelaunch.take() {
             prelaunch.settle(outcome.is_err(), frontend);
         }
+        crate::command::commands::aw_manifest_trust::keep_forks(
+            self.aw_manifest.take().as_deref(),
+            self.worktree.as_ref().map(|w| w.path.as_path()),
+            frontend,
+        );
         let unconfirmed_resume =
             self.observe_native && !self.native_stream.exact_resume_confirmed();
         if unconfirmed_resume {
@@ -235,19 +240,11 @@ impl LaunchTail {
                     );
                 }
                 Ok(m) if m.state.admits_writer() => {
-                    if let Some(why) = m
-                        .last_publication
-                        .as_ref()
-                        // A publication has a reason only for refused sessions.
-                        .filter(|p| matches!(p.status, PublicationStatus::Published))
-                        .and_then(|p| p.reason.as_deref())
-                    {
-                        frontend.write_message(UserMessage {
-                            level: MessageLevel::Warning,
-                            text: format!(
-                                "aw omitted sessions that cannot be resumed safely. {why}"
-                            ),
-                        });
+                    for notice in settings_profile::exit_notices(
+                        &m,
+                        self.worktree.as_ref().map(|w| w.path.as_path()),
+                    ) {
+                        frontend.write_message(notice);
                     }
                 }
                 result => {

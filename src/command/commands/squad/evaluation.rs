@@ -682,9 +682,9 @@ impl LocalTaskEvaluator {
         // The command the generated workflow runs as, built now: the run's
         // one admission is its own ([`ExecWorkflowCommand::run_admission`]),
         // so the leader, its pool and the generated workflow are admitted
-        // with exactly the flags (squad's implied yolo, which never
-        // authorizes a strict-mode agent), profiles and access the command
-        // runs with, and the command is handed the admitted workflow.
+        // with exactly the flags (squad's implied yolo), profiles and access
+        // the command runs with, and the command is handed the admitted
+        // workflow.
         let command = self
             .workflow_command(
                 request,
@@ -766,25 +766,20 @@ impl LocalTaskEvaluator {
                 crate::data::config::LaunchMode::Stdio,
             )?;
         }
-        if pool_agents.iter().any(|name| name == "aw") {
-            let agent = AgentName::new("aw")?;
-            let engine = crate::command::commands::workspace_access::agent_engine_for(
-                access,
-                &self.engines.agent_engine,
-            );
-            let mut run = crate::engine::agent::AgentRunOptions {
-                workspace_plan: workspace_plan.clone(),
-                command_secrets: self.engines.command_secrets(),
-                ..Default::default()
-            };
-            crate::command::commands::launch_policy::apply_collected_overlays(
-                admission.collected_overlays()?.clone(),
-                &mut run,
-            );
-            crate::command::commands::aw_manifest_trust::unattended(
-                &engine, &session, &agent, &mut run,
-            )?;
-        }
+        // The workflow command's own review of the pool, in the workspace the
+        // leader is launched in. Nobody can answer a question here.
+        let offered: Vec<AgentName> = admit.iter().map(|a| a.agent.clone()).collect();
+        command
+            .check_aw_before_images(
+                &offered,
+                None,
+                workspace_plan.as_ref(),
+                None,
+                admission_session.git_root(),
+                &mut sink,
+                false,
+            )
+            .await?;
         // A queued project job launches exactly the image it was admitted with.
         if let Some(admitted) = &admitted {
             admitted.image_tag(&agent)?;
@@ -1283,7 +1278,7 @@ fn squad_workflow_flags(
         allow_docker: false,
         worktree: uses_worktree,
         yolo: true,
-        yolo_authorized: false,
+        yolo_explicit: false,
         auto: false,
         auto_explicit: false,
         agent: None,
@@ -1463,6 +1458,9 @@ impl TracingSink {
 /// Preparation precedes the first launch. Replay its notices into the
 /// admitted command while keeping failed preparation visible in daemon logs.
 impl crate::command::launch::LaunchReports for TracingSink {}
+
+/// Nobody answers a trust question here: every approval is refused.
+impl crate::command::commands::agent_trust::AgentTrustFrontend for TracingSink {}
 
 impl UserMessageSink for TracingSink {
     fn write_message(&mut self, message: UserMessage) {

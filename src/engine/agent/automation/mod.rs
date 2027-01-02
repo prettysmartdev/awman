@@ -126,6 +126,12 @@ pub trait AgentAutomationAdapter: Send + Sync {
         None
     }
 
+    /// Whether the provider reports `done`, not `idle`, when a turn ended and
+    /// its prompt takes the next task.
+    fn done_is_ready(&self) -> bool {
+        false
+    }
+
     /// Whether an exact-ID resume on the one-shot route is an ordinary text
     /// run, available without a structured result. It makes no claim about
     /// headless automation turns.
@@ -348,6 +354,9 @@ impl AgentAutomationAdapter for AwAdapter {
     }
     fn status_app(&self) -> Option<&'static str> {
         Some("aw")
+    }
+    fn done_is_ready(&self) -> bool {
+        true
     }
     fn plain_text_resume(&self) -> bool {
         true

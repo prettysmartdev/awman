@@ -2,7 +2,7 @@
 
 ## New
 
-- **`aw` (agent-wasm) is a built-in agent.** Run it with `--agent aw` in chat, prompts, the TUI and workflows, using a manifest you create with `aw init`. Repository manifests need your approval, and keys are passed with `env()` overlays. aw has no `--plan` or `--auto`, needs an explicit `--yolo`, returns text output, and offers best-effort automation only. See [aw](../03-agent-sessions.md#aw-agent-wasm).
+- **`aw` (agent-wasm) is a built-in agent.** Run it with `--agent aw` in chat, prompts, the TUI and workflows, using a manifest you create with `aw init`. Repository manifests need your approval, and keys are passed with `env()` overlays. aw has no `--plan` or `--auto`, returns text output, and offers best-effort automation only. See [aw](../03-agent-sessions.md#aw-agent-wasm).
 
 ## Removed
 

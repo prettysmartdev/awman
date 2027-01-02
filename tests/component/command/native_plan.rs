@@ -563,7 +563,6 @@ fn aw_refuses_configured_yolo_restrictions_before_launch() {
     );
     let run = AgentRunOptions {
         yolo: Some(YoloMode::Enabled),
-        yolo_authorized: true,
         ..Default::default()
     };
     let result =

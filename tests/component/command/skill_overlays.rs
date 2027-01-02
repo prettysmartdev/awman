@@ -398,7 +398,7 @@ async fn chat_and_workflow_steps_deliver_the_library_like_exec_prompt() {
         allow_docker: false,
         worktree: false,
         yolo: false,
-        yolo_authorized: false,
+        yolo_explicit: false,
         auto: true,
         auto_explicit: false,
         agent: Some("codex".into()),

@@ -870,7 +870,7 @@ pub(super) fn flags(workflow: &Path, worktree: bool) -> ExecWorkflowCommandFlags
         allow_docker: false,
         worktree,
         yolo: false,
-        yolo_authorized: false,
+        yolo_explicit: false,
         auto: false,
         auto_explicit: false,
         agent: Some("codex".into()),

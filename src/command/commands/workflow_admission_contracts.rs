@@ -58,7 +58,7 @@ fn session(s: &TestSandbox) -> Session {
 
 fn flags(
     yolo: bool,
-    yolo_authorized: bool,
+    yolo_explicit: bool,
     auto: bool,
     auto_explicit: bool,
 ) -> ExecWorkflowCommandFlags {
@@ -70,7 +70,7 @@ fn flags(
         allow_docker: false,
         worktree: false,
         yolo,
-        yolo_authorized,
+        yolo_explicit,
         auto,
         auto_explicit,
         agent: Some("codex".into()),
@@ -122,17 +122,23 @@ fn check(
         .map(drop)
 }
 
+/// An implied yolo (`--dynamic`, squad, the API default) is admitted for
+/// every agent that has one, as an explicit one is.
 #[test]
-fn a_strict_step_agent_is_refused_up_front_under_an_implied_yolo() {
-    let s = sandbox("command::commands::workflow_admission::a_strict_step_agent_is_refused_up_front_under_an_implied_yolo");
-    let toml = "[[step]]\nname = 'plan'\nprompt = 'p'\n\n[[step]]\nname = 'edit'\nagent = 'cursor'\nprompt = 'e'\ndepends_on = ['plan']\n";
-    let error = check(&s, toml, &flags(true, false, false, false))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("workflow step 'edit'"), "{error}");
-    assert!(error.contains("requires an explicit --yolo"), "{error}");
-    // An explicit --yolo authorizes it.
-    check(&s, toml, &flags(true, true, false, false)).unwrap();
+fn an_implied_yolo_is_admitted_for_every_step_agent() {
+    let s = sandbox(
+        "command::commands::workflow_admission::an_implied_yolo_is_admitted_for_every_step_agent",
+    );
+    for agent in ["claude", "cursor", "opencode-v2", "aw"] {
+        let toml = format!("[[step]]\nname = 'edit'\nagent = '{agent}'\nprompt = 'e'\n");
+        for explicit in [false, true] {
+            check(&s, &toml, &flags(true, explicit, false, false)).unwrap();
+        }
+        // Three of them have no `--auto`: a defaulted one is dropped.
+        check(&s, &toml, &flags(false, false, true, false)).unwrap();
+        let explicit = check(&s, &toml, &flags(false, false, true, true));
+        assert_eq!(explicit.is_ok(), agent == "claude", "{agent}");
+    }
     s.finish();
 }
 
@@ -468,6 +474,9 @@ fn an_interactive_model_fallback_step_with_explicit_yolo_is_refused_at_admission
         "{error:?}"
     );
     assert!(error.to_string().contains("workflow step 'ui'"), "{error}");
+    // An implied one is not applied there instead, with the usual warning.
+    interactive.yolo_explicit = false;
+    check(&s, toml, &interactive).unwrap();
     // Headless, the fallback interface is not used and the step is admitted.
     check(&s, toml, &flags(true, true, false, false)).unwrap();
     s.finish();

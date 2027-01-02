@@ -963,12 +963,10 @@ pub(crate) struct PureRequest<'r> {
     pub workspace_access: crate::data::workspace::WorkspaceAccess,
     pub plan_kind: Option<crate::data::agent_policy::NativePlanKind>,
     pub launch: LaunchModeDecision,
-    /// Why the agent cannot deliver yolo / auto (it has no flags for it), or
-    /// `None` when it can. An explicit request it cannot deliver is refused.
+    /// Why the launch cannot deliver yolo / auto (`AgentDefinition::mode_gap`),
+    /// or `None` when it can. An explicit request it cannot deliver is refused.
     pub yolo_gap: Option<String>,
     pub auto_gap: Option<String>,
-    /// A strict-mode agent: an implied yolo never authorizes it.
-    pub strict: bool,
 }
 
 /// The warning for a defaulted mode the agent has no flags for.
@@ -1015,7 +1013,7 @@ pub(crate) fn resolve_agent_policy_pure(
     } else {
         (req.yolo.value, req.auto.value)
     };
-    // A mode the agent has no flags for: an explicit request is refused; a
+    // A mode this launch cannot deliver: an explicit request is refused; a
     // defaulted one is not in effect, so nothing downstream (argv, ACP
     // permissions, reports) acts on it. Yolo wins over auto, so auto is only
     // judged once yolo is settled.
@@ -1041,17 +1039,6 @@ pub(crate) fn resolve_agent_policy_pure(
     let yolo = yolo && undeliverable("yolo", req.yolo, req.yolo_gap.as_deref(), &mut notices)?;
     let auto =
         auto && (yolo || undeliverable("auto", req.auto, req.auto_gap.as_deref(), &mut notices)?);
-    if yolo && req.strict && !req.yolo.explicit {
-        return Err(CommandError::from(EngineError::AgentModeUnsupported {
-            agent: req.agent.to_string(),
-            mode: "yolo",
-            reason: format!(
-                "agent '{}' requires an explicit --yolo: implied yolo defaults (API and worker \
-                 runs, --dynamic, squad) do not authorize its broad approval mode",
-                req.agent
-            ),
-        }));
-    }
     let native_start_mode = if !req.plan {
         NativeStartMode::Default
     } else {
@@ -1103,7 +1090,6 @@ pub(crate) fn launch_capabilities(
         plan: req.plan,
         yolo: outcome.yolo,
         auto: outcome.auto,
-        yolo_authorized: req.yolo.explicit,
         allow_docker: req.allow_docker,
         workspace_access: outcome.policy.workspace_access,
     }
@@ -1137,9 +1123,17 @@ impl LaunchPolicy<'_> {
         req: AgentPolicyRequest<'_>,
         resolved: &crate::engine::agent::registry::ResolvedAgent,
     ) -> Result<AgentPolicyOutcome, CommandError> {
-        if req.plan && resolved.native_plan.is_none() && resolved.strict_modes {
-            return Err(resolved.unsupported_plan().into());
+        if req.plan && resolved.native_plan.is_none() {
+            return Err(resolved
+                .mode_refusal(crate::engine::agent::PermissionMode::Plan)
+                .into());
         }
+        let interactive = !req.non_interactive && req.launch != LaunchModeDecision::Acp;
+        let gap = |mode| {
+            resolved
+                .mode_gap(mode, interactive, req.model_requested)
+                .map(|refusal| refusal.to_string())
+        };
         let mut outcome = resolve_agent_policy_pure(&PureRequest {
             agent: req.agent.as_str(),
             plan: req.plan,
@@ -1151,9 +1145,8 @@ impl LaunchPolicy<'_> {
                 .then(|| resolved.native_plan.as_ref().map(|p| p.kind))
                 .flatten(),
             launch: req.launch,
-            yolo_gap: resolved.mode_gap(crate::engine::agent::PermissionMode::Yolo),
-            auto_gap: resolved.mode_gap(crate::engine::agent::PermissionMode::Auto),
-            strict: resolved.strict_modes,
+            yolo_gap: gap(crate::engine::agent::PermissionMode::Yolo),
+            auto_gap: gap(crate::engine::agent::PermissionMode::Auto),
         })?;
         let capabilities = launch_capabilities(&req, &outcome);
         resolved.validate_capabilities(&capabilities)?;
@@ -1234,7 +1227,6 @@ mod agent_policy_tests {
             launch: LaunchModeDecision::Stdio,
             yolo_gap: None,
             auto_gap: None,
-            strict: false,
         }
     }
 
@@ -1285,14 +1277,6 @@ mod agent_policy_tests {
             explicit: false,
         };
         assert!(resolve_agent_policy_pure(&fallback).unwrap().auto);
-        // A strict agent refuses an implied yolo at admission.
-        let mut strict = req(false, false);
-        strict.yolo = default.yolo;
-        strict.strict = true;
-        assert!(resolve_agent_policy_pure(&strict)
-            .unwrap_err()
-            .to_string()
-            .contains("requires an explicit --yolo"));
         // Yolo wins over auto: an undeliverable auto beside a yolo is moot.
         let mut both = req(false, false);
         both.yolo = ModeRequest {

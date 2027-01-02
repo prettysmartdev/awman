@@ -63,7 +63,22 @@ fn check(id: &'static str, name: &str) {
                 ..Default::default()
             };
             if name == "aw" {
-                crate::command::aw_manifest::seed(&engines.agent_engine, session, &mut base);
+                // Two hooks read one reviewed file: one read-only mount of it
+                // inside the writable workspace, also in a project.
+                let root = plan
+                    .as_ref()
+                    .map_or(session.git_root(), |p| &p.primary().host_path);
+                std::fs::create_dir_all(root.join("tools")).unwrap();
+                std::fs::write(root.join("tools/.mcp.json"), "{}").unwrap();
+                let manifest =
+                    include_str!("../../../../fixtures/aw/manifests/process-config/aw.toml");
+                let (_, hook) = manifest.split_once("[[hook]]\nname = \"mcp\"").unwrap();
+                std::fs::write(
+                    root.join("aw.toml"),
+                    format!("{manifest}\n[[hook]]\nname = \"mcp-again\"{hook}"),
+                )
+                .unwrap();
+                crate::command::aw_manifest::approve(&engines.agent_engine, session, &mut base);
             }
             for mode in [LaunchMode::Stdio, LaunchMode::Acp] {
                 for non_interactive in [false, true] {
@@ -114,6 +129,17 @@ fn check(id: &'static str, name: &str) {
                         "{context}"
                     );
                     assert!(options.host_env.is_some(), "{context}");
+                    assert_eq!(
+                        options
+                            .overlays
+                            .iter()
+                            .filter(|o| o.container_path.ends_with("tools/.mcp.json"))
+                            .map(|o| o.permission)
+                            .collect::<Vec<_>>(),
+                        [awman::engine::container::options::OverlayPermission::ReadOnly]
+                            [..usize::from(name == "aw")],
+                        "{context}"
+                    );
                     for overlay in &options.overlays {
                         assert!(
                             overlay.host_path.exists(),

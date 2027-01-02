@@ -236,6 +236,7 @@ fn flags() -> ReadyCommandFlags {
         json: false,
         agent: None,
         prepare_only: false,
+        ..Default::default()
     }
 }
 

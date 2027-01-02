@@ -645,7 +645,6 @@ impl CommandLayerFactory {
             command_secrets: self.engines.command_secrets(),
             // Set from the policy outcome below.
             yolo: None,
-            yolo_authorized: self.flags.yolo_authorized,
             auto: None,
             plan: self.flags.plan.then_some(PlanMode::Enabled),
             // Workflow agents run over stdio (workflow admission).
@@ -684,24 +683,15 @@ impl CommandLayerFactory {
             .settings_profile
             .clone()
             .or_else(|| self.settings_profile.clone());
-        if runtime.step_agent.as_str() == "aw" {
-            let inspection = crate::command::commands::aw_manifest_trust::inspect(
-                &launch_engine,
-                session,
-                &runtime.step_agent,
-                &run_opts,
-            )
-            .await?;
-            self.shared.with(|f| {
-                crate::command::commands::aw_manifest_trust::review_with_access(
-                    inspection,
-                    session,
-                    &mut run_opts,
-                    f,
-                    !self.unattended,
-                )
-            })?;
-        }
+        crate::command::commands::aw_manifest_trust::check_with_access(
+            &launch_engine,
+            session,
+            &runtime.step_agent,
+            &mut run_opts,
+            &mut self.shared.clone(),
+            !self.unattended,
+        )
+        .await?;
         let policy = outcome.policy;
         let request = crate::command::commands::launch_policy::settings_profile::ProfileRequest {
             name: run_opts.settings_profile_name.clone(),
@@ -747,9 +737,6 @@ impl CommandLayerFactory {
         )
         .await?;
         run_opts.profile_state = profile.get().map(|p| p.run_state());
-        if let (Some(p), Some(manifest)) = (profile.get_mut(), &run_opts.aw_manifest) {
-            p.bind_aw_manifest(manifest)?;
-        }
         run_opts.settings_profile_name = profile.get().map(|p| p.execution_binding().name);
         if let Some(warning) = &credentials.warning {
             self.shared.lock().unwrap().write_message(UserMessage {
@@ -770,6 +757,7 @@ impl CommandLayerFactory {
                 directory_overlays: run_opts.directory_overlays.clone(),
                 overlay_declarations: run_opts.overlay_declarations.clone(),
                 plan: run_opts.plan,
+                aw_manifest: run_opts.aw_manifest.clone(),
                 ..Default::default()
             },
             identity: None,
@@ -950,8 +938,14 @@ impl AgentExecutionFactory for CommandLayerFactory {
         let profile = self.profiles.lock().unwrap().remove(&handle.id);
         {
             let mut workspaces = self.workspaces.lock().unwrap();
-            workspaces.launches.remove(&handle.id);
+            let ended = workspaces.launches.remove(&handle.id);
             workspaces.steps.retain(|_, id| id != &handle.id);
+            let kept = ended.and_then(|w| w.options.aw_manifest);
+            crate::command::commands::aw_manifest_trust::keep_forks(
+                kept.as_deref(),
+                None,
+                &mut self.shared.clone(),
+            );
         }
         Box::pin(async move {
             if let Some(profile) = profile {
@@ -962,11 +956,19 @@ impl AgentExecutionFactory for CommandLayerFactory {
                     native: crate::command::launch::NativeTurn::Unobserved,
                 }
                 .turn_state();
-                if let Err(error) = profile.leave(self.engines.runtime.clone(), turn).await {
-                    self.shared.lock().unwrap().write_message(UserMessage {
+                let notices = match profile.leave(self.engines.runtime.clone(), turn).await {
+                    Ok(m) => {
+                        crate::command::commands::launch_policy::settings_profile::exit_notices(
+                            &m, None,
+                        )
+                    }
+                    Err(error) => vec![UserMessage {
                         level: MessageLevel::Warning,
                         text: format!("settings profile remains closing: {error}"),
-                    });
+                    }],
+                };
+                for notice in notices {
+                    self.shared.lock().unwrap().write_message(notice);
                 }
             }
         })

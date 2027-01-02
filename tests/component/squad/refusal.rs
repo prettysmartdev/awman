@@ -227,8 +227,10 @@ async fn runtime_refusal_precedes_task_allocation_and_every_runtime_call() {
     sandbox.finish();
 }
 
-/// Squad cannot use aw, as leader or in the pool of a generated workflow. The
-/// refusal comes before any image work, container or host agent.
+/// Squad reviews aw as `exec workflow` does, as leader or in the pool of a
+/// generated workflow: a setup nobody approved is refused before any image
+/// work, container or host agent, and an approved one goes on to its images.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn aw_as_leader_or_in_the_pool_is_refused_before_any_image_or_container() {
     use awman::command::commands::squad::evaluation::LocalTaskEvaluator;
@@ -241,7 +243,7 @@ async fn aw_as_leader_or_in_the_pool_is_refused_before_any_image_or_container() 
     s.env_mut().set("AWMAN_TEST_DOCKER", "1");
     let docker = s.install_fake(support::fake_cli_exe(), "docker");
     awman_test_support::fakes::docker_cli_baseline(&docker);
-    docker.on(&["image", "inspect"]).stdout("/home/awman\n");
+    docker.on(&["build"]).exit(1);
     let host_aw = s.install_fake(support::fake_cli_exe(), "aw");
     std::fs::write(
         s.awman_home().join("config.json"),
@@ -254,17 +256,25 @@ async fn aw_as_leader_or_in_the_pool_is_refused_before_any_image_or_container() 
     let evaluator = LocalTaskEvaluator::new(
         engines.clone(),
         env.clone(),
-        super::resident::start(engines, env, store).1,
+        super::resident::start(engines, env.clone(), store).1,
     );
-    // Squad's implied yolo is no authority for aw's allow-all, whatever its
-    // setup, so that is what a run is told; nothing depends on the setup.
-    let reason = "requires an explicit --yolo";
-    for (leader, manifest) in [
-        ("codex", None),
-        ("codex", Some("[aw]\nmanifest = 1\n")),
-        ("aw", None),
+    let manifest = "[aw]\nmanifest = 1\n";
+    let built = || {
+        docker.calls().iter().any(|c| {
+            c.argv
+                .first()
+                .is_some_and(|a| ["run", "build", "create", "pull"].contains(&a.as_str()))
+        })
+    };
+    for (leader, manifest, approved, reason) in [
+        ("codex", None, false, "aw has no manifest"),
+        ("codex", Some(manifest), false, "awman ready --agent aw"),
+        ("aw", None, false, "aw has no manifest"),
+        ("aw", Some(manifest), false, "awman ready --agent aw"),
+        // Its images are prepared next; the fake's build fails.
+        ("aw", Some(manifest), true, "build"),
     ] {
-        let name = format!("{leader}-{}", manifest.is_some());
+        let name = format!("{leader}-{}-{approved}", manifest.is_some());
         let root = s.work().join(&name);
         std::fs::create_dir_all(root.join(".awman")).unwrap();
         for agent in ["aw", "codex"] {
@@ -277,6 +287,20 @@ async fn aw_as_leader_or_in_the_pool_is_refused_before_any_image_or_container() 
         if let Some(text) = manifest {
             std::fs::write(root.join("aw.toml"), text).unwrap();
         }
+        if approved {
+            crate::command::aw_manifest::approve(
+                &crate::command::aw_manifest::engine(&s),
+                &Session::open_at_directory_root(
+                    root.clone(),
+                    awman::data::session::SessionOpenOptions {
+                        env: Some(env.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+                &mut Default::default(),
+            );
+        }
         let config = s.work().join(format!("{name}.json"));
         std::fs::write(
             &config,
@@ -284,6 +308,8 @@ async fn aw_as_leader_or_in_the_pool_is_refused_before_any_image_or_container() 
                 .to_string(),
         )
         .unwrap();
+        let task_dir = s.awman_home().join(format!("squad/tasks/{name}/workspace"));
+        std::fs::create_dir_all(&task_dir).unwrap();
         let run_log_dir = s.work().join(format!("{name}-logs"));
         std::fs::create_dir_all(&run_log_dir).unwrap();
         let mut task =
@@ -295,7 +321,7 @@ async fn aw_as_leader_or_in_the_pool_is_refused_before_any_image_or_container() 
                 cancel: tokio_util::sync::CancellationToken::new(),
                 task,
                 run_id: awman::data::ids::RunId::new(),
-                task_dir: root.clone(),
+                task_dir,
                 run_log_dir,
                 guidance: None,
                 progress: Arc::new(NoRunProgress),
@@ -305,14 +331,7 @@ async fn aw_as_leader_or_in_the_pool_is_refused_before_any_image_or_container() 
             panic!("{name}: the run must fail")
         };
         assert!(error.contains(reason), "{name}: {error}");
+        assert_eq!(built(), approved, "{name}: {:?}", docker.calls());
     }
-    let calls = docker.calls();
-    assert!(
-        !calls.iter().any(|c| c
-            .argv
-            .first()
-            .is_some_and(|a| ["run", "build", "create", "pull"].contains(&a.as_str()))),
-        "{calls:?}"
-    );
     assert!(host_aw.calls().is_empty());
 }

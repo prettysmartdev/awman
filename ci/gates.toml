@@ -662,11 +662,11 @@ filter = "test(/^templates::/)"
 group = "docker"
 budget_seconds = 900
 
-# The released aw through awman: one-shot, interactive, resume and reviewed
-# setup. The steps are tests/boundary/support/aw_journey.rs; guest-aw runs the
-# same ones. The template is pinned to the published aw v0.3.0. No hosted gate
-# runs these three suites. boundary-aw-docker passed once by hand on linux-x64
-# against that release; the Apple Containers and microVM suites have not been run.
+# The released aw through awman: one-shot, interactive, resume, reviewed setup,
+# a kept fork and a widening change. The steps are
+# tests/boundary/support/aw_journey.rs; guest-aw runs the same ones. The template
+# is pinned to the published aw v0.3.0. No hosted gate runs these three suites,
+# and none of them has been run since aw is started with -m.
 [suites.boundary-aw-docker]
 tier = "boundary"
 kind = "nextest"

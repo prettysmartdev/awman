@@ -44,4 +44,6 @@ Every item below depends on the completed 0139–0143 daemon gate. Additional de
 | 19 | [0160 — Webapp UX and liquid glass](completed/0160-webapp-ux-and-liquid-glass.md) | Superseded by [WI 0156 (remove the web app)](0156-remove-webapp.md); retained as a historical record. |
 | 20 | [0161 — Webapp v0 acceptance follow-ups](migrated/0161-webapp-v0-acceptance-followups.md) | Obsolete after [WI 0156](0156-remove-webapp.md) removed the web app. |
 
+Work items from 0156 (remove the web app) onward are numbered after their GitHub issue where they have one and are not part of the order above; for example [0179](0179-aw-agent-wasm-builtin.md) (aw as a built-in agent) and its follow-up [0236](0236-aw-manifest-handoff-kept-forks-and-fewer-refusals.md) (manifest hand-off, kept forks and fewer refusals).
+
 Other open work items [0120](migrated/0120-upstream-embedded-kernel-support.md), [0124](migrated/0124-builtin-linux-and-docker-gates.md) and [0129](0129-codebase-simplicity-and-rust-quality-review.md) retain their numbers and link to the new daemon items where relevant.
