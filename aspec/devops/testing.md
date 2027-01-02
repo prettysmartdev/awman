@@ -267,6 +267,13 @@ asynchronously; its initial recovery correctly treats an unowned running row as
 interrupted. Waiting for that observed recovery boundary belongs to setup, before
 starting any lease or teardown measurement. It does not extend those assertions.
 
+Countdown contracts arrange a board request already queued at countdown entry
+to cover a request arriving after the outer select polled an empty channel.
+For setup/teardown, both silence and reported-status countdowns must keep
+ticking until a live control arrives; ordinary steps must retain their queued
+board request. The existing complete remediation/retry journey and timing
+assertions remain selected alongside this deterministic boundary regression.
+
 ### Fakes and conformance
 
 - `FakeCli`: `fake.on(&["image","inspect"]).stdout(..).stderr(..).exit(n)

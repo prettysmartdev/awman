@@ -778,6 +778,9 @@ impl WorkflowEngine {
         output_tail: Option<Arc<OutputTail>>,
         has_board: bool,
     ) -> Result<AgentCountdownEnd<T>, EngineError> {
+        if !has_board {
+            self.discard_pending_phase_requests();
+        }
         let total = countdown_duration(kind);
         let mut start = Instant::now();
         let mut output = (kind == CountdownKind::AgentError)

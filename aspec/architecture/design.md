@@ -1115,6 +1115,12 @@ mount genuinely differs:
   that the user aborted, that failed, or that exited without writing its
   workflow ends the run typed (`DynamicLeaderAborted`, `DynamicLeaderFailed`,
   `DynamicLeaderExited`, the last two naming `--leader`).
+- **Remediation countdown entry.** Setup and teardown have no control board
+  before a countdown. Both silence and reported-status countdowns discard the
+  finite request-queue snapshot at that entry boundary, including a request
+  that raced an earlier empty poll in the outer select. Later requests still
+  dismiss the visible countdown. Workflow steps retain their queued board
+  requests; countdown duration, authority and agent-stop rules are unchanged.
 - **Squad leaders** are admitted with their pool by the same
   `WorkflowAdmission::check_dynamic` (squad's implied yolo), together with
   the task's context scopes and a project job's agent, before any lease,

@@ -591,6 +591,18 @@ impl WorkflowEngine {
         }
     }
 
+    /// Setup and teardown have no board before their countdown is shown.
+    /// Snapshot the queue at entry: a request that raced the outer select's
+    /// earlier empty poll must not become an answer to the new countdown.
+    /// Requests arriving after this boundary remain live controls.
+    pub(super) fn discard_pending_phase_requests(&mut self) {
+        if let Some(rx) = self.engine_rx.as_mut() {
+            for _ in 0..rx.len() {
+                let _ = rx.try_recv();
+            }
+        }
+    }
+
     /// Receive from the stuck broadcast channel, or pend forever if None.
     pub(super) async fn recv_stuck(
         rx: &mut Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
@@ -682,7 +694,7 @@ impl WorkflowEngine {
     ) -> Result<MidStepYoloResult, EngineError> {
         Ok(
             match self
-                .drive_yolo_countdown(step_name, wait_rx, stuck_rx)
+                .drive_yolo_countdown(step_name, wait_rx, stuck_rx, true)
                 .await?
             {
                 MidStepYoloResult::StepCompleted((exec_back, exit_result)) => {
@@ -709,7 +721,11 @@ impl WorkflowEngine {
         step_name: &str,
         wait_rx: &mut tokio::sync::oneshot::Receiver<T>,
         stuck_rx: &mut Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
+        has_board: bool,
     ) -> Result<MidStepYoloResult<T>, EngineError> {
+        if !has_board {
+            self.discard_pending_phase_requests();
+        }
         self.msg_info(format!(
             "Starting yolo countdown for step '{}' ({}s)",
             step_name,

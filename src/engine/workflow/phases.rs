@@ -1164,7 +1164,7 @@ impl WorkflowEngine {
                     }
                     self.msg_warning(format!("'{label}' appears stuck (no output)"));
                     match self
-                        .drive_yolo_countdown(label, &mut wait_rx, &mut stuck_rx)
+                        .drive_yolo_countdown(label, &mut wait_rx, &mut stuck_rx, false)
                         .await?
                     {
                         MidStepYoloResult::StepCompleted(result) => {

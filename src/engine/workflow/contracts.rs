@@ -2599,6 +2599,100 @@ async fn remediation_agent_watched(
     subscribed(trace).await;
 }
 
+/// A request can arrive after the outer select polled the control channel
+/// but before its ready status event enters the countdown. Model that queue
+/// directly: a phase has no board yet, while a workflow step still has one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn countdown_entry_distinguishes_queued_phase_requests_from_live_controls() {
+    use super::program_status::AgentCountdownEnd;
+    for (done, has_board) in [(false, false), (true, false), (false, true), (true, true)] {
+        let s = TestSandbox::for_test(TestCase::component(
+            "engine::workflow::contracts::countdown_entry_distinguishes_queued_phase_requests_from_live_controls",
+        ));
+        let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let requests: SharedRequests = Arc::new(Mutex::new(None));
+        let (started, _launches) = tokio::sync::mpsc::unbounded_channel();
+        let session = Session::open_at_directory_root(
+            s.work(),
+            SessionOpenOptions {
+                env: Some(environment(&s)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut engine = WorkflowEngine::new(
+            &session,
+            WorkflowSpec::new(definition(false)).with_work_item_context(None),
+            WorkflowEngineDeps {
+                frontend: Box::new(CountdownFrontend {
+                    events: events_tx,
+                    interacting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    cancel: Arc::new(Mutex::new(HashSet::new())),
+                    requests: requests.clone(),
+                    action: Arc::new(Mutex::new(NextAction::Dismiss)),
+                    advance: Arc::new(Mutex::new(HashSet::new())),
+                }),
+                agent_factory: Box::new(Runtime {
+                    trace: Arc::new(Mutex::new(Trace::default())),
+                    hold: true,
+                    started,
+                }),
+            },
+        )
+        .unwrap();
+        let sender = requests.lock().unwrap().clone().unwrap();
+        let request = || EngineRequest::OpenControlBoard {
+            step_name: String::new(),
+            launch_id: None,
+        };
+        sender.send(request()).unwrap();
+        let (_wait_tx, mut wait_rx) = tokio::sync::oneshot::channel::<()>();
+        let countdown = tokio::spawn(async move {
+            let mut stuck_rx = None;
+            if done {
+                matches!(
+                    engine
+                        .drive_agent_countdown(
+                            "repair",
+                            CountdownKind::AgentDone,
+                            &mut wait_rx,
+                            &mut stuck_rx,
+                            None,
+                            has_board,
+                        )
+                        .await
+                        .unwrap(),
+                    AgentCountdownEnd::ShowControlBoard
+                )
+            } else {
+                matches!(
+                    engine
+                        .drive_yolo_countdown("repair", &mut wait_rx, &mut stuck_rx, has_board)
+                        .await
+                        .unwrap(),
+                    MidStepYoloResult::ShowControlBoard
+                )
+            }
+        });
+        next_event(&mut events, "started:repair").await;
+        if !has_board {
+            let seen = events_within(&mut events, Duration::from_millis(400)).await;
+            assert!(
+                !seen.iter().any(|event| event.starts_with("finished:")),
+                "queued request dismissed a new phase countdown (done={done}): {seen:?}"
+            );
+            assert!(seen.iter().any(|event| event == "tick:repair"));
+            // A control sent after the countdown is visible still dismisses it.
+            sender.send(request()).unwrap();
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(5), countdown)
+            .await
+            .expect("live control dismissed countdown")
+            .unwrap());
+        s.finish();
+    }
+}
+
 /// #145: under yolo a teardown `on_failure` agent counts down like a step,
 /// for a `done` report and for silence, even when a Ctrl-W was pressed while
 /// nothing could answer it. Setup and teardown have no control board, so a
