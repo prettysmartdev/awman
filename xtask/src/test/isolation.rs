@@ -43,11 +43,19 @@ fn protected_snapshot(home: &Path) -> Result<Snapshot> {
 }
 
 fn windows_compiler_input(name: &str) -> bool {
-    // Rust's MSVC locator uses these machine-wide roots to find vswhere when
-    // COM discovery is unavailable. User profiles and credentials stay out.
-    ["LIB", "INCLUDE", "ProgramFiles", "ProgramFiles(x86)"]
-        .iter()
-        .any(|input| name.eq_ignore_ascii_case(input))
+    // Rust's MSVC locator uses these machine-wide roots. ProgramFiles locates
+    // vswhere; its COM server needs ProgramData to enumerate installations.
+    // User profiles and credentials stay out.
+    // https://github.com/microsoft/vswhere/issues/236
+    [
+        "LIB",
+        "INCLUDE",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ]
+    .iter()
+    .any(|input| name.eq_ignore_ascii_case(input))
 }
 
 fn inherited_input(name: &str) -> bool {
@@ -378,6 +386,8 @@ mod tests {
             "ProgramFiles",
             "ProgramFiles(x86)",
             "programfiles(x86)",
+            "ProgramData",
+            "PROGRAMDATA",
         ] {
             assert!(windows_compiler_input(key), "lost compiler input {key}");
         }

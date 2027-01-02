@@ -515,7 +515,10 @@ pub(crate) fn bridge_pty(
 
     // Resize task.
     if let Some(mut resize_rx) = io.resize {
-        let master_for_resize = Arc::clone(&master_arc);
+        // A frontend can keep its resize sender until wait() finishes. In
+        // ConPTY the final master drop closes the output stream, so retaining
+        // the master here would make child exit wait on its own frontend.
+        let master_for_resize = Arc::downgrade(&master_arc);
         tokio::spawn(async move {
             use portable_pty::PtySize;
             while let Some((cols, rows)) = resize_rx.recv().await {
@@ -527,14 +530,17 @@ pub(crate) fn bridge_pty(
                     }
                     continue;
                 }
-                if let Ok(master) = master_for_resize.lock() {
+                let Some(master) = master_for_resize.upgrade() else {
+                    break;
+                };
+                if let Ok(master) = master.lock() {
                     let _ = master.resize(PtySize {
                         rows,
                         cols,
                         pixel_width: 0,
                         pixel_height: 0,
                     });
-                }
+                };
             }
         });
     }
@@ -893,6 +899,74 @@ mod inactivity_tests {
             assert_eq!(stuck, expect_stuck, "{states:?}");
             drop(sender);
         }
+    }
+}
+
+/// A frontend's resize subscription cannot extend a PTY's execution lifetime.
+#[cfg(test)]
+mod pty_lifetime_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_open_resize_subscription_cannot_keep_an_exited_pty_alive() {
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let (stdout, _output) = tokio::sync::mpsc::unbounded_channel();
+        let (stderr, _errors) = tokio::sync::mpsc::unbounded_channel();
+        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resize, resize_rx) = tokio::sync::mpsc::unbounded_channel();
+        let config = BridgeConfig {
+            startup_timing: Default::default(),
+            output_redaction: Default::default(),
+            terminal: None,
+            program_status: Default::default(),
+            grace_timeout: Duration::from_secs(3600),
+            stuck_timeout: Duration::from_secs(3600),
+            container_start_delay: Duration::ZERO,
+            cancel_on_grace_expired: None,
+            output_tail: Arc::new(OutputTail::with_default_capacity()),
+            output_broadcast: None,
+            acp_gates: None,
+        };
+        let (master, bridge) = bridge_pty(
+            AgentIo {
+                stdout,
+                stderr,
+                stdin_tx,
+                stdin_rx,
+                initial_size: None,
+                resize: Some(resize_rx),
+            },
+            pair,
+            config,
+        )
+        .unwrap();
+        resize.send((91, 37)).unwrap();
+        awman_test_support::wait::wait_for_async(
+            "the live PTY receives its resize",
+            Duration::from_secs(1),
+            || async {
+                let size = master.lock().unwrap().get_size().unwrap();
+                (size.cols == 91 && size.rows == 37).then_some(())
+            },
+        )
+        .await;
+        let lifetime = Arc::downgrade(&master);
+        tokio::task::spawn_blocking(move || drop(master))
+            .await
+            .unwrap();
+        assert!(
+            lifetime.upgrade().is_none(),
+            "a frontend's still-open resize channel retained the exited PTY"
+        );
+        let tail = bridge.output_tail.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || tail.wait_for_writers(Duration::from_secs(1)))
+                .await
+                .unwrap()
+        );
+        drop(resize);
     }
 }
 

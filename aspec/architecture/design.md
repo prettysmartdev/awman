@@ -988,6 +988,9 @@ modes whose transport cannot carry the section (argv delivery over ACP,
    existing two-second post-exit budget. An unfinished capture is an explicit
    wait failure, never a complete transcript or evidence for authentication
    recovery; an earlier backend wait error remains the first error.
+   A frontend resize subscription does not own the PTY: it remains usable
+   while execution owns the master, and cannot prevent ConPTY from closing its
+   output stream after the child exits.
 5. **Finish** (`LaunchTail`). Settles prelaunch worktrees, confirms the
    native session, records the profile turn state by the one rule
    (`launch::turn_state`, which workflow steps use too) and leaves the

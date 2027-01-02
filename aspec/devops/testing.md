@@ -621,11 +621,14 @@ Every selected suite must contain tests. The runner captures compiled inventory,
 
 Tests own their private HOME, Git configuration, processes and sockets through TestSandbox. The runner watches the real Git configuration for changes and checks for run-owned process leaks on Linux. It does not watch the operator's live `.awman` tree: an ordinary session may update its heartbeat or disk while tests run. Child environment and capability checks remain the test escape boundary. An unexpected write to the operator's `.awman` by a test child is no longer caught by the runner's filesystem canary; restore that detection only with ownership attribution, not a snapshot of unrelated user activity. This is test resource ownership, not a sandbox for hostile native code; never run an untrusted PR on a privileged host.
 
-Windows build inputs include `LIB`, `INCLUDE`, `ProgramFiles` and
-`ProgramFiles(x86)`: the pinned Rust compiler needs the machine-wide installer
-roots to locate MSVC when COM discovery is unavailable. This does not inherit
-user-profile paths, credentials or daemon addresses. A runner fixture inside a
-test owns its own private HOME and default roots; it does not claim the outer
+Windows build inputs include `LIB`, `INCLUDE`, `ProgramFiles`,
+`ProgramFiles(x86)` and `ProgramData`: the pinned Rust compiler needs the
+machine-wide installer location and configuration roots to discover MSVC.
+The installer's COM server reads its installation metadata under `ProgramData`;
+retaining only the executable location does not make that enumeration work.
+This does not inherit user-profile paths, credentials or daemon addresses.
+A runner fixture inside a test owns its own private HOME and default roots;
+it does not claim the outer
 runner's already nested `AWMAN_TEST_TMPROOT`. Real explicit-root validation and
 socket-path limits remain strict.
 
