@@ -84,6 +84,14 @@ the fixture's handle alone does not prove that its worker or blocking authority
 operations have finished. Shutdown completion is shared across waiters; it does not
 add host-ping triggers or weaken credential, ownership or leak assertions.
 
+Live daemon observers retain the database connection prepared before the observed
+workload or restart. Polling a cleanup record must not reopen the store and run
+schema migrations against an active writer. A persisted-state contract holds an
+uncommitted writer while the retained reader checks the previous committed row,
+then checks the new row after commit. Endpoint identity, session fencing, polling
+deadlines and SQLite lock waits remain unchanged. Fixtures release their database
+handles before retiring private state.
+
 Real registry worlds sharing a granted loopback service use separate repository
 namespaces and private cache state. Content-addressed blobs do not make mutable
 tag updates safe to share: another world can overwrite the tag or expose a

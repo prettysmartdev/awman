@@ -101,6 +101,50 @@ fn corrupt_database_is_reported_without_overwriting_the_original_bytes() {
 }
 
 #[test]
+fn retained_cleanup_reader_observes_commits_while_another_connection_holds_a_writer() {
+    use awman::data::command_cleanups::{CleanupReason, CommandCleanupStore};
+    use awman::data::ids::CommandId;
+
+    let sandbox = support::sandbox(
+        "data::persistence::retained_cleanup_reader_observes_commits_while_another_connection_holds_a_writer",
+    );
+    let root = sandbox.tmp().join("database");
+    let reader = Arc::new(SqliteSessionStore::open(&root).unwrap());
+    reader
+        .insert_session("observer-session", "/work", "2026-01-01T00:00:00Z")
+        .unwrap();
+    let command = CommandId::new();
+    reader
+        .enqueue_command(command.as_str(), "observer-session", "status", "[]", "/log")
+        .unwrap();
+    let rows = CommandCleanupStore::new(reader);
+    rows.insert(&command, CleanupReason::Restart).unwrap();
+    rows.try_failed(&command, "original endpoint").unwrap();
+    let writer = SqliteSessionStore::open(&root).unwrap();
+    writer
+        .with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE command_cleanups SET last_error = 'new endpoint' WHERE command_id = ?1",
+                [&command],
+            )?;
+            let observed = rows.get(&command).unwrap().unwrap();
+            assert_eq!(observed.reason, CleanupReason::Restart);
+            assert_eq!(observed.last_error.as_deref(), Some("original endpoint"));
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        rows.get(&command).unwrap().unwrap().last_error.as_deref(),
+        Some("new endpoint")
+    );
+    drop(writer);
+    drop(rows);
+    sandbox.finish();
+}
+
+#[test]
 fn concurrent_workflow_checkpoint_reads_never_observe_partial_json() {
     let sandbox = support::sandbox(
         "data::persistence::concurrent_workflow_checkpoint_reads_never_observe_partial_json",

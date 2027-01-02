@@ -810,14 +810,16 @@ async fn only_the_endpoint_that_a_command_ran_in_frees_its_session() {
     let command = interrupted(&host, &session, "exec prompt", &PROMPT, None, None);
     rows.record_runtime(&command, &recorded).unwrap();
 
-    let refused = |host: &Host| {
-        let row = CommandCleanupStore::new(database(host)).get(&command);
+    // Observe through the connection opened while the daemon was stopped.
+    // Reopening on each poll also migrates the schema and needs a writer lock.
+    let refused = || {
+        let row = rows.get(&command);
         row.unwrap().expect("the row stays").last_error
     };
     host.docker.on(&identity).stdout("second\n");
     boot(&mut host).await;
     let error = wait_for_async("it is not confirmed", Duration::from_secs(20), || async {
-        refused(&host)
+        refused()
     })
     .await;
     assert!(
@@ -833,7 +835,7 @@ async fn only_the_endpoint_that_a_command_ran_in_frees_its_session() {
     // Neither when it can't be asked for its identity.
     host.docker.on(&identity).stderr("no answer\n").exit(1);
     wait_for_async("it is not confirmed", Duration::from_secs(20), || async {
-        refused(&host).filter(|error| error.contains("could not be identified"))
+        refused().filter(|error| error.contains("could not be identified"))
     })
     .await;
     host.docker.on(&identity).stdout("first\n");
@@ -841,6 +843,7 @@ async fn only_the_endpoint_that_a_command_ran_in_frees_its_session() {
         value.get("cleanup_status").is_none()
     })
     .await;
+    drop(rows);
     host.finish(|_, _| {}).await;
 }
 
@@ -859,11 +862,12 @@ async fn a_settings_profile_that_is_still_held_keeps_its_session_held() {
     let command = interrupted(&host, &session, "exec prompt", &args, None, None);
     let execution = lost_profile_run(&host.s, &host.seed, "docker:first").await;
     lost_automation_run(&host, &command, &execution);
+    let rows = CommandCleanupStore::new(store(&host));
 
     host.docker.on(&identity).stdout("second\n");
     boot(&mut host).await;
     wait_for_async("the profile is held", Duration::from_secs(20), || async {
-        let row = CommandCleanupStore::new(database(&host)).get(&command);
+        let row = rows.get(&command);
         let error = row.unwrap().expect("the row stays").last_error;
         error.filter(|error| error.contains("settings profile"))
     })
@@ -878,6 +882,7 @@ async fn a_settings_profile_that_is_still_held_keeps_its_session_held() {
         value.get("cleanup_status").is_none()
     })
     .await;
+    drop(rows);
     host.finish(|_, _| {}).await;
 }
 
@@ -888,6 +893,7 @@ async fn a_failed_command_holds_its_session_until_its_container_is_gone() {
         "daemon::restart_recovery::a_failed_command_holds_its_session_until_its_container_is_gone",
     )
     .await;
+    let observer = database(&host);
     let session = session(&host).await;
     host.docker.on(&["run"]).stderr("lost\n").exit(125);
     host.docker
@@ -905,7 +911,7 @@ async fn a_failed_command_holds_its_session_until_its_container_is_gone() {
     // A submit before the first stop has failed is accepted and queued, so
     // wait for that failure in the record and submit once.
     wait_for_async("a stop has failed", Duration::from_secs(20), || async {
-        let stuck = database(&host).with_conn(|conn| {
+        let stuck = observer.with_conn(|conn| {
             Ok(conn.query_row(
                 "SELECT COALESCE(MAX(stuck), 0) FROM command_cleanups",
                 [],
@@ -950,6 +956,7 @@ async fn a_failed_command_holds_its_session_until_its_container_is_gone() {
     .await;
     assert_ne!(value["result"]["failure"]["code"], "execution_lost");
     assert_eq!(launches(&host, &command), 1);
+    drop(observer);
     host.finish(|_, _| {}).await;
 }
 

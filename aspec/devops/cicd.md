@@ -272,6 +272,14 @@ reports, plus:
   and verify all three digests. A native cancellation in `full` cannot suppress
   them. Workflow cancellation, a failed producer or missing digests leaves the
   hunt incomplete; all five complete repetitions and the full gate remain required.
+  Each repetition has a 90-minute job budget and up to 85 minutes of 90% CPU
+  contention, stopped and joined when its test command ends. Executed one-hour
+  limits interrupted the 5,106-case workload after 3,824 and 4,828 retained JUnit
+  cases, with no test failure in either partial inventory. Daemon, pipeline and
+  xtask invocation time dominated; two complete repetitions took about 43 and
+  55 minutes. The longer windows cover setup, the complete workload and cleanup;
+  suite assertions, test deadlines, retries, selection and all five repetitions
+  remain unchanged. Historical timeouts and incomplete inventories stay nonpassing.
 - `seeded-defects`: runs known defects from `ci/seeded-defects/` against an
   isolated clean-HEAD baseline and patched checkout. Fresh JUnit output detects
   product failures; each run retains `seeded-defects.evidence`. Compiler

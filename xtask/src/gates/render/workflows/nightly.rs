@@ -62,7 +62,7 @@ const HEAD: &str = r####"  full:
           needs.flake-archive.outputs.expected_sha256 != '' &&
           needs.flake-archive.outputs.binary_sha256 != '' }}
     runs-on: @@RUNS_ON@@
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -102,7 +102,7 @@ const HEAD: &str = r####"  full:
           REPETITION: ${{ matrix.run }}
           AWMAN_TEST_HOST_RESOURCES: docker=unix:///var/run/docker.sock,local-registry=127.0.0.1:5000,git-transports,offline
         run: |
-          stress-ng --cpu "$(nproc)" --cpu-load 90 --timeout 55m --quiet &
+          stress-ng --cpu "$(nproc)" --cpu-load 90 --timeout 85m --quiet &
           stress_pid=$!
           cleanup() { kill "$stress_pid" 2>/dev/null || true; wait "$stress_pid" 2>/dev/null || true; }
           trap cleanup EXIT
